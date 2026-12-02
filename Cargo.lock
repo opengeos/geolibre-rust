@@ -16,7 +16,6 @@ checksum = "0fca89247609239eeb6915e6991111866b92d7b31025e69302bbf430cc4d2c38"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -3332,10 +3331,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3751,7 +3750,7 @@ checksum = "9ab365ce29ba0232367502b2894556ae77a9c214d33dbf453fdba7f586905918"
 [[package]]
 name = "wbcore"
 version = "0.1.1"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "serde",
  "serde_json",
@@ -3761,7 +3760,7 @@ dependencies = [
 [[package]]
 name = "wbgeotiff"
 version = "0.1.2"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "flate2",
  "jpeg-decoder",
@@ -3780,7 +3779,7 @@ dependencies = [
 [[package]]
 name = "wbhdf"
 version = "0.1.0"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "byteorder",
  "flate2",
@@ -3791,7 +3790,7 @@ dependencies = [
 [[package]]
 name = "wblidar"
 version = "0.1.2"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "rayon",
  "wbhdf",
@@ -3802,7 +3801,7 @@ dependencies = [
 [[package]]
 name = "wbprojection"
 version = "0.3.0"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "thiserror 1.0.69",
  "wide 1.7.1",
@@ -3811,7 +3810,7 @@ dependencies = [
 [[package]]
 name = "wbraster"
 version = "0.2.0"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "flate2",
  "jpeg-decoder",
@@ -3834,7 +3833,7 @@ dependencies = [
 [[package]]
 name = "wbspatialstats"
 version = "0.1.0"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "log",
  "nalgebra",
@@ -3849,7 +3848,7 @@ dependencies = [
 [[package]]
 name = "wbtools_oss"
 version = "0.1.2"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "bincode",
  "chrono",
@@ -3879,7 +3878,7 @@ dependencies = [
 [[package]]
 name = "wbtopology"
 version = "0.2.0"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "rayon",
  "robust",
@@ -3889,7 +3888,7 @@ dependencies = [
 [[package]]
 name = "wbvector"
 version = "0.1.4"
-source = "git+https://github.com/opengeos/whitebox-wasm#d0bb3083592871f8953df5262c1efb5b05d6734d"
+source = "git+https://github.com/opengeos/whitebox-wasm#74a77eb7a637a4f774ebcb130625b56102d09d55"
 dependencies = [
  "bytes",
  "flatbuffers 24.12.23",

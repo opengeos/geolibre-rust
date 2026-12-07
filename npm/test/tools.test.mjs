@@ -559,7 +559,6 @@ test("extractWmsSubset uses [ymin,xmin,ymax,xmax] BBOX for WMS 1.3.x lat-first g
 test("initTools deduplicates concurrent calls, accepts any BufferSource, and resets on rejection", async () => {
   const { initTools } = await loadFreshTools();
   let compileCount = 0;
-  let releaseFirst;
   let failNext = false;
 
   WebAssembly.compile = async (src) => {
@@ -567,9 +566,6 @@ test("initTools deduplicates concurrent calls, accepts any BufferSource, and res
     if (failNext) {
       failNext = false;
       throw new Error("compile boom");
-    }
-    if (releaseFirst) {
-      await new Promise((resolve) => { releaseFirst = resolve; });
     }
     return { modId: compileCount, src };
   };
@@ -579,6 +575,7 @@ test("initTools deduplicates concurrent calls, accepts any BufferSource, and res
   await assert.rejects(() => initTools(new Uint8Array([1, 2, 3])), /compile boom/);
 
   // Concurrent calls share a single compile invocation and accept DataView BufferSource
+  compileCount = 0;
   let unblock;
   WebAssembly.compile = async (src) => {
     compileCount += 1;
@@ -588,7 +585,7 @@ test("initTools deduplicates concurrent calls, accepts any BufferSource, and res
   const dv = new DataView(new ArrayBuffer(8), 0, 8);
   const p1 = initTools(dv);
   const p2 = initTools(dv);
-  assert.equal(compileCount, 2, "concurrent initTools calls must share a single WebAssembly.compile");
+  assert.equal(compileCount, 1, "concurrent initTools calls must share a single WebAssembly.compile");
   unblock();
   const [m1, m2] = await Promise.all([p1, p2]);
   assert.equal(m1, m2);

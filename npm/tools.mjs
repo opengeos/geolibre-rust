@@ -98,7 +98,9 @@ const XYZ_SUBSET_MANIFEST = {
 /**
  * Compile the WASI tool runner once. In browsers/bundlers it loads the bundled
  * `geolibre-cli.wasm` relative to this module. In Node (no fetch of file URLs),
- * pass the wasm bytes or a URL/Response explicitly.
+ * pass the wasm bytes or a URL/Response explicitly. Concurrent calls made while
+ * compilation is in flight share the first call's promise (first-call-wins,
+ * matching the cached module behavior after initialization completes).
  * @param {URL|Response|BufferSource|string} [source]
  * @returns {Promise<WebAssembly.Module>}
  */

@@ -9,8 +9,15 @@ use wbspatialstats::{SpatialWeightsDiagnostics, SpatialWeightsGraph};
 /// hull ring as `[x0,y0,...]` (closed). Needs at least 3 points.
 #[wasm_bindgen]
 pub fn convex_hull(points_xy: &[f64]) -> Result<Vec<f64>, JsValue> {
+    convex_hull_impl(points_xy).map_err(|e| JsValue::from_str(&e))
+}
+
+fn convex_hull_impl(points_xy: &[f64]) -> Result<Vec<f64>, String> {
     if points_xy.len() % 2 != 0 || points_xy.len() < 6 {
-        return Err(JsValue::from_str("need >= 3 points as a flat [x0,y0,x1,y1,...] array"));
+        return Err("need >= 3 points as a flat [x0,y0,x1,y1,...] array".into());
+    }
+    if points_xy.iter().any(|v| !v.is_finite()) {
+        return Err("points_xy must contain only finite coordinates".into());
     }
     let coords: Vec<Coord> = points_xy
         .chunks_exact(2)
@@ -21,7 +28,7 @@ pub fn convex_hull(points_xy: &[f64]) -> Result<Vec<f64>, JsValue> {
         Geometry::LineString(l) => l.coords,
         Geometry::Point(c) => vec![c],
         Geometry::MultiPoint(v) => v,
-        _ => return Err(JsValue::from_str("unexpected hull geometry")),
+        _ => return Err("unexpected hull geometry".into()),
     };
     let mut out = Vec::with_capacity(ring.len() * 2);
     for c in ring { out.push(c.x); out.push(c.y); }
@@ -37,15 +44,44 @@ pub fn convex_hull(points_xy: &[f64]) -> Result<Vec<f64>, JsValue> {
 /// Builds neighbors in O(n^2); intended for up to a few thousand points.
 #[wasm_bindgen]
 pub fn morans_i(points_xy: &[f64], values: &[f64], distance_threshold: f64) -> Result<String, JsValue> {
+    morans_i_impl(points_xy, values, distance_threshold).map_err(|e| JsValue::from_str(&e))
+}
+
+fn format_morans_i_json(
+    statistic: f64,
+    expected: f64,
+    variance: f64,
+    z_score: f64,
+    p_value: f64,
+    n_features: usize,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"morans_i\":{},\"expected\":{},\"variance\":{},\"z_score\":{},\"p_value\":{},\"n\":{}}}",
+        crate::json_f64(statistic),
+        crate::json_f64(expected),
+        crate::json_f64(variance),
+        crate::json_f64(z_score),
+        crate::json_f64(p_value),
+        n_features
+    )
+}
+
+fn morans_i_impl(points_xy: &[f64], values: &[f64], distance_threshold: f64) -> Result<String, String> {
     let n = values.len();
     if points_xy.len() != n * 2 {
-        return Err(JsValue::from_str("points_xy length must be 2 * values length"));
+        return Err("points_xy length must be 2 * values length".into());
     }
     if n < 3 {
-        return Err(JsValue::from_str("need >= 3 features"));
+        return Err("need >= 3 features".into());
     }
-    if !(distance_threshold > 0.0) {
-        return Err(JsValue::from_str("distance_threshold must be > 0"));
+    if !(distance_threshold.is_finite() && distance_threshold > 0.0) {
+        return Err("distance_threshold must be finite and > 0".into());
+    }
+    if points_xy.iter().any(|v| !v.is_finite()) {
+        return Err("points_xy must contain only finite coordinates".into());
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err("values must contain only finite numbers".into());
     }
     let pts: Vec<(f64, f64)> = points_xy.chunks_exact(2).map(|c| (c[0], c[1])).collect();
     let t2 = distance_threshold * distance_threshold;
@@ -73,16 +109,45 @@ pub fn morans_i(points_xy: &[f64], values: &[f64], distance_threshold: f64) -> R
     };
     let weights = SpatialWeightsGraph { neighbors, diagnostics, warnings: Vec::new() };
     let r = wbspatialstats::autocorrelation::morans_i(values, &weights)
-        .map_err(|e| JsValue::from_str(&format!("morans_i: {e}")))?;
-    Ok(format!(
-        "{{\"ok\":true,\"morans_i\":{},\"expected\":{},\"variance\":{},\"z_score\":{},\"p_value\":{},\"n\":{}}}",
-        r.statistic, r.expected_value, r.variance, r.z_score, r.p_value, r.n_features
+        .map_err(|e| format!("morans_i: {e}"))?;
+    Ok(format_morans_i_json(
+        r.statistic, r.expected_value, r.variance, r.z_score, r.p_value, r.n_features,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convex_hull_rejects_non_finite_coordinates() {
+        assert!(convex_hull_impl(&[0.0, 0.0, 1.0, f64::NAN, 0.0, 1.0]).is_err());
+        assert!(convex_hull_impl(&[0.0, 0.0, 1.0, f64::INFINITY, 0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn morans_i_rejects_non_finite_inputs() {
+        let pts = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let vals = [1.0, 2.0, 3.0];
+        assert!(morans_i_impl(&pts, &vals, f64::INFINITY).is_err());
+        assert!(morans_i_impl(&pts, &vals, f64::NAN).is_err());
+        assert!(morans_i_impl(&[0.0, f64::NAN, 1.0, 0.0, 0.0, 1.0], &vals, 2.0).is_err());
+        assert!(morans_i_impl(&pts, &[1.0, f64::INFINITY, 3.0], 2.0).is_err());
+    }
+
+    #[test]
+    fn morans_i_json_formats_non_finite_floats_as_null() {
+        let json = format_morans_i_json(f64::NAN, -0.5, f64::INFINITY, f64::NEG_INFINITY, 0.5, 3);
+        assert!(!json.contains("NaN"), "{json}");
+        assert!(!json.contains("inf"), "{json}");
+        #[cfg(feature = "geoparquet")]
+        {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(v["morans_i"].is_null());
+            assert!(v["variance"].is_null());
+            assert!(v["z_score"].is_null());
+        }
+    }
 
     #[test]
     fn morans_i_symmetric_neighbors_match_full_scan() {

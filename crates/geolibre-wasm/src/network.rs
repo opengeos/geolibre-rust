@@ -115,6 +115,9 @@ impl Graph {
         if lat.len() != n {
             return Err("lon and lat must have the same length".into());
         }
+        if lon.iter().chain(lat.iter()).any(|c| !c.is_finite()) {
+            return Err("node coordinates must be finite".into());
+        }
         if edge_b.len() != m || cost_ab.len() != m || cost_ba.len() != m || feature.len() != m {
             return Err("edge arrays must all have the same length".into());
         }
@@ -494,6 +497,8 @@ impl Search {
         let use_heuristic = opts.astar
             && opts.target.is_some()
             && opts.stop_weights.is_none()
+            && opts.radius_m.is_finite()
+            && opts.radius_m > 0.0
             && opts.min_cost_per_meter.is_finite()
             && opts.min_cost_per_meter > 0.0;
         let (target_lon, target_lat) = match opts.target {
@@ -533,8 +538,9 @@ impl Search {
             return 0.0;
         }
         let g = &self.graph;
-        haversine_meters(g.lon[node], g.lat[node], self.target_lon, self.target_lat, self.opts.radius_m)
-            * self.opts.min_cost_per_meter
+        let est = haversine_meters(g.lon[node], g.lat[node], self.target_lon, self.target_lat, self.opts.radius_m)
+            * self.opts.min_cost_per_meter;
+        if est.is_finite() { est } else { 0.0 }
     }
 
     /// Charge one adjacency entry against the budget, even one skipped later.
@@ -725,12 +731,16 @@ impl Search {
                     continue;
                 }
                 let start = cost + turn;
+                let total = start + next_cost;
+                if !total.is_finite() {
+                    continue;
+                }
                 let turns = self.turns.as_mut().expect("turn state");
                 if start < turns.entry[next] {
                     turns.entry[next] = start;
                     turns.prev_state[next] = state as i32;
-                    if start + next_cost <= max_cost {
-                        let key = start + next_cost + self.h(self.reached(next));
+                    if total <= max_cost {
+                        let key = total + self.h(self.reached(next));
                         self.heap.push(key, next as u32);
                     }
                 }
@@ -1353,5 +1363,45 @@ mod tests {
         assert_eq!(longitude_delta(179.0, -179.0), 2.0);
         assert_eq!(longitude_delta(-179.0, 179.0), -2.0);
         assert_eq!(longitude_delta(10.0, 20.0), 10.0);
+    }
+
+    #[test]
+    fn graph_rejects_non_finite_coordinates() {
+        let nan_lon = Graph::new(vec![f64::NAN, 1.0], vec![0.0, 0.0], vec![0], vec![1], vec![1.0], vec![1.0], vec![0], vec![0, 1, 2], vec![0, 0]);
+        assert!(nan_lon.is_err());
+        let inf_lat = Graph::new(vec![0.0, 1.0], vec![0.0, f64::INFINITY], vec![0], vec![1], vec![1.0], vec![1.0], vec![0], vec![0, 1, 2], vec![0, 0]);
+        assert!(inf_lat.is_err());
+    }
+
+    #[test]
+    fn astar_ignores_non_finite_or_non_positive_radius() {
+        let g = grid();
+        for bad_radius in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -R] {
+            let mut o = opts(&[0]);
+            o.target = Some(8);
+            o.astar = true;
+            o.radius_m = bad_radius;
+            o.min_cost_per_meter = 0.99;
+            let s = finish(&g, None, o);
+            assert!(!s.use_heuristic, "heuristic should be disabled for radius {bad_radius}");
+            assert_eq!(s.dist()[8], 400.0, "wrong distance for radius {bad_radius}");
+        }
+    }
+
+    #[test]
+    fn run_turns_ignores_overflowing_path_costs() {
+        let g = graph(
+            &[(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)],
+            &[
+                (0, 1, 1e308, 1e308, 0),
+                (1, 2, 1e308, 1e308, 1),
+            ],
+        );
+        let rules = TurnRules::new(0.0, 0.0, 0.0, UTurnPolicy::Allow, 30.0, &[], &[], &[]).unwrap();
+        let s = finish(&g, Some(rules), opts(&[0]));
+        assert_eq!(s.dist()[1], 1e308);
+        assert!(s.dist()[2].is_infinite());
+        assert_eq!(s.best_state()[2], -1);
+        assert_eq!(s.prev_edge()[2], -1);
     }
 }

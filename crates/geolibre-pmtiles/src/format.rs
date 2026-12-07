@@ -11,6 +11,8 @@ use crate::{LonLatBounds, PmtilesError};
 pub const HEADER_LEN: usize = 127;
 /// The spec guarantees the header and root directory fit in the first 16 KiB.
 pub const PRELUDE_LEN: usize = 16_384;
+/// Upper bound on gzip-decompressed directory/metadata payloads (64 MiB).
+pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 pub const COMPRESSION_UNKNOWN: u8 = 0;
 pub const COMPRESSION_NONE: u8 = 1;
@@ -179,10 +181,12 @@ pub fn serialize_directory(entries: &[Entry]) -> Vec<u8> {
 /// Parses an (uncompressed) directory. Inverse of [`serialize_directory`].
 pub fn parse_directory(bytes: &[u8]) -> Result<Vec<Entry>, PmtilesError> {
     let mut pos = 0usize;
-    let n = read_uvarint(bytes, &mut pos)? as usize;
+    let n = usize::try_from(read_uvarint(bytes, &mut pos)?)
+        .map_err(|_| PmtilesError::Corrupt("directory entry count overflows usize".into()))?;
     // Guard against a corrupt count causing a huge allocation: every entry
     // needs at least 4 varint bytes (one per column).
-    if n > bytes.len() {
+    let max_entries = bytes.len().saturating_sub(pos) / 4;
+    if n > max_entries {
         return Err(PmtilesError::Corrupt(format!(
             "directory claims {n} entries in {} bytes",
             bytes.len()
@@ -200,10 +204,12 @@ pub fn parse_directory(bytes: &[u8]) -> Result<Vec<Entry>, PmtilesError> {
         e.tile_id = last_id;
     }
     for e in entries.iter_mut() {
-        e.run_length = read_uvarint(bytes, &mut pos)? as u32;
+        e.run_length = u32::try_from(read_uvarint(bytes, &mut pos)?)
+            .map_err(|_| PmtilesError::Corrupt("run_length overflows u32".into()))?;
     }
     for e in entries.iter_mut() {
-        e.length = read_uvarint(bytes, &mut pos)? as u32;
+        e.length = u32::try_from(read_uvarint(bytes, &mut pos)?)
+            .map_err(|_| PmtilesError::Corrupt("entry length overflows u32".into()))?;
     }
     for i in 0..n {
         let v = read_uvarint(bytes, &mut pos)?;
@@ -213,7 +219,10 @@ pub fn parse_directory(bytes: &[u8]) -> Result<Vec<Entry>, PmtilesError> {
                     "first directory entry has relative offset".into(),
                 ));
             }
-            entries[i - 1].offset + entries[i - 1].length as u64
+            entries[i - 1]
+                .offset
+                .checked_add(entries[i - 1].length as u64)
+                .ok_or_else(|| PmtilesError::Corrupt("relative offset overflow".into()))?
         } else {
             v - 1
         };
@@ -242,9 +251,16 @@ pub fn decompress(data: &[u8], codec: u8) -> Result<Vec<u8>, PmtilesError> {
         COMPRESSION_NONE => Ok(data.to_vec()),
         COMPRESSION_GZIP => {
             let mut out = Vec::new();
+            let limit = (MAX_DECOMPRESSED_BYTES as u64).saturating_add(1);
             GzDecoder::new(data)
+                .take(limit)
                 .read_to_end(&mut out)
                 .map_err(|e| PmtilesError::Codec(format!("gunzip failed: {e}")))?;
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err(PmtilesError::Corrupt(format!(
+                    "decompressed payload exceeds {MAX_DECOMPRESSED_BYTES} byte limit"
+                )));
+            }
             Ok(out)
         }
         other => Err(PmtilesError::UnsupportedCompression(other)),
@@ -369,5 +385,66 @@ mod tests {
         bytes[0..7].copy_from_slice(b"PMTiles");
         bytes[7] = 2;
         assert_eq!(Header::parse(&bytes), Err(PmtilesError::UnsupportedVersion(2)));
+    }
+
+    #[test]
+    fn parse_directory_rejects_inflated_entry_count() {
+        // Claims 3 entries in 9 bytes (1 byte count + 8 payload bytes < 3 * 4).
+        let mut buf = Vec::new();
+        write_uvarint(&mut buf, 3);
+        buf.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(parse_directory(&buf), Err(PmtilesError::Corrupt(_))));
+    }
+
+    #[test]
+    fn parse_directory_rejects_u32_overflow_in_run_length_and_length() {
+        // 1 entry with run_length = u32::MAX + 1.
+        let mut buf = Vec::new();
+        write_uvarint(&mut buf, 1);
+        write_uvarint(&mut buf, 0); // tile_id
+        write_uvarint(&mut buf, u64::from(u32::MAX) + 1); // run_length overflow
+        write_uvarint(&mut buf, 10); // length
+        write_uvarint(&mut buf, 1); // offset 0
+        assert!(matches!(parse_directory(&buf), Err(PmtilesError::Corrupt(_))));
+
+        // 1 entry with length = u32::MAX + 1.
+        let mut buf = Vec::new();
+        write_uvarint(&mut buf, 1);
+        write_uvarint(&mut buf, 0); // tile_id
+        write_uvarint(&mut buf, 1); // run_length
+        write_uvarint(&mut buf, u64::from(u32::MAX) + 1); // length overflow
+        write_uvarint(&mut buf, 1); // offset 0
+        assert!(matches!(parse_directory(&buf), Err(PmtilesError::Corrupt(_))));
+    }
+
+    #[test]
+    fn parse_directory_rejects_relative_offset_overflow() {
+        // Entry 0 has offset = u64::MAX - 5, length = 10; entry 1 uses relative offset 0.
+        let mut buf = Vec::new();
+        write_uvarint(&mut buf, 2);
+        write_uvarint(&mut buf, 0); // id 0
+        write_uvarint(&mut buf, 1); // id 1
+        write_uvarint(&mut buf, 1); // run_length 0
+        write_uvarint(&mut buf, 1); // run_length 1
+        write_uvarint(&mut buf, 10); // length 0
+        write_uvarint(&mut buf, 10); // length 1
+        write_uvarint(&mut buf, u64::MAX - 4); // offset 0 = u64::MAX - 5
+        write_uvarint(&mut buf, 0); // relative offset -> overflows u64
+        assert!(matches!(parse_directory(&buf), Err(PmtilesError::Corrupt(_))));
+    }
+
+    #[test]
+    fn decompress_rejects_gzip_bomb_over_cap() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let chunk = [0u8; 64 * 1024];
+        // Write 64 MiB + 64 KiB of zeros (compresses to ~64 KiB).
+        for _ in 0..1025 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let bomb = encoder.finish().unwrap();
+        assert!(matches!(
+            decompress(&bomb, COMPRESSION_GZIP),
+            Err(PmtilesError::Corrupt(_))
+        ));
     }
 }

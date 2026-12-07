@@ -33,8 +33,30 @@ pub fn __start() {
 
 /// Format an `f64` as a JSON value: a finite number, or `null` for NaN /
 /// infinity (which are not representable in JSON). Mirrors `JSON.stringify`.
-fn json_f64(v: f64) -> String {
+pub(crate) fn json_f64(v: f64) -> String {
     if v.is_finite() { v.to_string() } else { "null".to_string() }
+}
+
+/// Escape a string for embedding inside a JSON string literal (RFC 8259).
+pub(crate) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn json_opt_f64(v: Option<f64>) -> String {
@@ -42,7 +64,7 @@ fn json_opt_f64(v: Option<f64>) -> String {
 }
 
 fn err_json(msg: &str) -> String {
-    format!("{{\"ok\":false,\"error\":\"{}\"}}", msg.replace('"', "'"))
+    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg))
 }
 
 fn jerr<E: std::fmt::Display>(ctx: &str) -> impl Fn(E) -> JsValue + '_ {
@@ -253,7 +275,7 @@ fn stats_json_from(gt: &GeoTiff) -> String {
     let nodata = gt.no_data();
     let (mut min, mut max, mut sum, mut count) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, 0u64);
     for &v in values.iter().step_by(bands.max(1)) {
-        if v.is_nan() { continue; }
+        if !v.is_finite() { continue; }
         if let Some(nd) = nodata { if v == nd { continue; } }
         if v < min { min = v; }
         if v > max { max = v; }
@@ -294,15 +316,21 @@ pub fn geotiff_info(data: &[u8]) -> String {
             let b = bbox_from_gt(g, m.width, m.height);
             let cx = (b[0] + b[2]) / 2.0;
             let cy = (b[1] + b[3]) / 2.0;
-            let bbox = format!("[{},{},{},{}]", b[0], b[1], b[2], b[3]);
-            let center = format!("[{cx},{cy}]");
+            let bbox = format!(
+                "[{},{},{},{}]",
+                json_f64(b[0]), json_f64(b[1]), json_f64(b[2]), json_f64(b[3])
+            );
+            let center = format!("[{},{}]", json_f64(cx), json_f64(cy));
             let ps = m.proj_string.as_deref();
             let cll = match to_lonlat(m.epsg, ps, cx, cy) {
-                Some((lon, lat)) => format!("[{lon},{lat}]"),
+                Some((lon, lat)) => format!("[{},{}]", json_f64(lon), json_f64(lat)),
                 None => "null".into(),
             };
             let bll = match bounds_lonlat(m.epsg, ps, b).as_slice() {
-                [a, c, d, e] => format!("[{a},{c},{d},{e}]"),
+                [a, c, d, e] => format!(
+                    "[{},{},{},{}]",
+                    json_f64(*a), json_f64(*c), json_f64(*d), json_f64(*e)
+                ),
                 _ => "null".into(),
             };
             (bbox, center, cll, bll)
@@ -311,10 +339,11 @@ pub fn geotiff_info(data: &[u8]) -> String {
     };
     format!(
         "{{\"ok\":true,\"width\":{},\"height\":{},\"bands\":{},\"epsg\":{},\"nodata\":{},\
-\"bits_per_sample\":{},\"sample_format\":\"{}\",\"compression\":\"{:?}\",\"tiled\":{},\"bigtiff\":{},\
+\"bits_per_sample\":{},\"sample_format\":\"{}\",\"compression\":\"{}\",\"tiled\":{},\"bigtiff\":{},\
 \"bbox\":{},\"center\":{},\"center_lonlat\":{},\"bbox_lonlat\":{}}}",
         m.width, m.height, m.bands, epsg, json_opt_f64(m.no_data),
-        m.bits_per_sample, sample_format_str(m.sample_format), m.compression, m.tiled, m.is_bigtiff,
+        m.bits_per_sample, json_escape(&sample_format_str(m.sample_format)),
+        json_escape(&format!("{:?}", m.compression)), m.tiled, m.is_bigtiff,
         bbox, center, center_lonlat, bbox_lonlat
     )
 }
@@ -637,12 +666,7 @@ impl CogBuilder {
     }
 
     fn check_len(&self, len: usize) -> Result<(), JsValue> {
-        let expected = self.width as usize * self.height as usize * self.bands as usize;
-        if len != expected {
-            return Err(JsValue::from_str(&format!(
-                "data length {len} != width*height*bands {expected}")));
-        }
-        Ok(())
+        self.check_len_impl(len).map_err(|e| JsValue::from_str(&e))
     }
 
     /// Encode `u8` pixel data to a COG. `Uint8Array`.
@@ -684,6 +708,31 @@ impl CogBuilder {
     pub fn write_f64(&self, data: &[f64]) -> Result<Vec<u8>, JsValue> {
         self.check_len(data.len())?;
         self.build().write_f64_to_vec(data).map_err(jerr("write"))
+    }
+}
+
+impl CogBuilder {
+    fn check_len_impl(&self, len: usize) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.bands == 0 {
+            return Err(format!(
+                "invalid raster dimensions: {}x{}x{} (must be non-zero)",
+                self.width, self.height, self.bands
+            ));
+        }
+        let expected = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| usize::try_from(self.height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|wh| wh.checked_mul(usize::from(self.bands)))
+            .ok_or_else(|| {
+                format!(
+                    "raster dimensions overflow usize: {}x{}x{}",
+                    self.width, self.height, self.bands
+                )
+            })?;
+        if len != expected {
+            return Err(format!("data length {len} != width*height*bands {expected}"));
+        }
+        Ok(())
     }
 }
 
@@ -844,26 +893,7 @@ impl CogStream {
     /// `{col,row,offset,length}`. Fetch each byte range, then `decode_tile_f64`.
     pub fn tiles_for_window(&self, level: usize, x: u32, y: u32, w: u32, h: u32) -> Result<String, JsValue> {
         let lv = self.level(level)?;
-        if w == 0 || h == 0 { return Ok("[]".to_string()); }
-        let x1 = (x.saturating_add(w).min(lv.width)).saturating_sub(1);
-        let y1 = (y.saturating_add(h).min(lv.height)).saturating_sub(1);
-        if x >= lv.width || y >= lv.height {
-            return Err(JsValue::from_str("window origin outside image"));
-        }
-        let c0 = x / lv.tile_width;
-        let c1 = x1 / lv.tile_width;
-        let r0 = y / lv.tile_height;
-        let r1 = y1 / lv.tile_height;
-        let mut parts = Vec::new();
-        for row in r0..=r1 {
-            for col in c0..=c1 {
-                if let Some((off, len)) = lv.tile_range(col, row) {
-                    parts.push(format!(
-                        "{{\"col\":{col},\"row\":{row},\"offset\":{off},\"length\":{len}}}"));
-                }
-            }
-        }
-        Ok(format!("[{}]", parts.join(",")))
+        tiles_for_window_level(lv, x, y, w, h).map_err(|e| JsValue::from_str(&e))
     }
 
     /// Decode one tile's fetched (compressed) bytes into an `f64` `Float64Array`,
@@ -872,6 +902,40 @@ impl CogStream {
     pub fn decode_tile_f64(&self, level: usize, tile_bytes: &[u8]) -> Result<Vec<f64>, JsValue> {
         self.level(level)?.decode_tile_f64(tile_bytes).map_err(jerr("decode tile"))
     }
+}
+
+fn tiles_for_window_level(
+    lv: &wbgeotiff::CogLevel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Result<String, String> {
+    if lv.tile_width == 0 || lv.tile_height == 0 {
+        return Err("invalid COG level: tile_width and tile_height must be non-zero".into());
+    }
+    if w == 0 || h == 0 || lv.tiles_x == 0 || lv.tiles_y == 0 {
+        return Ok("[]".to_string());
+    }
+    if x >= lv.width || y >= lv.height {
+        return Err("window origin outside image".into());
+    }
+    let x1 = (x.saturating_add(w).min(lv.width)).saturating_sub(1);
+    let y1 = (y.saturating_add(h).min(lv.height)).saturating_sub(1);
+    let c0 = x / lv.tile_width;
+    let c1 = (x1 / lv.tile_width).min(lv.tiles_x - 1);
+    let r0 = y / lv.tile_height;
+    let r1 = (y1 / lv.tile_height).min(lv.tiles_y - 1);
+    let mut parts = Vec::new();
+    for row in r0..=r1 {
+        for col in c0..=c1 {
+            if let Some((off, len)) = lv.tile_range(col, row) {
+                parts.push(format!(
+                    "{{\"col\":{col},\"row\":{row},\"offset\":{off},\"length\":{len}}}"));
+            }
+        }
+    }
+    Ok(format!("[{}]", parts.join(",")))
 }
 
 #[cfg(test)]
@@ -938,5 +1002,84 @@ mod tests {
         check(builder.write_u32(&u32s).unwrap(), "uint", 32, u32s.iter().step_by(2).map(|v| *v as f64).collect());
         let i32s: Vec<i32> = (0..n).map(|i| -2_000_000_000 + i as i32 * 1_000).collect();
         check(builder.write_i32(&i32s).unwrap(), "int", 32, i32s.iter().step_by(2).map(|v| *v as f64).collect());
+    }
+
+    #[test]
+    fn cog_builder_check_len_rejects_overflow_and_zero_dims() {
+        assert!(CogBuilder::new(u32::MAX, u32::MAX, 2).check_len_impl(0).is_err());
+        assert!(CogBuilder::new(0, 16, 1).check_len_impl(0).is_err());
+        assert!(CogBuilder::new(16, 0, 1).check_len_impl(0).is_err());
+        assert!(CogBuilder::new(4, 4, 2).check_len_impl(32).is_ok());
+    }
+
+    #[test]
+    fn tiles_for_window_guards_zero_tile_size_and_clamps_grid() {
+        let mut builder = CogBuilder::new(16, 16, 1);
+        builder.set_overview_levels(Vec::new());
+        let bytes = builder.write_f32(&[1.0; 16 * 16]).unwrap();
+        let layout = GeoTiff::parse_cog_layout(&bytes).unwrap();
+
+        let mut zero_tw = layout.levels[0].clone();
+        zero_tw.tile_width = 0;
+        assert!(tiles_for_window_level(&zero_tw, 0, 0, 16, 16).is_err());
+
+        let mut zero_th = layout.levels[0].clone();
+        zero_th.tile_height = 0;
+        assert!(tiles_for_window_level(&zero_th, 0, 0, 16, 16).is_err());
+
+        let mut zero_grid = layout.levels[0].clone();
+        zero_grid.tiles_x = 0;
+        assert_eq!(tiles_for_window_level(&zero_grid, 0, 0, 16, 16).unwrap(), "[]");
+
+        let mut huge = layout.levels[0].clone();
+        huge.width = 1_000_000;
+        huge.height = 1_000_000;
+        huge.tile_width = 1;
+        huge.tile_height = 1;
+        huge.tiles_x = 1;
+        huge.tiles_y = 1;
+        // Clamping c1/r1 to tiles_x-1 / tiles_y-1 keeps this O(1) instead of 10^12 iterations.
+        let one = tiles_for_window_level(&huge, 0, 0, 1_000_000, 1_000_000).unwrap();
+        assert!(one.contains("\"col\":0,\"row\":0"), "{one}");
+        assert_eq!(tiles_for_window_level(&huge, 50, 50, 10, 10).unwrap(), "[]");
+    }
+
+    #[test]
+    fn stats_json_filters_non_finite_values() {
+        let mut builder = CogBuilder::new(2, 2, 1);
+        builder.set_overview_levels(Vec::new());
+        let bytes = builder.write_f32(&[1.0, f32::INFINITY, f32::NEG_INFINITY, 3.0]).unwrap();
+        let json = geotiff_stats(&bytes);
+        assert!(json.contains("\"valid\":2"), "{json}");
+        assert!(json.contains("\"min\":1"), "{json}");
+        assert!(json.contains("\"max\":3"), "{json}");
+        assert!(json.contains("\"mean\":2"), "{json}");
+    }
+
+    #[test]
+    fn err_json_and_geotiff_info_emit_valid_json() {
+        let msg = "bad \"quote\" \\slash\nline\t\x01end";
+        let e = err_json(msg);
+        assert!(e.contains("\\\"quote\\\""), "{e}");
+        assert!(e.contains("\\\\slash"), "{e}");
+        assert!(e.contains("\\nline\\t\\u0001end"), "{e}");
+        #[cfg(feature = "geoparquet")]
+        {
+            let v: serde_json::Value = serde_json::from_str(&e).unwrap();
+            assert_eq!(v["error"], msg);
+        }
+
+        let mut builder = CogBuilder::new(4, 4, 1);
+        builder.set_overview_levels(Vec::new());
+        builder.set_origin(f64::NAN, 10.0, 1.0);
+        let bytes = builder.write_f32(&[1.0; 16]).unwrap();
+        let info = geotiff_info(&bytes);
+        assert!(!info.contains("NaN"), "{info}");
+        assert!(!info.contains("inf"), "{info}");
+        #[cfg(feature = "geoparquet")]
+        {
+            let v: serde_json::Value = serde_json::from_str(&info).unwrap();
+            assert_eq!(v["ok"], true);
+        }
     }
 }

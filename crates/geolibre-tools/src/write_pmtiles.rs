@@ -70,7 +70,6 @@ impl Tool for WritePmTilesTool {
         let input = require_str(args, "input")?;
         let output = require_str(args, "output")?;
         let band_1based = args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1);
-        let band = (band_1based - 1) as isize;
         let colormap = match args.get("colormap").and_then(Value::as_str) {
             Some(c) => Colormap::parse(c)?,
             None => Colormap::Viridis,
@@ -81,12 +80,19 @@ impl Tool for WritePmTilesTool {
         };
 
         let raster = load_input_raster(input)?;
-        if band as usize >= raster.bands {
+        let band_idx = band_1based - 1;
+        if band_idx >= raster.bands as u64 {
             return Err(ToolError::Validation(format!(
                 "band {band_1based} out of range (raster has {} band(s))",
                 raster.bands
             )));
         }
+        let band = isize::try_from(band_idx).map_err(|_| {
+            ToolError::Validation(format!(
+                "band {band_1based} out of range (raster has {} band(s))",
+                raster.bands
+            ))
+        })?;
 
         ctx.progress.info("reprojecting to EPSG:3857");
         let merc: Raster = if raster.crs.epsg == Some(WEB_MERCATOR_EPSG) {
@@ -114,27 +120,35 @@ impl Tool for WritePmTilesTool {
         }
 
         let native = native_zoom(merc.cell_size_x.abs());
-        let min_zoom = args.get("min_zoom").and_then(Value::as_u64).map(|z| z as u32).unwrap_or(native);
-        let max_zoom = args
+        let min_zoom_u64 = args
+            .get("min_zoom")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(native));
+        if min_zoom_u64 > 24 {
+            return Err(ToolError::Validation("min_zoom must be <= 24".to_string()));
+        }
+        let max_zoom_u64 = args
             .get("max_zoom")
             .and_then(Value::as_u64)
-            .map(|z| z as u32)
-            .unwrap_or(min_zoom)
-            .max(min_zoom);
-        if max_zoom > 24 {
+            .unwrap_or(min_zoom_u64);
+        if max_zoom_u64 > 24 {
             return Err(ToolError::Validation("max_zoom must be <= 24".to_string()));
         }
+        let min_zoom = min_zoom_u64 as u32;
+        let max_zoom = (max_zoom_u64 as u32).max(min_zoom);
 
         let ex = merc.extent();
         let mut tiles: Vec<Tile> = Vec::new();
-        let mut total = 0usize;
+        let mut total = 0u64;
         for z in min_zoom..=max_zoom {
             let n = 1u64 << z;
             let span = (2.0 * ORIGIN) / n as f64;
             let (tx_min, tx_max) = tile_range(ex.x_min, ex.x_max, -ORIGIN, span, n);
             let (ty_min, ty_max) = tile_range(ORIGIN - ex.y_max, ORIGIN - ex.y_min, 0.0, span, n);
-            total += ((tx_max - tx_min + 1) as usize) * ((ty_max - ty_min + 1) as usize);
-            if total > MAX_TILES {
+            let count_this_zoom = (tx_max.saturating_sub(tx_min).saturating_add(1))
+                .saturating_mul(ty_max.saturating_sub(ty_min).saturating_add(1));
+            total = total.saturating_add(count_this_zoom);
+            if total > MAX_TILES as u64 {
                 return Err(ToolError::Validation(format!(
                     "tile pyramid would exceed {MAX_TILES} tiles; narrow the zoom range (min_zoom/max_zoom)"
                 )));
@@ -197,4 +211,94 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbcore::{AllowAllCapabilities, ProgressSink};
+    use wbraster::{CrsInfo, DataType, RasterConfig};
+
+    struct NullProgress;
+    impl ProgressSink for NullProgress {}
+
+    fn ctx() -> ToolContext<'static> {
+        ToolContext {
+            progress: &NullProgress,
+            capabilities: &AllowAllCapabilities,
+        }
+    }
+
+    fn merc_raster(span: f64) -> String {
+        let mut r = Raster::new(RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            x_min: -span,
+            y_min: -span,
+            cell_size: (2.0 * span) / 4.0,
+            cell_size_y: Some((2.0 * span) / 4.0),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: CrsInfo {
+                epsg: Some(WEB_MERCATOR_EPSG),
+                wkt: None,
+                proj4: None,
+            },
+            metadata: Vec::new(),
+        });
+        for row in 0..4 {
+            for col in 0..4 {
+                r.set(0, row, col, 1.0).unwrap();
+            }
+        }
+        let id = wbraster::memory_store::put_raster(r);
+        wbraster::memory_store::make_raster_memory_path(&id)
+    }
+
+    #[test]
+    fn rejects_u64_wraparound_zoom_and_band() {
+        let input = merc_raster(ORIGIN / 2.0);
+        let out = std::env::temp_dir().join(format!("pmtiles_wrap_{}.pmtiles", std::process::id()));
+
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output": out.to_str().unwrap(),
+            "min_zoom": 1u64 << 32,
+            "max_zoom": (1u64 << 32) + 1,
+        }))
+        .unwrap();
+        assert!(matches!(
+            WritePmTilesTool.run(&args, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+
+        let args_band: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output": out.to_str().unwrap(),
+            "band": (1u64 << 32) + 1,
+        }))
+        .unwrap();
+        assert!(matches!(
+            WritePmTilesTool.run(&args_band, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn rejects_zoom_24_world_extent_tile_overflow() {
+        let input = merc_raster(ORIGIN);
+        let out = std::env::temp_dir().join(format!("pmtiles_z24_{}.pmtiles", std::process::id()));
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output": out.to_str().unwrap(),
+            "min_zoom": 24,
+            "max_zoom": 24,
+        }))
+        .unwrap();
+        assert!(WritePmTilesTool.run(&args, &ctx()).is_err());
+        let _ = std::fs::remove_file(&out);
+    }
 }

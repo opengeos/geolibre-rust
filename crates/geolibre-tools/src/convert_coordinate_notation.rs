@@ -304,7 +304,10 @@ fn geodetic_to_utm(lat: f64, lon: f64) -> (i32, bool, f64, f64) {
 }
 
 /// Inverse: (zone, is_north, easting, northing) -> (lat, lon) degrees.
-fn utm_to_geodetic(zone: i32, is_north: bool, easting: f64, northing: f64) -> (f64, f64) {
+fn utm_to_geodetic(zone: i32, is_north: bool, easting: f64, northing: f64) -> Option<(f64, f64)> {
+    if !easting.is_finite() || !northing.is_finite() {
+        return None;
+    }
     let c = tm_constants();
     let lon0 = central_meridian(zone);
     let n_true = if is_north {
@@ -329,7 +332,12 @@ fn utm_to_geodetic(zone: i32, is_north: bool, easting: f64, northing: f64) -> (f
         phi += c.delta[j - 1] * (2.0 * jf * chi).sin();
     }
     let lam = lon0.to_radians() + eta_p.sinh().atan2(xi_p.cos());
-    (phi.to_degrees(), lam.to_degrees())
+    let lat = phi.to_degrees();
+    let lon = lam.to_degrees();
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    Some((lat, lon))
 }
 
 // ── MGRS lettering ───────────────────────────────────────────────────────────
@@ -416,6 +424,9 @@ fn geodetic_to_mgrs(lat: f64, lon: f64, precision: u32) -> String {
 /// Inverse: MGRS string -> (lat, lon). None on malformed input.
 pub(crate) fn mgrs_to_geodetic(s: &str) -> Option<(f64, f64)> {
     let up: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !up.is_ascii() {
+        return None;
+    }
     let up = up.to_ascii_uppercase();
     let bytes = up.as_bytes();
     let mut i = 0;
@@ -462,7 +473,7 @@ pub(crate) fn mgrs_to_geodetic(s: &str) -> Option<(f64, f64)> {
     }
     let northing = north100k + n_num;
 
-    let (lat, lon) = utm_to_geodetic(zone, band_is_north(band), easting, northing);
+    let (lat, lon) = utm_to_geodetic(zone, band_is_north(band), easting, northing)?;
     Some((lat, lon))
 }
 
@@ -665,7 +676,7 @@ fn parse_utm(s: &str) -> Option<(f64, f64)> {
     }
     let easting = nums[nums.len() - 2];
     let northing = nums[nums.len() - 1];
-    let (lat, lon) = utm_to_geodetic(zone, hemi == 'N', easting, northing);
+    let (lat, lon) = utm_to_geodetic(zone, hemi == 'N', easting, northing)?;
     Some((lat, lon))
 }
 
@@ -923,5 +934,16 @@ mod tests {
             "input": "a.geojson", "input_notation": "DD", "output_notation": "MGRS",
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn mgrs_rejects_non_ascii_without_panicking() {
+        assert!(mgrs_to_geodetic("18éé").is_none());
+        assert!(mgrs_to_geodetic("18SÜJ1234").is_none());
+    }
+
+    #[test]
+    fn utm_rejects_non_finite_result() {
+        assert!(parse_utm("18N 100000000000000000000 4306479").is_none());
     }
 }

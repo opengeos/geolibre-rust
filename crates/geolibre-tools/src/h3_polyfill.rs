@@ -28,6 +28,8 @@ use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_
 
 /// Default H3 resolution (see [`crate::vector_to_h3`]); 8 is ~0.7 km² cells.
 const DEFAULT_RESOLUTION: u8 = 8;
+/// Maximum number of H3 cells produced by a single polyfill run.
+const MAX_H3_CELLS: usize = 5_000_000;
 
 /// Covers input polygons with H3 cells at a chosen resolution.
 pub struct H3PolyfillTool;
@@ -126,7 +128,19 @@ impl Tool for H3PolyfillTool {
                     skipped += 1;
                     continue;
                 }
-                cells.extend(tiler.into_coverage().map(u64::from));
+                if tiler.coverage_size_hint() > MAX_H3_CELLS {
+                    return Err(ToolError::Validation(format!(
+                        "H3 polyfill would exceed maximum of {MAX_H3_CELLS} cells at resolution {res_u8}; use a coarser resolution or smaller polygon"
+                    )));
+                }
+                for cell in tiler.into_coverage() {
+                    cells.insert(u64::from(cell));
+                    if cells.len() > MAX_H3_CELLS {
+                        return Err(ToolError::Validation(format!(
+                            "H3 polyfill exceeded maximum of {MAX_H3_CELLS} cells at resolution {res_u8}; use a coarser resolution or smaller polygon"
+                        )));
+                    }
+                }
             }
         }
 
@@ -307,5 +321,28 @@ mod tests {
         let r = H3PolyfillTool.run(&args, &ctx()).unwrap();
         assert_eq!(r.outputs["skipped"], json!(1));
         assert_eq!(r.outputs["cell_count"], json!(0));
+    }
+
+    #[test]
+    fn rejects_excessive_cell_count_before_oom() {
+        let mut l = Layer::new("big")
+            .with_geom_type(GeometryType::Polygon)
+            .with_crs_epsg(4326);
+        let ring = vec![
+            Coord::xy(-10.0, 30.0),
+            Coord::xy(10.0, 30.0),
+            Coord::xy(10.0, 50.0),
+            Coord::xy(-10.0, 50.0),
+        ];
+        l.add_feature(Some(Geometry::polygon(ring, Vec::new())), &[])
+            .unwrap();
+        let id = wbvector::memory_store::put_vector(l);
+        let input = wbvector::memory_store::make_vector_memory_path(&id);
+        let args: ToolArgs =
+            serde_json::from_value(json!({ "input": input, "resolution": 15 })).unwrap();
+        assert!(matches!(
+            H3PolyfillTool.run(&args, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
     }
 }

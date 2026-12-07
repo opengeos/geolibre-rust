@@ -89,19 +89,25 @@ impl Tool for RenderPngTool {
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::Validation("missing required parameter 'output'".to_string()))?;
         let band_1based = args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1);
-        let band = (band_1based - 1) as isize;
         let colormap = match args.get("colormap").and_then(Value::as_str) {
             Some(c) => Colormap::parse(c)?,
             None => Colormap::Viridis,
         };
 
         let raster = load_input_raster(input)?;
-        if band as usize >= raster.bands {
+        let band_idx = band_1based - 1;
+        if band_idx >= raster.bands as u64 {
             return Err(ToolError::Validation(format!(
                 "band {band_1based} out of range (raster has {} band(s))",
                 raster.bands
             )));
         }
+        let band = isize::try_from(band_idx).map_err(|_| {
+            ToolError::Validation(format!(
+                "band {band_1based} out of range (raster has {} band(s))",
+                raster.bands
+            ))
+        })?;
 
         // Resolve the stretch range from args or the band's statistics.
         let stats = raster
@@ -115,12 +121,36 @@ impl Tool for RenderPngTool {
             ));
         }
 
-        let rows = raster.rows as isize;
-        let cols = raster.cols as isize;
+        let width_u32 = u32::try_from(raster.cols).map_err(|_| {
+            ToolError::Execution(format!(
+                "raster width {} exceeds PNG maximum dimension",
+                raster.cols
+            ))
+        })?;
+        let height_u32 = u32::try_from(raster.rows).map_err(|_| {
+            ToolError::Execution(format!(
+                "raster height {} exceeds PNG maximum dimension",
+                raster.rows
+            ))
+        })?;
+        let buf_len = raster
+            .rows
+            .checked_mul(raster.cols)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                ToolError::Execution(format!(
+                    "raster dimensions {}x{} overflow RGBA buffer size",
+                    raster.cols, raster.rows
+                ))
+            })?;
+        let rows = isize::try_from(raster.rows)
+            .map_err(|_| ToolError::Execution("raster height exceeds isize::MAX".to_string()))?;
+        let cols = isize::try_from(raster.cols)
+            .map_err(|_| ToolError::Execution("raster width exceeds isize::MAX".to_string()))?;
         let nodata = raster.nodata;
 
         ctx.progress.info("rendering");
-        let mut rgba = vec![0u8; (rows * cols * 4) as usize];
+        let mut rgba = vec![0u8; buf_len];
         for row in 0..rows {
             for col in 0..cols {
                 let v = raster.get(band, row, col);
@@ -137,7 +167,7 @@ impl Tool for RenderPngTool {
             ctx.progress.progress((row as f64 + 1.0) / rows as f64);
         }
 
-        let png = encode_png_rgba(&rgba, cols as u32, rows as u32)?;
+        let png = encode_png_rgba(&rgba, width_u32, height_u32)?;
         write_bytes(output, &png)?;
 
         let mut outputs = std::collections::BTreeMap::new();
@@ -161,4 +191,54 @@ fn write_bytes(path: &str, bytes: &[u8]) -> Result<(), ToolError> {
     }
     std::fs::write(path, bytes)
         .map_err(|e| ToolError::Execution(format!("failed writing output file: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbcore::{AllowAllCapabilities, ProgressSink};
+    use wbraster::{DataType, Raster, RasterConfig};
+
+    struct NullProgress;
+    impl ProgressSink for NullProgress {}
+
+    fn ctx() -> ToolContext<'static> {
+        ToolContext {
+            progress: &NullProgress,
+            capabilities: &AllowAllCapabilities,
+        }
+    }
+
+    #[test]
+    fn rejects_u64_out_of_range_band() {
+        let mut r = Raster::new(RasterConfig {
+            cols: 2,
+            rows: 2,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: Default::default(),
+            metadata: Vec::new(),
+        });
+        r.set(0, 0, 0, 1.0).unwrap();
+        let id = wbraster::memory_store::put_raster(r);
+        let input = wbraster::memory_store::make_raster_memory_path(&id);
+        let out = std::env::temp_dir().join(format!("render_png_band_{}.png", std::process::id()));
+
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output": out.to_str().unwrap(),
+            "band": u64::MAX,
+        }))
+        .unwrap();
+        assert!(matches!(
+            RenderPngTool.run(&args, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+        let _ = std::fs::remove_file(&out);
+    }
 }

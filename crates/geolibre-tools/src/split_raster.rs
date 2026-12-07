@@ -23,6 +23,9 @@ use wbraster::{Raster, RasterConfig, RasterFormat};
 use crate::common::load_input_raster;
 use crate::vector_common::{geometry_contains_point, load_input_layer, parse_optional_str};
 
+/// Maximum number of output tiles allowed per invocation.
+const MAX_TILES: u64 = 10_000;
+
 pub struct SplitRasterTool;
 
 impl Tool for SplitRasterTool {
@@ -96,6 +99,9 @@ impl Tool for SplitRasterTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
         require_str(args, "output_dir")?;
+        if let Some(bn) = parse_optional_str(args, "base_name")? {
+            validate_base_name(bn)?;
+        }
         let method = parse_method(args)?;
         if matches!(method, Method::Polygons) && parse_optional_str(args, "polygons")?.is_none() {
             return Err(ToolError::Validation(
@@ -108,9 +114,13 @@ impl Tool for SplitRasterTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output_dir = require_str(args, "output_dir")?;
-        let base_name = parse_optional_str(args, "base_name")?.unwrap_or("tile");
+        let base_name = match parse_optional_str(args, "base_name")? {
+            Some(bn) => validate_base_name(bn)?,
+            None => "tile",
+        };
         let method = parse_method(args)?;
-        let overlap = parse_usize(args, "overlap")?.unwrap_or(0) as isize;
+        let overlap = parse_usize(args, "overlap")?.unwrap_or(0);
+        let overlap_i = isize::try_from(overlap).unwrap_or(isize::MAX);
         let ext = match parse_optional_str(args, "format")?.map(str::to_ascii_lowercase) {
             None => "tif".to_string(),
             Some(e) if e == "tif" || e == "tiff" || e == "png" => e,
@@ -122,8 +132,10 @@ impl Tool for SplitRasterTool {
         };
 
         let raster = load_input_raster(input)?;
-        let rows = raster.rows as isize;
-        let cols = raster.cols as isize;
+        let rows = isize::try_from(raster.rows)
+            .map_err(|_| ToolError::Execution("raster height exceeds isize::MAX".to_string()))?;
+        let cols = isize::try_from(raster.cols)
+            .map_err(|_| ToolError::Execution("raster width exceeds isize::MAX".to_string()))?;
         std::fs::create_dir_all(output_dir)
             .map_err(|e| ToolError::Execution(format!("failed creating output dir: {e}")))?;
 
@@ -131,14 +143,28 @@ impl Tool for SplitRasterTool {
         let mut windows: Vec<Window> = Vec::new();
         match method {
             Method::Count => {
-                let nx = parse_usize(args, "num_x")?.unwrap_or(2).max(1) as isize;
-                let ny = parse_usize(args, "num_y")?.unwrap_or(2).max(1) as isize;
-                for iy in 0..ny {
-                    for ix in 0..nx {
-                        let c0 = ix * cols / nx;
-                        let c1 = (ix + 1) * cols / nx;
-                        let r0 = iy * rows / ny;
-                        let r1 = (iy + 1) * rows / ny;
+                let nx_u = parse_usize(args, "num_x")?.unwrap_or(2).max(1) as u64;
+                let ny_u = parse_usize(args, "num_y")?.unwrap_or(2).max(1) as u64;
+                let total_tiles = nx_u.checked_mul(ny_u).ok_or_else(|| {
+                    ToolError::Validation(format!(
+                        "num_x * num_y exceeds maximum of {MAX_TILES} tiles"
+                    ))
+                })?;
+                if total_tiles > MAX_TILES {
+                    return Err(ToolError::Validation(format!(
+                        "num_x * num_y ({total_tiles}) exceeds maximum of {MAX_TILES} tiles"
+                    )));
+                }
+                let cols_u = raster.cols as u64;
+                let rows_u = raster.rows as u64;
+                for iy in 0..ny_u {
+                    for ix in 0..nx_u {
+                        let c0 = ((u128::from(ix) * u128::from(cols_u)) / u128::from(nx_u)) as isize;
+                        let c1 =
+                            ((u128::from(ix + 1) * u128::from(cols_u)) / u128::from(nx_u)) as isize;
+                        let r0 = ((u128::from(iy) * u128::from(rows_u)) / u128::from(ny_u)) as isize;
+                        let r1 =
+                            ((u128::from(iy + 1) * u128::from(rows_u)) / u128::from(ny_u)) as isize;
                         if c1 > c0 && r1 > r0 {
                             windows.push(Window {
                                 name: format!("{base_name}_r{iy}_c{ix}.{ext}"),
@@ -153,22 +179,34 @@ impl Tool for SplitRasterTool {
                 }
             }
             Method::Size => {
-                let tx = parse_usize(args, "tile_size_x")?.unwrap_or(256).max(1) as isize;
-                let ty = parse_usize(args, "tile_size_y")?.unwrap_or(256).max(1) as isize;
-                let mut iy = 0;
-                let mut r0 = 0;
-                while r0 < rows {
-                    let r1 = (r0 + ty).min(rows);
-                    let mut ix = 0;
-                    let mut c0 = 0;
-                    while c0 < cols {
-                        let c1 = (c0 + tx).min(cols);
+                let tx = parse_usize(args, "tile_size_x")?.unwrap_or(256).max(1);
+                let ty = parse_usize(args, "tile_size_y")?.unwrap_or(256).max(1);
+                let nx_tiles = (raster.cols as u64).div_ceil(tx as u64);
+                let ny_tiles = (raster.rows as u64).div_ceil(ty as u64);
+                let total_tiles = nx_tiles.checked_mul(ny_tiles).ok_or_else(|| {
+                    ToolError::Validation(format!(
+                        "tile count exceeds maximum of {MAX_TILES} tiles"
+                    ))
+                })?;
+                if total_tiles > MAX_TILES {
+                    return Err(ToolError::Validation(format!(
+                        "tile grid ({total_tiles} tiles) exceeds maximum of {MAX_TILES} tiles"
+                    )));
+                }
+                let mut iy = 0usize;
+                let mut r0 = 0usize;
+                while r0 < raster.rows {
+                    let r1 = r0.checked_add(ty).unwrap_or(raster.rows).min(raster.rows);
+                    let mut ix = 0usize;
+                    let mut c0 = 0usize;
+                    while c0 < raster.cols {
+                        let c1 = c0.checked_add(tx).unwrap_or(raster.cols).min(raster.cols);
                         windows.push(Window {
                             name: format!("{base_name}_r{iy}_c{ix}.{ext}"),
-                            c0,
-                            r0,
-                            c1,
-                            r1,
+                            c0: c0 as isize,
+                            r0: r0 as isize,
+                            c1: c1 as isize,
+                            r1: r1 as isize,
                             clip: None,
                         });
                         c0 = c1;
@@ -179,7 +217,11 @@ impl Tool for SplitRasterTool {
                 }
             }
             Method::Polygons => {
-                let path = parse_optional_str(args, "polygons")?.unwrap();
+                let path = parse_optional_str(args, "polygons")?.ok_or_else(|| {
+                    ToolError::Validation(
+                        "split_method 'polygons' requires a 'polygons' layer".to_string(),
+                    )
+                })?;
                 let layer = load_input_layer(path)?;
                 for (i, f) in layer.features.iter().enumerate() {
                     let Some(geom) = f.geometry.as_ref() else {
@@ -214,11 +256,11 @@ impl Tool for SplitRasterTool {
         let mut written = Vec::new();
         let n = windows.len();
         for (idx, w) in windows.iter().enumerate() {
-            // Apply overlap padding, clamped to the raster.
-            let c0 = (w.c0 - overlap).max(0);
-            let r0 = (w.r0 - overlap).max(0);
-            let c1 = (w.c1 + overlap).min(cols);
-            let r1 = (w.r1 + overlap).min(rows);
+            // Apply overlap padding with checked arithmetic, clamped to the raster.
+            let c0 = w.c0.checked_sub(overlap_i).unwrap_or(0).max(0);
+            let r0 = w.r0.checked_sub(overlap_i).unwrap_or(0).max(0);
+            let c1 = w.c1.checked_add(overlap_i).unwrap_or(cols).min(cols);
+            let r1 = w.r1.checked_add(overlap_i).unwrap_or(rows).min(rows);
             let path = format!("{}/{}", output_dir.trim_end_matches('/'), w.name);
             write_tile(&raster, c0, r0, c1, r1, w.clip.as_ref(), &path)?;
             written.push(path);
@@ -369,6 +411,23 @@ fn parse_usize(args: &ToolArgs, key: &str) -> Result<Option<usize>, ToolError> {
     }
 }
 
+fn validate_base_name(name: &str) -> Result<&str, ToolError> {
+    let stem = name.trim();
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains("..")
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains('\0')
+    {
+        return Err(ToolError::Validation(format!(
+            "invalid 'base_name' '{name}': must be a non-empty filename stem without path separators, '..', or NUL bytes"
+        )));
+    }
+    Ok(stem)
+}
+
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)
         .and_then(Value::as_str)
@@ -489,5 +548,65 @@ mod tests {
             "polygons needs layer"
         );
         assert!(bad(json!({ "input": "x.tif", "output_dir": "/d" })).is_ok());
+    }
+
+    #[test]
+    fn rejects_unsafe_base_name() {
+        for bad_name in ["../evil", "a/b", "a\\b", "..", ".", "bad\0name"] {
+            let args: ToolArgs = serde_json::from_value(json!({
+                "input": "x.tif",
+                "output_dir": "/d",
+                "base_name": bad_name,
+            }))
+            .unwrap();
+            assert!(
+                SplitRasterTool.validate(&args).is_err(),
+                "expected validate error for base_name {bad_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caps_tile_grid_and_handles_large_overlap_and_missing_polygons() {
+        let dir = tmp_dir("hardened");
+        let input = raster_path(4, 4);
+
+        // Exceeding 10,000 tiles in count mode must return Validation error.
+        let args_many: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output_dir": dir,
+            "split_method": "count",
+            "num_x": 101,
+            "num_y": 100,
+        }))
+        .unwrap();
+        assert!(matches!(
+            SplitRasterTool.run(&args_many, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+
+        // Missing polygons parameter passed directly to run() must return Err, not panic.
+        let args_poly: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output_dir": dir,
+            "split_method": "polygons",
+        }))
+        .unwrap();
+        assert!(matches!(
+            SplitRasterTool.run(&args_poly, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+
+        // Extreme overlap must use checked arithmetic without overflowing.
+        let out = run(json!({
+            "input": input,
+            "output_dir": dir,
+            "split_method": "count",
+            "num_x": 2,
+            "num_y": 2,
+            "overlap": i64::MAX,
+        }));
+        assert_eq!(out.outputs["tile_count"], json!(4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

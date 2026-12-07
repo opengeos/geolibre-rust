@@ -31,6 +31,8 @@ use crate::common::{parse_optional_output, write_or_store_output};
 use crate::lidar_common::load_input_cloud;
 
 const NODATA: f64 = -9999.0;
+/// Maximum number of raster grid cells allocated before refusing the run.
+const MAX_GRID_CELLS: usize = 25_000_000;
 
 pub struct LasHeightMetricsTool;
 
@@ -115,12 +117,12 @@ impl Tool for LasHeightMetricsTool {
             return Err(ToolError::Execution("point cloud is empty".to_string()));
         }
 
-        // Bounds over included points (height >= min_height).
+        // Bounds over included finite points (height >= min_height).
         let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
         let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut n_incl = 0usize;
         for p in &cloud.points {
-            if p.z < prm.min_height {
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() || p.z < prm.min_height {
                 continue;
             }
             min_x = min_x.min(p.x);
@@ -137,9 +139,31 @@ impl Tool for LasHeightMetricsTool {
         }
 
         let cell = prm.cell_size;
-        let cols = (((max_x - min_x) / cell).ceil() as usize).max(1);
-        let rows = (((max_y - min_y) / cell).ceil() as usize).max(1);
-        let n_cells = rows * cols;
+        let span_x = (max_x - min_x) / cell;
+        let span_y = (max_y - min_y) / cell;
+        if !span_x.is_finite()
+            || !span_y.is_finite()
+            || span_x < 0.0
+            || span_y < 0.0
+            || span_x > MAX_GRID_CELLS as f64
+            || span_y > MAX_GRID_CELLS as f64
+        {
+            return Err(ToolError::Validation(format!(
+                "output grid exceeds maximum of {MAX_GRID_CELLS} cells; increase 'cell_size'"
+            )));
+        }
+        let cols = (span_x.ceil() as usize).max(1);
+        let rows = (span_y.ceil() as usize).max(1);
+        let n_cells = rows.checked_mul(cols).ok_or_else(|| {
+            ToolError::Validation(format!(
+                "output grid ({rows}x{cols}) overflows maximum of {MAX_GRID_CELLS} cells; increase 'cell_size'"
+            ))
+        })?;
+        if n_cells > MAX_GRID_CELLS {
+            return Err(ToolError::Validation(format!(
+                "output grid ({rows}x{cols} = {n_cells} cells) exceeds maximum of {MAX_GRID_CELLS} cells; increase 'cell_size'"
+            )));
+        }
 
         ctx.progress.info(&format!(
             "{n_incl}/{n_pts} point(s) above {:.2}; {rows}x{cols} grid @ {cell}",
@@ -149,7 +173,7 @@ impl Tool for LasHeightMetricsTool {
         // Bin heights per cell.
         let mut bins: Vec<Vec<f64>> = vec![Vec::new(); n_cells];
         for p in &cloud.points {
-            if p.z < prm.min_height {
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() || p.z < prm.min_height {
                 continue;
             }
             let mut col = ((p.x - min_x) / cell).floor() as isize;
@@ -587,5 +611,41 @@ mod tests {
         assert!(bad(json!({ "input": "a.laz", "height_percentiles": "150" })).is_err());
         assert!(bad(json!({ "input": "a.laz", "cell_size": 0 })).is_err());
         assert!(bad(json!({ "input": "a.laz" })).is_ok());
+    }
+
+    #[test]
+    fn filters_non_finite_points_and_caps_grid_cells() {
+        // Non-finite x/y/z points must be ignored instead of poisoning bounds.
+        let pts = vec![
+            (f64::NAN, 0.0, 5.0),
+            (f64::INFINITY, 0.0, 5.0),
+            (2.0, 2.0, f64::NAN),
+            (2.0, 2.0, 10.0),
+            (2.0, 2.0, 20.0),
+        ];
+        let (out, r) = run(json!({
+            "input": cloud_of(&pts),
+            "cell_size": 10.0,
+            "metrics": "mean",
+            "height_percentiles": "",
+            "min_points": 1,
+        }));
+        assert_eq!(out.outputs["points_used"], json!(2));
+        assert!((r.get(0, 0, 0) - 15.0).abs() < 1e-5);
+
+        // Huge spatial extent causing rows * cols overflow / cap breach must return Validation error.
+        let huge = vec![(0.0, 0.0, 5.0), (1e10, 1e10, 5.0)];
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": cloud_of(&huge),
+            "cell_size": 1.0,
+            "metrics": "mean",
+            "height_percentiles": "",
+            "min_points": 1,
+        }))
+        .unwrap();
+        assert!(matches!(
+            LasHeightMetricsTool.run(&args, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
     }
 }

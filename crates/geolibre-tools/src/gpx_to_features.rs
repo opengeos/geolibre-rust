@@ -240,8 +240,8 @@ fn read_lat_lon(e: &BytesStart) -> (Option<f64>, Option<f64>) {
         // lat/lon are plain decimal numbers, so no XML unescaping is needed.
         let val = attr.value.trim().parse::<f64>().ok();
         match key.as_ref().as_bytes() {
-            b"lat" => lat = val,
-            b"lon" => lon = val,
+            b"lat" => lat = val.filter(|v| v.is_finite() && (-90.0..=90.0).contains(v)),
+            b"lon" => lon = val.filter(|v| v.is_finite() && (-180.0..=180.0).contains(v)),
             _ => {}
         }
     }
@@ -250,32 +250,32 @@ fn read_lat_lon(e: &BytesStart) -> (Option<f64>, Option<f64>) {
 
 /// Streaming pull-parse of a GPX document into waypoints and track/route lines.
 ///
-/// Tracks a small amount of context so the ambiguous `<name>` element is routed
-/// to the enclosing point, track, or route, and so `<ele>`/`<time>` land on the
-/// point currently being built.
+/// Tracks the element tag stack so `<name>` is routed only when it is a direct
+/// child of a point, track, or route, and `<ele>`/`<time>` land only on the
+/// enclosing point.
 fn parse_gpx(text: &str) -> Result<ParsedGpx, ToolError> {
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
 
     let mut waypoints: Vec<Waypoint> = Vec::new();
     let mut lines: Vec<GpxLine> = Vec::new();
 
+    // Active element stack for parent-aware child routing.
+    let mut stack: Vec<Vec<u8>> = Vec::new();
     // Point currently being built (from wpt/trkpt/rtept).
     let mut cur_pt: Option<PendingPoint> = None;
     // Line being assembled (track segment or route) and its name.
     let mut cur_line: Option<Vec<(f64, f64)>> = None;
     let mut track_name: Option<String> = None;
     let mut route_name: Option<String> = None;
-    let mut in_trk = false;
-    let mut in_rte = false;
     // Child text element currently being collected ("ele"/"time"/"name").
-    let mut collecting: Option<Vec<u8>> = None;
+    let mut collecting = false;
     let mut text_buf = String::new();
 
     // Handles a Start (or Empty, via the caller) element open.
     macro_rules! on_open {
         ($e:expr) => {{
             let name = $e.local_name().as_ref().as_bytes().to_vec();
+            let parent = stack.last().map(Vec::as_slice);
             match name.as_slice() {
                 b"wpt" | b"trkpt" | b"rtept" => {
                     let (lat, lon) = read_lat_lon(&$e);
@@ -286,61 +286,79 @@ fn parse_gpx(text: &str) -> Result<ParsedGpx, ToolError> {
                     });
                 }
                 b"trk" => {
-                    in_trk = true;
                     track_name = None;
                 }
                 b"trkseg" => {
                     cur_line = Some(Vec::new());
                 }
                 b"rte" => {
-                    in_rte = true;
                     route_name = None;
                     cur_line = Some(Vec::new());
                 }
-                b"ele" | b"time" | b"name" => {
-                    collecting = Some(name);
+                b"ele" | b"time" if matches!(parent, Some(b"wpt" | b"trkpt" | b"rtept")) => {
+                    collecting = true;
+                    text_buf.clear();
+                }
+                b"name"
+                    if matches!(
+                        parent,
+                        Some(b"wpt" | b"trkpt" | b"rtept" | b"trk" | b"rte")
+                    ) =>
+                {
+                    collecting = true;
                     text_buf.clear();
                 }
                 _ => {}
             }
+            stack.push(name);
         }};
     }
 
     // Handles a matching End element close.
     macro_rules! on_close {
         ($name:expr) => {{
+            stack.pop();
+            let parent = stack.last().map(Vec::as_slice);
             match $name.as_slice() {
-                b"ele" => {
+                b"ele" if matches!(parent, Some(b"wpt" | b"trkpt" | b"rtept")) => {
                     if let Some(p) = cur_pt.as_mut() {
-                        p.ele = text_buf.trim().parse::<f64>().ok();
+                        p.ele = text_buf
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite());
                     }
-                    collecting = None;
+                    collecting = false;
+                    text_buf.clear();
                 }
-                b"time" => {
+                b"time" if matches!(parent, Some(b"wpt" | b"trkpt" | b"rtept")) => {
                     if let Some(p) = cur_pt.as_mut() {
                         let t = text_buf.trim();
                         if !t.is_empty() {
                             p.time = Some(t.to_string());
                         }
                     }
-                    collecting = None;
+                    collecting = false;
+                    text_buf.clear();
                 }
                 b"name" => {
-                    let t = text_buf.trim().to_string();
-                    if let Some(p) = cur_pt.as_mut() {
+                    if collecting {
+                        let t = text_buf.trim().to_string();
                         if !t.is_empty() {
-                            p.name = Some(t);
+                            match parent {
+                                Some(b"wpt" | b"trkpt" | b"rtept") => {
+                                    if let Some(p) = cur_pt.as_mut() {
+                                        p.name = Some(t);
+                                    }
+                                }
+                                Some(b"rte") => route_name = Some(t),
+                                Some(b"trk") => track_name = Some(t),
+                                _ => {}
+                            }
                         }
-                    } else if in_rte {
-                        if !t.is_empty() {
-                            route_name = Some(t);
-                        }
-                    } else if in_trk {
-                        if !t.is_empty() {
-                            track_name = Some(t);
-                        }
+                        collecting = false;
+                        text_buf.clear();
                     }
-                    collecting = None;
                 }
                 b"wpt" => {
                     if let Some(PendingPoint {
@@ -382,7 +400,6 @@ fn parse_gpx(text: &str) -> Result<ParsedGpx, ToolError> {
                     }
                 }
                 b"trk" => {
-                    in_trk = false;
                     track_name = None;
                 }
                 b"rte" => {
@@ -393,7 +410,6 @@ fn parse_gpx(text: &str) -> Result<ParsedGpx, ToolError> {
                             coords,
                         });
                     }
-                    in_rte = false;
                     route_name = None;
                 }
                 _ => {}
@@ -410,7 +426,21 @@ fn parse_gpx(text: &str) -> Result<ParsedGpx, ToolError> {
                 on_close!(name);
             }
             Ok(Event::Text(e)) => {
-                if collecting.is_some() {
+                if collecting {
+                    text_buf.push_str(&e);
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if collecting {
+                    if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        text_buf.push(ch);
+                    } else if let Some(rep) = quick_xml::escape::resolve_predefined_entity(&e) {
+                        text_buf.push_str(rep);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if collecting {
                     text_buf.push_str(&e);
                 }
             }
@@ -581,5 +611,68 @@ mod tests {
         };
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({ "input": "/some/file.gpx" })).is_ok());
+    }
+
+    #[test]
+    fn decodes_xml_entities_and_cdata_in_names() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <wpt lat="35.0" lon="-83.0">
+    <name>Rock &amp; Roll &lt; &#67;</name>
+  </wpt>
+  <wpt lat="36.0" lon="-84.0">
+    <name><![CDATA[C & D <raw>]]></name>
+  </wpt>
+</gpx>"#;
+        let parsed = parse_gpx(body).unwrap();
+        assert_eq!(parsed.waypoints.len(), 2);
+        assert_eq!(parsed.waypoints[0].name.as_deref(), Some("Rock & Roll < C"));
+        assert_eq!(parsed.waypoints[1].name.as_deref(), Some("C & D <raw>"));
+    }
+
+    #[test]
+    fn nested_extension_and_link_names_do_not_overwrite_parent_names() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <wpt lat="35.0" lon="-83.0">
+    <name>Real Wpt</name>
+    <link href="https://example.com"><name>Link Name</name></link>
+    <extensions><name>Ext Name</name></extensions>
+  </wpt>
+  <trk>
+    <name>Real Track</name>
+    <link href="https://example.com"><name>Track Link</name></link>
+    <extensions><name>Track Ext</name></extensions>
+    <trkseg>
+      <trkpt lat="35.0" lon="-83.0"/>
+      <trkpt lat="35.1" lon="-83.1"/>
+    </trkseg>
+  </trk>
+  <rte>
+    <name>Real Route</name>
+    <extensions><name>Route Ext</name></extensions>
+    <rtept lat="35.0" lon="-83.0"/>
+    <rtept lat="35.2" lon="-83.2"/>
+  </rte>
+</gpx>"#;
+        let parsed = parse_gpx(body).unwrap();
+        assert_eq!(parsed.waypoints[0].name.as_deref(), Some("Real Wpt"));
+        assert_eq!(parsed.lines[0].name.as_deref(), Some("Real Track"));
+        assert_eq!(parsed.lines[1].name.as_deref(), Some("Real Route"));
+    }
+
+    #[test]
+    fn rejects_non_finite_or_out_of_range_coords_and_non_finite_ele() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <wpt lat="NaN" lon="-83.0"><name>BadNaN</name></wpt>
+  <wpt lat="95.0" lon="-83.0"><name>BadLat</name></wpt>
+  <wpt lat="35.0" lon="181.0"><name>BadLon</name></wpt>
+  <wpt lat="35.0" lon="-83.0"><ele>NaN</ele><name>GoodWpt</name></wpt>
+</gpx>"#;
+        let parsed = parse_gpx(body).unwrap();
+        assert_eq!(parsed.waypoints.len(), 1);
+        assert_eq!(parsed.waypoints[0].name.as_deref(), Some("GoodWpt"));
+        assert_eq!(parsed.waypoints[0].ele, None);
     }
 }

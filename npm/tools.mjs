@@ -10,10 +10,11 @@
 //     input: { "dem.tif": demBytes },   // Uint8Array, placed under /work
 //   });
 //   const slopeCog = files["slope.tif"];  // Uint8Array
-import { WASI, File, OpenFile, ConsoleStdout, PreopenDirectory } from "@bjorn3/browser_wasi_shim";
+import { WASI, File, Directory, OpenFile, ConsoleStdout, PreopenDirectory } from "@bjorn3/browser_wasi_shim";
 import initGeoLibre, { CogBuilder, CogStream, GeoTiffReader, PmtilesExtractor, transform_bbox_epsg, transform_points_epsg } from "./geolibre_wasm.js";
 
 let _module = null;
+let _modulePromise = null;
 let _libraryReady = null;
 const COG_SUBSET_TOOL_ID = "extract_cog_subset";
 const WMS_SUBSET_TOOL_ID = "extract_wms_subset";
@@ -97,29 +98,53 @@ const XYZ_SUBSET_MANIFEST = {
 /**
  * Compile the WASI tool runner once. In browsers/bundlers it loads the bundled
  * `geolibre-cli.wasm` relative to this module. In Node (no fetch of file URLs),
- * pass the wasm bytes or a URL/Response explicitly.
+ * pass the wasm bytes or a URL/Response explicitly. Concurrent calls made while
+ * compilation is in flight share the first call's promise (first-call-wins,
+ * matching the cached module behavior after initialization completes).
  * @param {URL|Response|BufferSource|string} [source]
  * @returns {Promise<WebAssembly.Module>}
  */
-export async function initTools(source) {
-  if (_module) return _module;
-  if (!source) source = new URL("./geolibre-cli.wasm", import.meta.url);
-  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
-    _module = await WebAssembly.compile(source);
-  } else if (source instanceof Response) {
-    _module = await WebAssembly.compileStreaming(source);
-  } else {
-    _module = await WebAssembly.compileStreaming(fetch(source));
-  }
-  return _module;
+export function initTools(source) {
+  if (_module) return Promise.resolve(_module);
+  if (_modulePromise) return _modulePromise;
+  const compile = (async () => {
+    const src = source || new URL("./geolibre-cli.wasm", import.meta.url);
+    let mod;
+    if (ArrayBuffer.isView(src) || src instanceof ArrayBuffer) {
+      mod = await WebAssembly.compile(src);
+    } else if (src instanceof Response) {
+      mod = await WebAssembly.compileStreaming(src);
+    } else {
+      mod = await WebAssembly.compileStreaming(fetch(src));
+    }
+    _module = mod;
+    return mod;
+  })();
+  _modulePromise = compile.catch((err) => {
+    _modulePromise = null;
+    throw err;
+  });
+  return _modulePromise;
 }
 
-async function initLibrary() {
-  if (!_libraryReady) _libraryReady = initGeoLibre();
+function initLibrary() {
+  if (!_libraryReady) {
+    _libraryReady = Promise.resolve().then(() => initGeoLibre()).catch((err) => {
+      _libraryReady = null;
+      throw err;
+    });
+  }
   return _libraryReady;
 }
 
-// Resolve one input value to bytes: a Uint8Array/ArrayBuffer as-is, or an
+function toUint8Array(value) {
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return new Uint8Array(value);
+}
+
+// Resolve one input value to bytes: a BufferSource as-is, or an
 // http(s) URL string to fetch. Format-agnostic (raster or vector).
 async function materializeInput(value) {
   if (typeof value === "string") {
@@ -127,10 +152,76 @@ async function materializeInput(value) {
       throw new Error(`input string must be an http(s) URL, got: ${value}`);
     // A User-Agent helps with CDNs that reject non-browser agents (browsers
     // ignore this header and send their own; Node/undici honors it).
-    const resp = await fetch(value, { headers: { "User-Agent": "Mozilla/5.0 (geolibre-wasm)" } });
+    const fetchOpts = { headers: { "User-Agent": "Mozilla/5.0 (geolibre-wasm)" } };
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      fetchOpts.signal = AbortSignal.timeout(120_000);
+    }
+    const resp = await fetch(value, fetchOpts);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${value}`);
     return new Uint8Array(await resp.arrayBuffer());
   }
-  return new Uint8Array(value);
+  return toUint8Array(value);
+}
+
+function parseInputPath(rawKey) {
+  if (typeof rawKey !== "string" || rawKey.length === 0 || rawKey.startsWith("/")) {
+    throw new Error(`invalid input file path: ${JSON.stringify(rawKey)}`);
+  }
+  const parts = rawKey.split("/");
+  for (const part of parts) {
+    if (part === "" || part === "." || part === ".." || part.includes("\0")) {
+      throw new Error(`invalid input file path: ${JSON.stringify(rawKey)}`);
+    }
+  }
+  return parts;
+}
+
+function setOutputFile(files, key, data) {
+  Object.defineProperty(files, key, {
+    value: data,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+async function buildWorkTree(inputFiles) {
+  const inNames = new Set();
+  const materialized = await Promise.all(
+    Object.entries(inputFiles || {}).map(async ([k, v]) => {
+      const parts = parseInputPath(k);
+      return [parts, await materializeInput(v)];
+    }),
+  );
+  const root = new Map();
+  for (const [parts, bytes] of materialized) {
+    let dir = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      let next = dir.get(seg);
+      if (next === undefined) {
+        next = new Map();
+        dir.set(seg, next);
+      } else if (!(next instanceof Map)) {
+        throw new Error(`input file path conflict at "${parts.slice(0, i + 1).join("/")}"`);
+      }
+      dir = next;
+    }
+    const leaf = parts[parts.length - 1];
+    if (dir.get(leaf) instanceof Map) {
+      throw new Error(`input file path conflict at "${parts.join("/")}"`);
+    }
+    dir.set(leaf, new File(bytes));
+    inNames.add(parts.join("/"));
+  }
+  const toWasiContents = (map) => {
+    const out = new Map();
+    for (const [name, entry] of map) {
+      out.set(name, entry instanceof Map ? new Directory(toWasiContents(entry)) : entry);
+    }
+    return out;
+  };
+  return { contents: toWasiContents(root), inNames };
 }
 
 // Build a readable message for a guest trap out of what the tool printed to
@@ -144,10 +235,7 @@ function describeTrap(argv, err, stdout) {
 
 async function exec(argv, inputFiles) {
   const mod = await initTools();
-  const inNames = new Set(Object.keys(inputFiles));
-  const entries = await Promise.all(
-    Object.entries(inputFiles).map(async ([k, v]) => [k, new File(await materializeInput(v))]));
-  const contents = new Map(entries);
+  const { contents, inNames } = await buildWorkTree(inputFiles);
   const work = new PreopenDirectory("/work", contents);
   const stdout = [];
   const fds = [
@@ -177,8 +265,8 @@ async function exec(argv, inputFiles) {
       const rel = prefix ? `${prefix}/${name}` : name;
       if (entry && entry.contents) {
         walk(entry, rel); // subdirectory
-      } else if (entry && entry.data && !(prefix === "" && inNames.has(name))) {
-        files[rel] = entry.data; // new file (top-level inputs excluded)
+      } else if (entry && entry.data && !inNames.has(rel)) {
+        setOutputFile(files, rel, entry.data); // new file (inputs excluded)
       }
     }
   };
@@ -191,7 +279,11 @@ async function exec(argv, inputFiles) {
  * @returns {Promise<string[]>}
  */
 export async function listTools() {
-  const { stdout } = await exec(["list"], {});
+  const { exitCode, stdout } = await exec(["list"], {});
+  if (exitCode !== 0) {
+    const detail = stdout.join("\n").trim();
+    throw new Error(detail ? `list failed (exit ${exitCode}): ${detail}` : `list failed (exit ${exitCode})`);
+  }
   const tools = stdout.map((s) => s.trim()).filter(Boolean);
   if (!tools.includes(COG_SUBSET_TOOL_ID)) tools.push(COG_SUBSET_TOOL_ID);
   if (!tools.includes(WMS_SUBSET_TOOL_ID)) tools.push(WMS_SUBSET_TOOL_ID);
@@ -205,7 +297,11 @@ export async function listTools() {
  * @returns {Promise<object[]>}
  */
 export async function listManifests() {
-  const { stdout } = await exec(["manifests"], {});
+  const { exitCode, stdout } = await exec(["manifests"], {});
+  if (exitCode !== 0) {
+    const detail = stdout.join("\n").trim();
+    throw new Error(detail ? `manifests failed (exit ${exitCode}): ${detail}` : `manifests failed (exit ${exitCode})`);
+  }
   const manifests = JSON.parse(stdout.join(""));
   if (!manifests.some((m) => m.id === COG_SUBSET_TOOL_ID)) {
     manifests.push(COG_SUBSET_MANIFEST);
@@ -347,9 +443,9 @@ function osmChunks([west, south, east, north], flags) {
 }
 
 async function runOsmDownloadTool(args, inputFiles) {
-  const flags = parseFlagArgs(args);
   const stdout = [];
   try {
+    const flags = parseFlagArgs(args);
     let bbox = ["west", "south", "east", "north"].map((key) => Number(flags[key]));
     if (bbox.some((value) => !Number.isFinite(value))) throw new Error("west, south, east, and north must be numbers");
     const inputEpsg = Number(flags.input_extent_epsg ?? 4326);
@@ -423,7 +519,7 @@ async function fetchOverpass(endpoint, query, timeoutSeconds) {
 }
 
 function parseFlagArgs(args) {
-  const out = {};
+  const out = Object.create(null);
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (!token.startsWith("--")) continue;
@@ -462,6 +558,13 @@ function parseOptionalInteger(raw, name) {
   return value;
 }
 
+function parseOptionalNonNegInteger(raw, name) {
+  if (raw == null || raw === true || String(raw).trim() === "") return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) throw new Error(`--${name} must be a non-negative integer`);
+  return value;
+}
+
 function parseOptionalEpsg(raw, name) {
   if (raw == null || raw === true || String(raw).trim() === "") return undefined;
   const value = Number(raw);
@@ -476,23 +579,25 @@ function outputKey(path) {
 }
 
 async function runCogSubsetTool(args, inputFiles) {
-  const flags = parseFlagArgs(args);
-  const url = flags.url;
-  const inputPath = flags.input;
-  const bbox = parseBbox(flags.bbox);
-  const bboxCrs = Number(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs);
-  const level = parseOptionalNumber(flags.level, "level");
-  const resolution = parseOptionalNumber(flags.resolution, "resolution");
-  const outputCrs = parseOptionalEpsg(flags.output_crs ?? flags.outputCrs, "output_crs");
-  const nodata = parseOptionalNumber(flags.nodata, "nodata");
-  const key = outputKey(flags.output);
   const stdout = [];
-
   try {
+    const flags = parseFlagArgs(args);
+    const url = flags.url;
+    const inputPath = flags.input;
+    const bbox = parseBbox(flags.bbox);
+    const bboxCrs = Number(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs);
+    const level = parseOptionalNumber(flags.level, "level");
+    const resolution = parseOptionalNumber(flags.resolution, "resolution");
+    const outputCrs = parseOptionalEpsg(flags.output_crs ?? flags.outputCrs, "output_crs");
+    const nodata = parseOptionalNumber(flags.nodata, "nodata");
+    const key = outputKey(flags.output);
+
     const source = await resolveCogSubsetSource({ url, inputPath, inputFiles });
     const bytes = await extractCogSubset(source, { bbox, bboxCrs, level, resolution, outputCrs, nodata });
     stdout.push(JSON.stringify({ output: `/work/${key}`, bytes: bytes.byteLength }));
-    return { exitCode: 0, stdout, files: { [key]: bytes } };
+    const files = {};
+    setOutputFile(files, key, bytes);
+    return { exitCode: 0, stdout, files };
   } catch (error) {
     stdout.push(String(error?.message || error));
     return { exitCode: 1, stdout, files: {} };
@@ -500,28 +605,30 @@ async function runCogSubsetTool(args, inputFiles) {
 }
 
 async function runWmsSubsetTool(args) {
-  const flags = parseFlagArgs(args);
-  const url = flags.url;
-  const layers = flags.layers;
-  const styles = flags.styles;
-  const bbox = parseBbox(flags.bbox);
-  const bboxCrs = Number(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs);
-  const resolution = parseOptionalNumber(flags.resolution, "resolution");
-  const width = parseOptionalInteger(flags.width, "width");
-  const height = parseOptionalInteger(flags.height, "height");
-  const outputCrs = parseOptionalEpsg(flags.output_crs ?? flags.outputCrs, "output_crs");
-  const nodata = parseOptionalNumber(flags.nodata, "nodata");
-  const format = flags.format == null || flags.format === true ? undefined : String(flags.format);
-  const version = flags.version == null || flags.version === true ? undefined : String(flags.version);
-  const key = outputKey(flags.output);
   const stdout = [];
-
   try {
+    const flags = parseFlagArgs(args);
+    const url = flags.url;
+    const layers = flags.layers;
+    const styles = flags.styles;
+    const bbox = parseBbox(flags.bbox);
+    const bboxCrs = Number(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs);
+    const resolution = parseOptionalNumber(flags.resolution, "resolution");
+    const width = parseOptionalInteger(flags.width, "width");
+    const height = parseOptionalInteger(flags.height, "height");
+    const outputCrs = parseOptionalEpsg(flags.output_crs ?? flags.outputCrs, "output_crs");
+    const nodata = parseOptionalNumber(flags.nodata, "nodata");
+    const format = flags.format == null || flags.format === true ? undefined : String(flags.format);
+    const version = flags.version == null || flags.version === true ? undefined : String(flags.version);
+    const key = outputKey(flags.output);
+
     const bytes = await extractWmsSubset(url, {
       layers, styles, bbox, bboxCrs, resolution, width, height, outputCrs, nodata, format, version,
     });
     stdout.push(JSON.stringify({ output: `/work/${key}`, bytes: bytes.byteLength }));
-    return { exitCode: 0, stdout, files: { [key]: bytes } };
+    const files = {};
+    setOutputFile(files, key, bytes);
+    return { exitCode: 0, stdout, files };
   } catch (error) {
     stdout.push(String(error?.message || error));
     return { exitCode: 1, stdout, files: {} };
@@ -529,27 +636,29 @@ async function runWmsSubsetTool(args) {
 }
 
 async function runXyzTileSubsetTool(args) {
-  const flags = parseFlagArgs(args);
-  const url = flags.url;
-  const zoom = parseOptionalInteger(flags.zoom, "zoom");
-  const bbox = parseBbox(flags.bbox);
-  const bboxCrs = Number(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs);
-  const resolution = parseOptionalNumber(flags.resolution, "resolution");
-  const width = parseOptionalInteger(flags.width, "width");
-  const height = parseOptionalInteger(flags.height, "height");
-  const outputCrs = parseOptionalEpsg(flags.output_crs ?? flags.outputCrs, "output_crs");
-  const tileSize = parseOptionalInteger(flags.tile_size ?? flags.tileSize, "tile_size");
-  const nodata = parseOptionalNumber(flags.nodata, "nodata");
-  const subdomains = flags.subdomains == null || flags.subdomains === true ? undefined : String(flags.subdomains);
-  const key = outputKey(flags.output);
   const stdout = [];
-
   try {
+    const flags = parseFlagArgs(args);
+    const url = flags.url;
+    const zoom = parseOptionalNonNegInteger(flags.zoom, "zoom");
+    const bbox = parseBbox(flags.bbox);
+    const bboxCrs = Number(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs);
+    const resolution = parseOptionalNumber(flags.resolution, "resolution");
+    const width = parseOptionalInteger(flags.width, "width");
+    const height = parseOptionalInteger(flags.height, "height");
+    const outputCrs = parseOptionalEpsg(flags.output_crs ?? flags.outputCrs, "output_crs");
+    const tileSize = parseOptionalInteger(flags.tile_size ?? flags.tileSize, "tile_size");
+    const nodata = parseOptionalNumber(flags.nodata, "nodata");
+    const subdomains = flags.subdomains == null || flags.subdomains === true ? undefined : String(flags.subdomains);
+    const key = outputKey(flags.output);
+
     const bytes = await extractXyzTileSubset(url, {
       zoom, bbox, bboxCrs, resolution, width, height, outputCrs, tileSize, subdomains, nodata,
     });
     stdout.push(JSON.stringify({ output: `/work/${key}`, bytes: bytes.byteLength }));
-    return { exitCode: 0, stdout, files: { [key]: bytes } };
+    const files = {};
+    setOutputFile(files, key, bytes);
+    return { exitCode: 0, stdout, files };
   } catch (error) {
     stdout.push(String(error?.message || error));
     return { exitCode: 1, stdout, files: {} };
@@ -564,18 +673,18 @@ async function runXyzTileSubsetTool(args) {
  * `bbox_crs` to WGS84 (what PMTiles address); `bbox_crs` defaults to 4326.
  */
 async function runPmtilesExtractTool(args, inputFiles) {
-  const flags = parseFlagArgs(args);
-  const url = flags.url;
-  const inputPath = flags.input;
-  const rawBbox = parseBbox(flags.bbox);
-  const bboxCrs = parseOptionalEpsg(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs, "bbox_crs");
-  const minZoom = clampZoom(flags.min_zoom ?? flags.minZoom, 0);
-  const maxZoom = clampZoom(flags.max_zoom ?? flags.maxZoom, 30);
-  const maxTiles = parseOptionalInteger(flags.max_tiles ?? flags.maxTiles, "max_tiles");
-  const key = pmtilesOutputKey(flags.output);
   const stdout = [];
-
   try {
+    const flags = parseFlagArgs(args);
+    const url = flags.url;
+    const inputPath = flags.input;
+    const rawBbox = parseBbox(flags.bbox);
+    const bboxCrs = parseOptionalEpsg(flags.bbox_crs ?? flags.bboxCrs ?? flags.crs, "bbox_crs");
+    const minZoom = clampZoom(flags.min_zoom ?? flags.minZoom, 0);
+    const maxZoom = clampZoom(flags.max_zoom ?? flags.maxZoom, 30);
+    const maxTiles = parseOptionalInteger(flags.max_tiles ?? flags.maxTiles, "max_tiles");
+    const key = pmtilesOutputKey(flags.output);
+
     await initLibrary();
     // PMTiles are addressed in WGS84 lon/lat; reproject if the caller gave a
     // bbox in another CRS (the map extent affordance always sends 4326).
@@ -596,7 +705,9 @@ async function runPmtilesExtractTool(args, inputFiles) {
     stdout.push(
       JSON.stringify({ output: `/work/${key}`, bytes: archive.byteLength }),
     );
-    return { exitCode: 0, stdout, files: { [key]: archive } };
+    const files = {};
+    setOutputFile(files, key, archive);
+    return { exitCode: 0, stdout, files };
   } catch (error) {
     stdout.push(String(error?.message || error));
     return { exitCode: 1, stdout, files: {} };
@@ -634,17 +745,18 @@ async function drivePmtilesExtractor(reader, { bbox, minZoom, maxZoom, maxTiles 
 
 /** Resolve a PMTiles source to a URL string or local bytes for makeSourceReader. */
 async function resolvePmtilesSource({ url, inputPath, inputFiles }) {
-  const hasUrl = url && url !== true && String(url).trim() !== "";
-  if (!hasUrl && !inputPath) {
+  const hasUrl = url != null && url !== true && String(url).trim() !== "";
+  const hasInput = inputPath != null && inputPath !== true && String(inputPath).trim() !== "";
+  if (!hasUrl && !hasInput) {
     throw new Error("provide either --url=<http pmtiles> or --input=/work/local.pmtiles");
   }
-  if (hasUrl && inputPath) {
+  if (hasUrl && hasInput) {
     throw new Error("provide only one source: --url or --input");
   }
   if (hasUrl) return String(url).trim();
 
-  const key = String(inputPath).replace(/^\/work\/?/, "");
-  if (!inputFiles || !(key in inputFiles)) {
+  const key = String(inputPath).trim().replace(/^\/work\/?/, "");
+  if (!key || !inputFiles || !Object.hasOwn(inputFiles, key)) {
     throw new Error(`input file not found in /work: ${inputPath}`);
   }
   return materializeInput(inputFiles[key]);
@@ -668,16 +780,18 @@ function pmtilesOutputKey(path) {
 }
 
 async function resolveCogSubsetSource({ url, inputPath, inputFiles }) {
-  if ((url == null || url === true || String(url).trim() === "") && !inputPath) {
+  const hasUrl = url != null && url !== true && String(url).trim() !== "";
+  const hasInput = inputPath != null && inputPath !== true && String(inputPath).trim() !== "";
+  if (!hasUrl && !hasInput) {
     throw new Error("provide either --url=<http COG> or --input=/work/local.tif");
   }
-  if (url && url !== true && inputPath) {
+  if (hasUrl && hasInput) {
     throw new Error("provide only one source: --url or --input");
   }
-  if (url && url !== true) return String(url).trim();
+  if (hasUrl) return String(url).trim();
 
-  const key = outputKey(inputPath);
-  if (!inputFiles || !(key in inputFiles)) {
+  const key = String(inputPath).trim().replace(/^\/work\/?/, "");
+  if (!key || !inputFiles || !Object.hasOwn(inputFiles, key)) {
     throw new Error(`input file not found in /work: ${inputPath}`);
   }
   return materializeInput(inputFiles[key]);
@@ -711,7 +825,7 @@ function makeSourceReader(source, fetchOptions) {
     };
   }
 
-  const bytes = new Uint8Array(source);
+  const bytes = toUint8Array(source);
   return {
     type: "local",
     async range(offset, length) {
@@ -986,40 +1100,44 @@ const INTEGER_COG_WRITERS = {
 
 function writeTypedCog({ data, width, height, bands, sampleFormat, bitsPerSample, geoTransform, epsg, nodata, palette }) {
   const builder = new CogBuilder(width, height, bands);
-  builder.set_geo_transform(geoTransform);
-  builder.set_compression("deflate");
-  if (epsg != null) builder.set_epsg(epsg);
-  if (nodata != null) builder.set_nodata(nodata);
-  const integer = INTEGER_COG_WRITERS[`${sampleFormat}/${bitsPerSample}`];
-  if (integer) {
-    const { Array: Typed, min, max, write } = integer;
-    if (nodata == null || (Number.isInteger(nodata) && nodata >= min && nodata <= max)) {
-      const clamp = (v) => Math.max(min, Math.min(max, Math.round(v)));
-      const out = new Typed(data.length);
-      const fill = nodata ?? 0;
-      for (let i = 0; i < data.length; i++) {
-        const v = data[i];
-        out[i] = Number.isFinite(v) ? clamp(v) : fill;
+  try {
+    builder.set_geo_transform(geoTransform);
+    builder.set_compression("deflate");
+    if (epsg != null) builder.set_epsg(epsg);
+    if (nodata != null) builder.set_nodata(nodata);
+    const integer = INTEGER_COG_WRITERS[`${sampleFormat}/${bitsPerSample}`];
+    if (integer) {
+      const { Array: Typed, min, max, write } = integer;
+      if (nodata == null || (Number.isInteger(nodata) && nodata >= min && nodata <= max)) {
+        const clamp = (v) => Math.max(min, Math.min(max, Math.round(v)));
+        const out = new Typed(data.length);
+        const fill = nodata ?? 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = data[i];
+          out[i] = Number.isFinite(v) ? clamp(v) : fill;
+        }
+        const bytes = builder[write](out);
+        return bitsPerSample === 8 && sampleFormat === "uint" && bands === 1 && palette
+          ? patchTiffPalette(bytes, palette)
+          : bytes;
       }
-      const bytes = builder[write](out);
-      return bitsPerSample === 8 && sampleFormat === "uint" && bands === 1 && palette
-        ? patchTiffPalette(bytes, palette)
-        : bytes;
+      // The requested nodata (e.g. -9999 on uint16) does not fit the integer
+      // type, so widen to a float type that holds every source value exactly
+      // and store nodata as given, keeping pixels and metadata in agreement.
+      const out = (bitsPerSample <= 16 ? Float32Array : Float64Array).from(data, (v) =>
+        Number.isFinite(v) ? v : nodata,
+      );
+      return bitsPerSample <= 16 ? builder.write_f32(out) : builder.write_f64(out);
     }
-    // The requested nodata (e.g. -9999 on uint16) does not fit the integer
-    // type, so widen to a float type that holds every source value exactly
-    // and store nodata as given, keeping pixels and metadata in agreement.
-    const out = (bitsPerSample <= 16 ? Float32Array : Float64Array).from(data, (v) =>
-      Number.isFinite(v) ? v : nodata,
-    );
-    return bitsPerSample <= 16 ? builder.write_f32(out) : builder.write_f64(out);
+    if (sampleFormat === "ieeefloat" && bitsPerSample === 32) {
+      return builder.write_f32(Float32Array.from(data));
+    }
+    // float64 and any other type (e.g. 64-bit integers) are written as float64,
+    // so the extract still succeeds.
+    return builder.write_f64(data instanceof Float64Array ? data : Float64Array.from(data));
+  } finally {
+    builder.free();
   }
-  if (sampleFormat === "ieeefloat" && bitsPerSample === 32) {
-    return builder.write_f32(Float32Array.from(data));
-  }
-  // float64 and any other type (e.g. 64-bit integers) are written as float64,
-  // so the extract still succeeds.
-  return builder.write_f64(data instanceof Float64Array ? data : Float64Array.from(data));
 }
 
 function windowFromBbox(gt, baseLevel, level, bbox) {
@@ -1128,10 +1246,21 @@ async function fetchTileRgba(url, fetchOptions) {
   return decodeImageRgba(new Uint8Array(await resp.arrayBuffer()));
 }
 
+// Geographic EPSG codes with latitude-first axis order (north, east), which
+// require [ymin, xmin, ymax, xmax] BBOX ordering in OGC WMS 1.3.x.
+const WMS_13_LAT_FIRST_EPSG = new Set([
+  4019, 4030, 4148, 4167, 4171, 4230, 4258, 4267, 4269, 4277, 4283, 4322, 4324, 4326, 4612, 4674, 7844,
+]);
+
 function buildWmsGetMapUrl(endpoint, opts) {
   const u = new URL(endpoint);
   const version = opts.version || "1.1.1";
-  const crsParam = version.startsWith("1.3") ? "CRS" : "SRS";
+  const isV13 = version.startsWith("1.3");
+  const crsParam = isV13 ? "CRS" : "SRS";
+  const [minX, minY, maxX, maxY] = opts.bbox;
+  const bbox = isV13 && WMS_13_LAT_FIRST_EPSG.has(opts.crs)
+    ? [minY, minX, maxY, maxX]
+    : [minX, minY, maxX, maxY];
   const params = {
     SERVICE: "WMS",
     VERSION: version,
@@ -1142,7 +1271,7 @@ function buildWmsGetMapUrl(endpoint, opts) {
     TRANSPARENT: "FALSE",
     WIDTH: String(opts.width),
     HEIGHT: String(opts.height),
-    BBOX: opts.bbox.join(","),
+    BBOX: bbox.join(","),
     [crsParam]: `EPSG:${opts.crs}`,
   };
   for (const [key, value] of Object.entries(params)) u.searchParams.set(key, value);
@@ -1212,18 +1341,29 @@ export async function extractWmsSubset(url, opts) {
   }
 
   const reader = new GeoTiffReader(bytes);
-  const data = readGeotiffInterleaved(reader);
+  let data, readerWidth, readerHeight, readerBands, sampleFormat, bitsPerSample, readerNodata;
+  try {
+    data = readGeotiffInterleaved(reader);
+    readerWidth = reader.width;
+    readerHeight = reader.height;
+    readerBands = reader.bands;
+    sampleFormat = reader.sample_format;
+    bitsPerSample = reader.bits_per_sample;
+    readerNodata = reader.nodata;
+  } finally {
+    reader.free();
+  }
   const palette = parseTiffPalette(bytes);
   return writeTypedCog({
     data,
-    width: reader.width,
-    height: reader.height,
-    bands: reader.bands,
-    sampleFormat: reader.sample_format,
-    bitsPerSample: reader.bits_per_sample,
-    geoTransform: [requestBbox[0], (requestBbox[2] - requestBbox[0]) / reader.width, 0, requestBbox[3], 0, -(requestBbox[3] - requestBbox[1]) / reader.height],
+    width: readerWidth,
+    height: readerHeight,
+    bands: readerBands,
+    sampleFormat,
+    bitsPerSample,
+    geoTransform: [requestBbox[0], (requestBbox[2] - requestBbox[0]) / readerWidth, 0, requestBbox[3], 0, -(requestBbox[3] - requestBbox[1]) / readerHeight],
     epsg: outputCrs,
-    nodata: nodata ?? reader.nodata,
+    nodata: nodata ?? readerNodata,
     palette,
   });
 }
@@ -1317,10 +1457,19 @@ export async function extractXyzTileSubset(url, opts) {
   const mosaicPy = -(mosaicBbox3857[3] - mosaicBbox3857[1]) / mosaicHeight;
 
   const outBbox = outputBboxForCrs(bbox, bboxCrs, outputCrs);
-  const nativeResolution = outputCrs === 3857
-    ? Math.abs(mosaicPx)
-    : Math.max((outBbox[2] - outBbox[0]) / Math.max(1, Math.round((transform_bbox_epsg(outputCrs, 3857, outBbox)[2] - transform_bbox_epsg(outputCrs, 3857, outBbox)[0]) / Math.abs(mosaicPx))), 1e-12);
-  const dims = dimensionsForBbox(outBbox, resolution ?? nativeResolution, width, height);
+  let effectiveRes = resolution;
+  if (effectiveRes == null && width == null && height == null) {
+    if (outputCrs === 3857) {
+      effectiveRes = Math.abs(mosaicPx);
+    } else {
+      const outBbox3857 = transform_bbox_epsg(outputCrs, 3857, outBbox);
+      effectiveRes = Math.max(
+        (outBbox[2] - outBbox[0]) / Math.max(1, Math.round((outBbox3857[2] - outBbox3857[0]) / Math.abs(mosaicPx))),
+        1e-12,
+      );
+    }
+  }
+  const dims = dimensionsForBbox(outBbox, effectiveRes, width, height);
   const out = new Float64Array(dims.width * dims.height * 3);
   const outPx = (outBbox[2] - outBbox[0]) / dims.width;
   const outPy = -(outBbox[3] - outBbox[1]) / dims.height;
@@ -1427,98 +1576,105 @@ export async function extractCogSubset(source, opts) {
 
   const reader = makeSourceReader(source, opts.fetchOptions);
   const { stream, header } = await openCogStream(reader, opts || {});
-  const levels = parseLevels(stream);
-  const sourcePalette = parseTiffPalette(header);
+  let cogSpec;
+  try {
+    const levels = parseLevels(stream);
+    const sourcePalette = parseTiffPalette(header);
 
-  if (outputCrs == null && stream.has_projection_string) outputCrs = bboxCrs;
-  const datasetBbox = Array.from(stream.bbox_to_dataset_crs(bboxCrs, bbox));
-  const requestedOutputBbox = outputBboxForCrs(bbox, bboxCrs, outputCrs);
-  const gt = Array.from(stream.geo_transform());
-  if (gt.length !== 6) throw new Error("COG has no affine geo-transform");
-  if (level == null) level = selectLevelForResolution(levels, gt, datasetBbox, requestedOutputBbox, resolution);
-  const selected = levels[level];
-  if (!selected) throw new Error(`level ${level} out of range`);
-  const win = windowFromBbox(gt, levels[0], selected, datasetBbox);
+    if (outputCrs == null && stream.has_projection_string) outputCrs = bboxCrs;
+    const datasetBbox = Array.from(stream.bbox_to_dataset_crs(bboxCrs, bbox));
+    const requestedOutputBbox = outputBboxForCrs(bbox, bboxCrs, outputCrs);
+    const gt = Array.from(stream.geo_transform());
+    if (gt.length !== 6) throw new Error("COG has no affine geo-transform");
+    if (level == null) level = selectLevelForResolution(levels, gt, datasetBbox, requestedOutputBbox, resolution);
+    const selected = levels[level];
+    if (!selected) throw new Error(`level ${level} out of range`);
+    const win = windowFromBbox(gt, levels[0], selected, datasetBbox);
 
-  const tileSpecs = JSON.parse(stream.tiles_for_window(level, win.x, win.y, win.width, win.height));
-  const out = new Float64Array(win.width * win.height * selected.bands);
-  const tileStride = selected.tile_width * selected.tile_height * selected.bands;
+    const tileSpecs = JSON.parse(stream.tiles_for_window(level, win.x, win.y, win.width, win.height));
+    const out = new Float64Array(win.width * win.height * selected.bands);
+    const tileStride = selected.tile_width * selected.tile_height * selected.bands;
 
-  for (const tile of tileSpecs) {
-    const bytes = await reader.range(tile.offset, tile.length);
-    const decoded = stream.decode_tile_f64(level, bytes);
-    if (decoded.length !== tileStride) {
-      throw new Error(`decoded tile size mismatch for tile ${tile.col},${tile.row}`);
-    }
+    for (const tile of tileSpecs) {
+      const bytes = await reader.range(tile.offset, tile.length);
+      const decoded = stream.decode_tile_f64(level, bytes);
+      if (decoded.length !== tileStride) {
+        throw new Error(`decoded tile size mismatch for tile ${tile.col},${tile.row}`);
+      }
 
-    const tileX0 = tile.col * selected.tile_width;
-    const tileY0 = tile.row * selected.tile_height;
-    const copyX0 = Math.max(win.x, tileX0);
-    const copyY0 = Math.max(win.y, tileY0);
-    const copyX1 = Math.min(win.x + win.width, tileX0 + selected.tile_width, selected.width);
-    const copyY1 = Math.min(win.y + win.height, tileY0 + selected.tile_height, selected.height);
+      const tileX0 = tile.col * selected.tile_width;
+      const tileY0 = tile.row * selected.tile_height;
+      const copyX0 = Math.max(win.x, tileX0);
+      const copyY0 = Math.max(win.y, tileY0);
+      const copyX1 = Math.min(win.x + win.width, tileX0 + selected.tile_width, selected.width);
+      const copyY1 = Math.min(win.y + win.height, tileY0 + selected.tile_height, selected.height);
 
-    for (let row = copyY0; row < copyY1; row++) {
-      for (let col = copyX0; col < copyX1; col++) {
-        const srcPixel = ((row - tileY0) * selected.tile_width + (col - tileX0)) * selected.bands;
-        const dstPixel = ((row - win.y) * win.width + (col - win.x)) * selected.bands;
-        for (let band = 0; band < selected.bands; band++) {
-          out[dstPixel + band] = decoded[srcPixel + band];
+      for (let row = copyY0; row < copyY1; row++) {
+        for (let col = copyX0; col < copyX1; col++) {
+          const srcPixel = ((row - tileY0) * selected.tile_width + (col - tileX0)) * selected.bands;
+          const dstPixel = ((row - win.y) * win.width + (col - win.x)) * selected.bands;
+          for (let band = 0; band < selected.bands; band++) {
+            out[dstPixel + band] = decoded[srcPixel + band];
+          }
         }
       }
     }
+
+    const subsetX0 = gt[0] + win.x * win.pixelWidth;
+    const subsetY0 = gt[3] + win.y * win.pixelHeight;
+
+    let finalData = out;
+    let finalWidth = win.width;
+    let finalHeight = win.height;
+    let finalX0 = subsetX0;
+    let finalY0 = subsetY0;
+    let finalPixelWidth = win.pixelWidth;
+    let finalPixelHeight = win.pixelHeight;
+    let finalEpsg = !stream.has_projection_string ? stream.epsg : undefined;
+    const outputNodata = nodata ?? stream.nodata;
+
+    if (outputCrs != null) {
+      const outWidth = resolution == null
+        ? win.width
+        : Math.max(1, Math.ceil((requestedOutputBbox[2] - requestedOutputBbox[0]) / resolution));
+      const outHeight = resolution == null
+        ? win.height
+        : Math.max(1, Math.ceil((requestedOutputBbox[3] - requestedOutputBbox[1]) / resolution));
+      const outPixelWidth = (requestedOutputBbox[2] - requestedOutputBbox[0]) / outWidth;
+      const outPixelHeight = -(requestedOutputBbox[3] - requestedOutputBbox[1]) / outHeight;
+
+      finalData = reprojectSubsetNearest(
+        stream,
+        out,
+        { x0: subsetX0, y0: subsetY0, pixelWidth: win.pixelWidth, pixelHeight: win.pixelHeight, width: win.width, height: win.height, bands: selected.bands },
+        { x0: requestedOutputBbox[0], y0: requestedOutputBbox[3], pixelWidth: outPixelWidth, pixelHeight: outPixelHeight, width: outWidth, height: outHeight },
+        outputCrs,
+        outputNodata,
+      );
+      finalWidth = outWidth;
+      finalHeight = outHeight;
+      finalX0 = requestedOutputBbox[0];
+      finalY0 = requestedOutputBbox[3];
+      finalPixelWidth = outPixelWidth;
+      finalPixelHeight = outPixelHeight;
+      finalEpsg = outputCrs;
+    }
+
+    cogSpec = {
+      data: finalData,
+      width: finalWidth,
+      height: finalHeight,
+      bands: selected.bands,
+      sampleFormat: selected.sample_format,
+      bitsPerSample: selected.bits_per_sample,
+      geoTransform: [finalX0, finalPixelWidth, 0, finalY0, 0, finalPixelHeight],
+      epsg: finalEpsg,
+      nodata: outputNodata,
+      palette: sourcePalette,
+    };
+  } finally {
+    stream.free();
   }
 
-  const subsetX0 = gt[0] + win.x * win.pixelWidth;
-  const subsetY0 = gt[3] + win.y * win.pixelHeight;
-
-  let finalData = out;
-  let finalWidth = win.width;
-  let finalHeight = win.height;
-  let finalX0 = subsetX0;
-  let finalY0 = subsetY0;
-  let finalPixelWidth = win.pixelWidth;
-  let finalPixelHeight = win.pixelHeight;
-  let finalEpsg = !stream.has_projection_string ? stream.epsg : undefined;
-  const outputNodata = nodata ?? stream.nodata;
-
-  if (outputCrs != null) {
-    const outWidth = resolution == null
-      ? win.width
-      : Math.max(1, Math.ceil((requestedOutputBbox[2] - requestedOutputBbox[0]) / resolution));
-    const outHeight = resolution == null
-      ? win.height
-      : Math.max(1, Math.ceil((requestedOutputBbox[3] - requestedOutputBbox[1]) / resolution));
-    const outPixelWidth = (requestedOutputBbox[2] - requestedOutputBbox[0]) / outWidth;
-    const outPixelHeight = -(requestedOutputBbox[3] - requestedOutputBbox[1]) / outHeight;
-
-    finalData = reprojectSubsetNearest(
-      stream,
-      out,
-      { x0: subsetX0, y0: subsetY0, pixelWidth: win.pixelWidth, pixelHeight: win.pixelHeight, width: win.width, height: win.height, bands: selected.bands },
-      { x0: requestedOutputBbox[0], y0: requestedOutputBbox[3], pixelWidth: outPixelWidth, pixelHeight: outPixelHeight, width: outWidth, height: outHeight },
-      outputCrs,
-      outputNodata,
-    );
-    finalWidth = outWidth;
-    finalHeight = outHeight;
-    finalX0 = requestedOutputBbox[0];
-    finalY0 = requestedOutputBbox[3];
-    finalPixelWidth = outPixelWidth;
-    finalPixelHeight = outPixelHeight;
-    finalEpsg = outputCrs;
-  }
-
-  return writeTypedCog({
-    data: finalData,
-    width: finalWidth,
-    height: finalHeight,
-    bands: selected.bands,
-    sampleFormat: selected.sample_format,
-    bitsPerSample: selected.bits_per_sample,
-    geoTransform: [finalX0, finalPixelWidth, 0, finalY0, 0, finalPixelHeight],
-    epsg: finalEpsg,
-    nodata: outputNodata,
-    palette: sourcePalette,
-  });
+  return writeTypedCog(cogSpec);
 }

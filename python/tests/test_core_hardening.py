@@ -353,3 +353,47 @@ def test_materialize_input_case_insensitive_url_and_missing_path(
     missing = tmp_path / "does-not-exist.tif"
     with pytest.raises(FileNotFoundError, match="does-not-exist.tif"):
         _core._materialize_input(missing)
+
+
+def test_list_metadata_ignores_stderr_warnings_on_success(tmp_path: Path) -> None:
+    # A WASI module that writes valid JSON to stdout and a warning to stderr,
+    # then exits 0: list_manifests must parse stdout without stderr corruption.
+    manifests_wat = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "[{\\"id\\":\\"slope\\"}]\\n")
+  (data (i32.const 128) "warning: benign diagnostic\\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 64))
+    (i32.store (i32.const 4) (i32.const 17))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32)))
+    (i32.store (i32.const 16) (i32.const 128))
+    (i32.store (i32.const 20) (i32.const 27))
+    (drop (call $fd_write (i32.const 2) (i32.const 16) (i32.const 1) (i32.const 36)))
+  )
+)
+"""
+    wasm_path = _compile_wat(tmp_path, "manifests_with_stderr", manifests_wat)
+    assert geolibre_wasm.list_manifests(wasm_path=wasm_path) == [{"id": "slope"}]
+
+    list_wat = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "slope\\naspect\\n")
+  (data (i32.const 128) "warning: ignore me\\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 64))
+    (i32.store (i32.const 4) (i32.const 13))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32)))
+    (i32.store (i32.const 16) (i32.const 128))
+    (i32.store (i32.const 20) (i32.const 19))
+    (drop (call $fd_write (i32.const 2) (i32.const 16) (i32.const 1) (i32.const 36)))
+  )
+)
+"""
+    list_wasm = _compile_wat(tmp_path, "list_with_stderr", list_wat)
+    assert geolibre_wasm.list_tools(wasm_path=list_wasm) == ["slope", "aspect"]

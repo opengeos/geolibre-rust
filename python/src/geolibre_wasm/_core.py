@@ -223,6 +223,8 @@ def _exec(
     argv: Sequence[str],
     inputs: Optional[Mapping[str, InputSource]] = None,
     wasm_path: Optional[PathLike] = None,
+    *,
+    merge_stderr: bool = True,
 ) -> ToolResult:
     inputs = inputs or {}
     module = _load_module(runtime_path(wasm_path))
@@ -265,7 +267,7 @@ def _exec(
             start(store)  # WASI returns by calling proc_exit -> ExitTrap
         except wasmtime.ExitTrap as exit_trap:
             exit_code = exit_trap.code
-        except wasmtime.Trap as trap:
+        except (wasmtime.Trap, wasmtime.WasmtimeError) as trap:
             captured = _read_captured_output(stdout_file, stderr_file)
             tail = "\n".join([line for line in captured if line.strip()][-12:])
             tool = argv[0] if argv else "geolibre"
@@ -274,7 +276,14 @@ def _exec(
                 msg = f"{msg}\n{tail}"
             raise RuntimeError(msg) from trap
 
-        stdout = _read_captured_output(stdout_file, stderr_file)
+        if merge_stderr or exit_code != 0:
+            stdout = _read_captured_output(stdout_file, stderr_file)
+        else:
+            stdout = (
+                stdout_file.read_text(errors="replace").splitlines()
+                if stdout_file.exists()
+                else []
+            )
 
         files: dict[str, bytes] = {}
         for path in sorted(work.rglob("*")):
@@ -302,7 +311,7 @@ def list_tools(wasm_path: Optional[PathLike] = None) -> list[str]:
     Returns:
         The tool ids, one per registered tool.
     """
-    result = _exec(["list"], wasm_path=wasm_path)
+    result = _exec(["list"], wasm_path=wasm_path, merge_stderr=False)
     if result.exit_code != 0:
         detail = "\n".join(result.stdout[-12:]).strip()
         msg = f"list failed with exit code {result.exit_code}"
@@ -323,7 +332,7 @@ def list_manifests(wasm_path: Optional[PathLike] = None) -> list[dict]:
         ``"geolibre"`` or ``"whitebox"`` and a ``"taxonomy"`` field
         (``{"category": "Terrain", "subcategory": "Derivatives"}``).
     """
-    result = _exec(["manifests"], wasm_path=wasm_path)
+    result = _exec(["manifests"], wasm_path=wasm_path, merge_stderr=False)
     if result.exit_code != 0:
         detail = "\n".join(result.stdout[-12:]).strip()
         msg = f"manifests failed with exit code {result.exit_code}"

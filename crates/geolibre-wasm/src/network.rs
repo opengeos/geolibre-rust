@@ -591,6 +591,7 @@ impl Search {
             }
             self.phase = Phase::Main;
         }
+        let graph = Rc::clone(&self.graph);
         let reverse = self.opts.reverse;
         while self.phase == Phase::Main {
             if self.visits >= stop_at {
@@ -605,7 +606,6 @@ impl Search {
             if self.settle(u) || self.opts.target == Some(u as u32) {
                 break;
             }
-            let graph = Rc::clone(&self.graph);
             for &e in graph.adj(u) {
                 self.charge()?;
                 let (v, cost) = graph.step(e as usize, u, reverse);

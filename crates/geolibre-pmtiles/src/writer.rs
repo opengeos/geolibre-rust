@@ -52,6 +52,13 @@ pub fn assemble(
             "directory entries must have strictly increasing tile ids".into(),
         ));
     }
+    if metadata.len() > crate::format::MAX_DECOMPRESSED_BYTES {
+        return Err(PmtilesError::InvalidRequest(format!(
+            "metadata length {} exceeds maximum of {} bytes",
+            metadata.len(),
+            crate::format::MAX_DECOMPRESSED_BYTES
+        )));
+    }
 
     let metadata = compress(metadata, COMPRESSION_GZIP)?;
     let (root_dir, leaves) = build_directories(entries)?;
@@ -363,6 +370,25 @@ mod tests {
             Tile { z: 1, x: 0, y: 0, data: vec![4, 5, 6] },
         ];
         let err = build_png(tiles, &world(), 1, 1).unwrap_err();
+        assert!(matches!(err, PmtilesError::InvalidRequest(_)), "{err}");
+    }
+
+    #[test]
+    fn assemble_rejects_metadata_above_decompression_cap() {
+        let params = ArchiveParams {
+            tile_type: TILETYPE_PNG,
+            tile_compression: COMPRESSION_NONE,
+            min_zoom: 0,
+            max_zoom: 0,
+            bounds: world(),
+            center_zoom: 0,
+            center_lon: 0.0,
+            center_lat: 0.0,
+            num_addressed_tiles: 0,
+            num_tile_contents: 0,
+        };
+        let oversized = vec![b' '; crate::format::MAX_DECOMPRESSED_BYTES + 1];
+        let err = assemble(&[], &[], &oversized, &params).unwrap_err();
         assert!(matches!(err, PmtilesError::InvalidRequest(_)), "{err}");
     }
 

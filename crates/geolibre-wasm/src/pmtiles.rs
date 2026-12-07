@@ -64,14 +64,18 @@ impl PmtilesExtractor {
     }
 
     /// Cap on addressed tiles (default 2,000,000). Raise for huge desktop
-    /// extracts; lower to fail fast in memory-constrained embeds.
+    /// extracts; lower to fail fast in memory-constrained embeds. Must be a
+    /// finite non-negative safe integer (`<= Number.MAX_SAFE_INTEGER`);
+    /// non-finite values such as `Infinity` or `NaN` are rejected.
     pub fn set_max_tiles(&mut self, max_tiles: f64) -> Result<(), JsValue> {
         self.set_max_tiles_impl(max_tiles)
             .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Coalesce tile-data requests whose byte gap is at most this (default
-    /// 65,536). Larger values trade overfetch for fewer HTTP round-trips.
+    /// 65,536). Larger values trade overfetch for fewer HTTP round-trips. Must
+    /// be a finite non-negative safe integer (`<= Number.MAX_SAFE_INTEGER`);
+    /// non-finite values such as `Infinity` or `NaN` are rejected.
     pub fn set_max_range_gap(&mut self, max_gap: f64) -> Result<(), JsValue> {
         self.set_max_range_gap_impl(max_gap)
             .map_err(|e| JsValue::from_str(&e))

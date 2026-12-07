@@ -4,6 +4,8 @@ use crate::{LonLatBounds, PmtilesError};
 
 /// Web Mercator's latitude limit; tiles do not exist beyond it.
 const MERCATOR_MAX_LAT: f64 = 85.051_128_78;
+/// Maximum zoom level whose tile coordinates fit in `u32` and PMTiles v3 tile IDs.
+pub const MAX_ZOOM: u8 = 31;
 
 /// PMTiles tile id for a `(z, x, y)` tile: the per-zoom base offset plus the
 /// Hilbert-curve distance within the zoom. Mirrors the spec's reference
@@ -73,13 +75,19 @@ pub fn bbox_tile_ranges(
     let mut total: u64 = 0;
     for z in min_zoom..=max_zoom {
         let (x0, y0, x1, y1) = bbox_tile_rect(bbox, z);
-        total += u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1);
-    }
-    if total > max_tiles {
-        return Err(PmtilesError::TooManyTiles { requested: total, max: max_tiles });
+        let w = u64::from(x1) - u64::from(x0) + 1;
+        let h = u64::from(y1) - u64::from(y0) + 1;
+        total = total.saturating_add(w.saturating_mul(h));
+        if total > max_tiles {
+            return Err(PmtilesError::TooManyTiles { requested: total, max: max_tiles });
+        }
     }
 
-    let mut ids: Vec<u64> = Vec::with_capacity(total as usize);
+    let capacity = usize::try_from(total).map_err(|_| PmtilesError::TooManyTiles {
+        requested: total,
+        max: usize::MAX as u64,
+    })?;
+    let mut ids: Vec<u64> = Vec::with_capacity(capacity);
     for z in min_zoom..=max_zoom {
         let (x0, y0, x1, y1) = bbox_tile_rect(bbox, z);
         for y in y0..=y1 {
@@ -128,6 +136,11 @@ pub fn validate_request(
             "min_zoom {min_zoom} > max_zoom {max_zoom}"
         )));
     }
+    if max_zoom > MAX_ZOOM {
+        return Err(PmtilesError::InvalidRequest(format!(
+            "max_zoom {max_zoom} exceeds maximum supported zoom {MAX_ZOOM}"
+        )));
+    }
     Ok(())
 }
 
@@ -139,6 +152,9 @@ pub fn intersect_ranges(
     ranges: &[(u64, u64)],
     mut emit: impl FnMut(u64, u64),
 ) {
+    if start >= end {
+        return;
+    }
     // First range whose end is past `start`.
     let mut i = ranges.partition_point(|&(_, e)| e <= start);
     while let Some(&(s, e)) = ranges.get(i) {
@@ -224,5 +240,33 @@ mod tests {
         let mut none = Vec::new();
         intersect_ranges(10, 20, &ranges, |s, e| none.push((s, e)));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn validate_request_rejects_zoom_above_31() {
+        assert!(matches!(
+            validate_request(&WORLD, 0, 32),
+            Err(PmtilesError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            bbox_tile_ranges(&WORLD, 32, 32, 1_000),
+            Err(PmtilesError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn bbox_tile_ranges_handles_zoom_31_without_overflow() {
+        let err = bbox_tile_ranges(&WORLD, 0, 31, 100).unwrap_err();
+        // Stops as soon as zoom 4 pushes total past 100 (1+4+16+64+256 = 341).
+        assert_eq!(err, PmtilesError::TooManyTiles { requested: 341, max: 100 });
+    }
+
+    #[test]
+    fn intersect_ranges_ignores_empty_and_inverted_intervals() {
+        let ranges = [(0u64, 100u64)];
+        let mut got = Vec::new();
+        intersect_ranges(50, 50, &ranges, |s, e| got.push((s, e)));
+        intersect_ranges(60, 50, &ranges, |s, e| got.push((s, e)));
+        assert!(got.is_empty(), "unexpected empty/inverted hits: {got:?}");
     }
 }

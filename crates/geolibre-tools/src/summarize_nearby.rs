@@ -54,9 +54,11 @@
 use std::collections::BTreeMap;
 
 use geo::{
-    Area, BooleanOps, Buffer, Contains, Coord as GeoCoord, Euclidean, Geometry as GeoGeometry,
-    Length, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
+    Area, BooleanOps, BoundingRect, Buffer, Contains, Coord as GeoCoord, Euclidean,
+    Geometry as GeoGeometry, Length, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
+    Polygon,
 };
+use rstar::RTree;
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -65,8 +67,8 @@ use wbcore::{
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 use crate::vector_common::{
-    coords_to_linestring, load_input_layer, parse_optional_str, to_multilinestring,
-    write_or_store_layer,
+    coords_to_linestring, load_input_layer, parse_optional_str, rect_to_aabb, to_multilinestring,
+    write_or_store_layer, IndexedFeature,
 };
 
 pub struct SummarizeNearbyTool;
@@ -176,21 +178,25 @@ impl Tool for SummarizeNearbyTool {
                 match kind {
                     SummaryKind::Polygon => to_multipolygon(geom).map(|poly| {
                         let total = poly.unsigned_area();
+                        let bbox = poly.bounding_rect();
                         SummaryFeat {
                             poly: Some(poly),
                             lines: None,
                             point: None,
                             total,
+                            bbox,
                             sums,
                         }
                     }),
                     SummaryKind::Line => to_multilinestring(geom).map(|lines| {
                         let total = Euclidean.length(&lines);
+                        let bbox = lines.bounding_rect();
                         SummaryFeat {
                             poly: None,
                             lines: Some(lines),
                             point: None,
                             total,
+                            bbox,
                             sums,
                         }
                     }),
@@ -199,11 +205,25 @@ impl Tool for SummarizeNearbyTool {
                         lines: None,
                         point: Some(Point::new(x, y)),
                         total: 0.0,
+                        bbox: Some(geo::Rect::new(GeoCoord { x, y }, GeoCoord { x, y })),
                         sums,
                     }),
                 }
             })
             .collect();
+
+        let summary_index = RTree::bulk_load(
+            summary_feats
+                .iter()
+                .enumerate()
+                .filter_map(|(index, sf)| {
+                    sf.bbox.and_then(rect_to_aabb).map(|envelope| IndexedFeature {
+                        index,
+                        envelope,
+                    })
+                })
+                .collect(),
+        );
 
         ctx.progress.info(&format!(
             "{} input feature(s) x {} distance(s), summarizing {} {} feature(s)",
@@ -228,6 +248,7 @@ impl Tool for SummarizeNearbyTool {
         out_layer.geom_type = Some(GeometryType::MultiPolygon);
 
         let mut rows = 0usize;
+        let mut candidates: Vec<usize> = Vec::new();
         for (fi, feat) in in_layer.features.iter().enumerate() {
             let Some(src) = feat.geometry.as_ref().and_then(to_geo_geometry) else {
                 continue; // geometry we cannot buffer (e.g. nested collection)
@@ -244,7 +265,14 @@ impl Tool for SummarizeNearbyTool {
                 if buffer.0.is_empty() {
                     continue;
                 }
-                let stats = summarize(&buffer, &summary_feats, kind, sum_fields.len());
+                let stats = summarize(
+                    &buffer,
+                    &summary_feats,
+                    &summary_index,
+                    &mut candidates,
+                    kind,
+                    sum_fields.len(),
+                );
 
                 let mut fields: Vec<(&str, FieldValue)> = vec![
                     ("input_id", FieldValue::Text(input_id.clone())),
@@ -300,6 +328,7 @@ struct SummaryFeat {
     /// Total measure of the whole feature (area for polygons, length for
     /// lines), cached so apportionment is one division.
     total: f64,
+    bbox: Option<geo::Rect<f64>>,
     sums: Vec<f64>,
 }
 
@@ -314,6 +343,8 @@ struct Stats {
 fn summarize(
     buffer: &MultiPolygon,
     feats: &[SummaryFeat],
+    index: &RTree<IndexedFeature>,
+    candidates: &mut Vec<usize>,
     kind: SummaryKind,
     n_sum: usize,
 ) -> Stats {
@@ -323,7 +354,18 @@ fn summarize(
         length_within: 0.0,
         sums: vec![0.0; n_sum],
     };
-    for f in feats {
+    let Some(env) = buffer.bounding_rect().and_then(rect_to_aabb) else {
+        return stats;
+    };
+    candidates.clear();
+    candidates.extend(
+        index
+            .locate_in_envelope_intersecting(env)
+            .map(|item| item.index),
+    );
+    candidates.sort_unstable();
+    for &idx in candidates.iter() {
+        let f = &feats[idx];
         match kind {
             SummaryKind::Point => {
                 let p = f.point.as_ref().unwrap();

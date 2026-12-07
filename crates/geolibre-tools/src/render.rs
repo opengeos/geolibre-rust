@@ -126,7 +126,14 @@ pub fn normalize(value: f64, min: f64, max: f64) -> f64 {
 /// stream. Alpha 0 marks no-data / out-of-bounds pixels, so tiles overlay
 /// cleanly on a web map.
 pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ToolError> {
-    let expected = width as usize * height as usize * 4;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            ToolError::Execution(format!(
+                "PNG dimensions {width}x{height} overflow RGBA buffer size"
+            ))
+        })?;
     if rgba.len() != expected {
         return Err(ToolError::Execution(format!(
             "RGBA buffer length {} does not match {width}x{height}x4 = {expected}",
@@ -146,4 +153,15 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
             .map_err(|e| ToolError::Execution(format!("failed writing PNG data: {e}")))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_png_rgba_rejects_overflowing_dimensions() {
+        let err = encode_png_rgba(&[], u32::MAX, u32::MAX).unwrap_err();
+        assert!(format!("{err}").contains("overflow"), "{err}");
+    }
 }

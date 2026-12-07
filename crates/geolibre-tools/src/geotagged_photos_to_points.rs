@@ -179,18 +179,49 @@ fn is_image(path: &Path) -> bool {
     )
 }
 
-/// Collects image files under `dir`, optionally recursing into subfolders.
+/// Maximum directory recursion depth when scanning photo folders.
+const MAX_RECURSION_DEPTH: usize = 64;
+
+/// Collects image files under `dir`, optionally recursing into subfolders
+/// without following symlinks and up to `MAX_RECURSION_DEPTH`.
 fn collect_images(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), ToolError> {
+    collect_images_depth(dir, recursive, 0, out)
+}
+
+fn collect_images_depth(
+    dir: &Path,
+    recursive: bool,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), ToolError> {
+    if depth > MAX_RECURSION_DEPTH {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| {
         ToolError::Execution(format!("failed reading folder '{}': {e}", dir.display()))
     })?;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            ToolError::Execution(format!(
+                "failed reading entry in '{}': {e}",
+                dir.display()
+            ))
+        })?;
         let path = entry.path();
-        if path.is_dir() {
-            if recursive {
-                collect_images(&path, recursive, out)?;
+        let ft = entry.file_type().map_err(|e| {
+            ToolError::Execution(format!(
+                "failed inspecting '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if recursive && depth < MAX_RECURSION_DEPTH {
+                collect_images_depth(&path, recursive, depth + 1, out)?;
             }
-        } else if is_image(&path) {
+        } else if ft.is_file() && is_image(&path) {
             out.push(path);
         }
     }
@@ -217,16 +248,16 @@ fn read_photo_meta(path: &Path) -> PhotoMeta {
     use exif::{In, Tag};
 
     let mut meta = PhotoMeta::default();
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return meta;
     };
-    let mut cursor = std::io::Cursor::new(&bytes);
+    let mut buf_reader = std::io::BufReader::new(file);
     // `continue_on_error(true)` lets us recover the fields already parsed when a
     // reader hits a non-fatal quirk (e.g. a non-zero sub-IFD "next IFD" pointer,
     // which some EXIF writers emit) instead of discarding the whole header.
     let mut reader = exif::Reader::new();
     reader.continue_on_error(true);
-    let exif = match reader.read_from_container(&mut cursor) {
+    let exif = match reader.read_from_container(&mut buf_reader) {
         Ok(e) => e,
         Err(e) => match e.distill_partial_result(|_errors| {}) {
             Ok(e) => e,
@@ -246,8 +277,16 @@ fn read_photo_meta(path: &Path) -> PhotoMeta {
         .and_then(ascii_str)
         .unwrap_or_default();
     if let (Some(lat), Some(lon)) = (lat, lon) {
-        meta.lat = Some(apply_hemisphere(lat, &lat_ref));
-        meta.lon = Some(apply_hemisphere(lon, &lon_ref));
+        let signed_lat = apply_hemisphere(lat, &lat_ref);
+        let signed_lon = apply_hemisphere(lon, &lon_ref);
+        if signed_lat.is_finite()
+            && signed_lon.is_finite()
+            && (-90.0..=90.0).contains(&signed_lat)
+            && (-180.0..=180.0).contains(&signed_lon)
+        {
+            meta.lat = Some(signed_lat);
+            meta.lon = Some(signed_lon);
+        }
     }
 
     // Altitude: a single rational; AltitudeRef byte 1 means below sea level.
@@ -283,12 +322,33 @@ fn read_photo_meta(path: &Path) -> PhotoMeta {
     meta
 }
 
+fn rational_to_f64(r: &exif::Rational) -> Option<f64> {
+    if r.denom == 0 {
+        return None;
+    }
+    let v = r.to_f64();
+    v.is_finite().then_some(v)
+}
+
+fn srational_to_f64(r: &exif::SRational) -> Option<f64> {
+    if r.denom == 0 {
+        return None;
+    }
+    let v = r.to_f64();
+    v.is_finite().then_some(v)
+}
+
 /// Converts a GPS coordinate field (3 rationals: deg, min, sec) to unsigned
-/// decimal degrees. Returns None if the value is not a 3-part rational.
+/// decimal degrees. Returns None if the value is not a 3-part rational or has
+/// a zero denominator / non-finite result.
 fn dms(field: &exif::Field) -> Option<f64> {
     if let exif::Value::Rational(ref v) = field.value {
         if v.len() >= 3 {
-            return Some(dms_to_decimal(v[0].to_f64(), v[1].to_f64(), v[2].to_f64()));
+            let d = rational_to_f64(&v[0])?;
+            let m = rational_to_f64(&v[1])?;
+            let s = rational_to_f64(&v[2])?;
+            let dec = dms_to_decimal(d, m, s);
+            return dec.is_finite().then_some(dec);
         }
     }
     None
@@ -311,8 +371,8 @@ fn apply_hemisphere(decimal: f64, reference: &str) -> f64 {
 
 fn first_rational(field: &exif::Field) -> Option<f64> {
     match field.value {
-        exif::Value::Rational(ref v) if !v.is_empty() => Some(v[0].to_f64()),
-        exif::Value::SRational(ref v) if !v.is_empty() => Some(v[0].to_f64()),
+        exif::Value::Rational(ref v) if !v.is_empty() => rational_to_f64(&v[0]),
+        exif::Value::SRational(ref v) if !v.is_empty() => srational_to_f64(&v[0]),
         _ => None,
     }
 }
@@ -325,21 +385,22 @@ fn first_byte(field: &exif::Field) -> Option<u8> {
 }
 
 fn ascii_str(field: &exif::Field) -> Option<String> {
-    if let exif::Value::Ascii(ref parts) = field.value {
-        let bytes: Vec<u8> = parts.iter().flatten().copied().collect();
-        let s = String::from_utf8_lossy(&bytes).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
+    let raw = if let exif::Value::Ascii(ref parts) = field.value {
+        let bytes: Vec<u8> = parts
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&b| b != 0)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     } else {
-        let s = field.display_value().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
+        field.display_value().to_string().replace('\0', "")
+    };
+    let s = raw.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
     }
 }
 
@@ -476,5 +537,143 @@ mod tests {
         assert!(bad(json!({ "input": "/no/such/folder/xyz123" })).is_err());
         // A file that exists but is not a directory is rejected.
         assert!(bad(json!({ "input": file!() })).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_denom_rationals_and_strips_nul_in_ascii() {
+        let zero_dms = exif::Field {
+            tag: exif::Tag::GPSLatitude,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Rational(vec![
+                exif::Rational { num: 40, denom: 1 },
+                exif::Rational { num: 0, denom: 0 },
+                exif::Rational { num: 0, denom: 1 },
+            ]),
+        };
+        assert_eq!(dms(&zero_dms), None);
+
+        let zero_rat = exif::Field {
+            tag: exif::Tag::GPSAltitude,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Rational(vec![exif::Rational { num: 10, denom: 0 }]),
+        };
+        assert_eq!(first_rational(&zero_rat), None);
+
+        let zero_srat = exif::Field {
+            tag: exif::Tag::GPSAltitude,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::SRational(vec![exif::SRational { num: -10, denom: 0 }]),
+        };
+        assert_eq!(first_rational(&zero_srat), None);
+
+        let nul_ascii = exif::Field {
+            tag: exif::Tag::Make,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Ascii(vec![b"Can\0on\0".to_vec()]),
+        };
+        let s = ascii_str(&nul_ascii).unwrap();
+        assert_eq!(s, "Canon");
+        assert!(!s.contains('\0'));
+    }
+
+    /// Synthesizes a minimal little-endian TIFF with a GPS IFD for testing
+    /// streaming EXIF reads and coordinate range validation.
+    fn write_gps_tiff(path: &Path, lat_deg: u32, lon_deg: u32) {
+        let mut b: Vec<u8> = Vec::new();
+        // TIFF header: II, magic 42, IFD0 at offset 8.
+        b.extend_from_slice(b"II");
+        b.extend_from_slice(&42u16.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0: 1 entry (GPSInfoIFDPointer = 0x8825) pointing to offset 26.
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&0x8825u16.to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&26u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        // GPS IFD at offset 26: 4 entries (ends at 26 + 2 + 48 + 4 = 80).
+        b.extend_from_slice(&4u16.to_le_bytes());
+        // GPSLatitudeRef = "N\0"
+        b.extend_from_slice(&0x0001u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(b"N\0\0\0");
+        // GPSLatitude = 3 rationals at offset 80
+        b.extend_from_slice(&0x0002u16.to_le_bytes());
+        b.extend_from_slice(&5u16.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&80u32.to_le_bytes());
+        // GPSLongitudeRef = "W\0"
+        b.extend_from_slice(&0x0003u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(b"W\0\0\0");
+        // GPSLongitude = 3 rationals at offset 104
+        b.extend_from_slice(&0x0004u16.to_le_bytes());
+        b.extend_from_slice(&5u16.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&104u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        // Rationals at 80: (lat_deg/1, 0/1, 0/1)
+        for &(n, d) in &[(lat_deg, 1u32), (0, 1), (0, 1)] {
+            b.extend_from_slice(&n.to_le_bytes());
+            b.extend_from_slice(&d.to_le_bytes());
+        }
+        // Rationals at 104: (lon_deg/1, 0/1, 0/1)
+        for &(n, d) in &[(lon_deg, 1u32), (0, 1), (0, 1)] {
+            b.extend_from_slice(&n.to_le_bytes());
+            b.extend_from_slice(&d.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn read_photo_meta_validates_gps_bounds() {
+        let dir = std::env::temp_dir().join(format!("geotag_bounds_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.tif");
+        let bad = dir.join("bad.tif");
+        write_gps_tiff(&good, 35, 83);
+        write_gps_tiff(&bad, 95, 83);
+
+        let m_good = read_photo_meta(&good);
+        assert_eq!(m_good.lat, Some(35.0));
+        assert_eq!(m_good.lon, Some(-83.0));
+
+        let m_bad = read_photo_meta(&bad);
+        assert_eq!(m_bad.lat, None, "lat 95 must be rejected");
+        assert_eq!(m_bad.lon, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_images_skips_symlinks_and_enforces_depth_limit() {
+        let root = std::env::temp_dir().join(format!("geotag_walk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scan_dir = root.join("scan");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.jpg"), b"").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, scan_dir.join("link_dir")).unwrap();
+
+        // Create nested directory chain 66 levels deep with a photo at the bottom.
+        let mut deep = scan_dir.clone();
+        for i in 0..66 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("too_deep.jpg"), b"").unwrap();
+        std::fs::write(scan_dir.join("ok.jpg"), b"").unwrap();
+
+        let mut files = Vec::new();
+        collect_images(&scan_dir, true, &mut files).unwrap();
+        assert_eq!(files.len(), 1, "expected only top-level ok.jpg, got {files:?}");
+        assert!(files[0].ends_with("ok.jpg"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

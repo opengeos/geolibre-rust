@@ -31,7 +31,7 @@
 //! (`.parquet`) is the natural table format; GeoJSON writes null-geometry
 //! features.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use calamine::{open_workbook_auto, Data, Reader};
 use serde_json::{json, Value};
@@ -42,6 +42,9 @@ use wbcore::{
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 
 use crate::vector_common::{parse_optional_str, write_or_store_layer};
+
+/// Maximum number of cells materialized for a sliced cell_range.
+const MAX_RANGE_CELLS: u64 = 5_000_000;
 
 pub struct ExcelToTableTool;
 
@@ -135,9 +138,34 @@ impl Tool for ExcelToTableTool {
         let full = workbook.worksheet_range(&sheet_name).map_err(|e| {
             ToolError::Execution(format!("failed reading sheet '{sheet_name}': {e}"))
         })?;
-        let range = match cell_range {
-            Some((start, end)) => full.range(start, end),
-            None => full,
+        let (range, row_clip_shift) = match cell_range {
+            Some((start, end)) => {
+                let (Some(used_start), Some(used_end)) = (full.start(), full.end()) else {
+                    return Err(ToolError::Execution(format!(
+                        "sheet '{sheet_name}' (selected range) is empty"
+                    )));
+                };
+                let c_start = (start.0.max(used_start.0), start.1.max(used_start.1));
+                let c_end = (end.0.min(used_end.0), end.1.min(used_end.1));
+                if c_start.0 > c_end.0 || c_start.1 > c_end.1 {
+                    return Err(ToolError::Execution(format!(
+                        "sheet '{sheet_name}' (selected range) is empty"
+                    )));
+                }
+                let height = u64::from(c_end.0 - c_start.0) + 1;
+                let width = u64::from(c_end.1 - c_start.1) + 1;
+                let cells = height.checked_mul(width).ok_or_else(|| {
+                    ToolError::Validation("selected cell_range is too large".to_string())
+                })?;
+                if cells > MAX_RANGE_CELLS {
+                    return Err(ToolError::Validation(format!(
+                        "selected cell_range has {cells} cells, exceeding maximum of {MAX_RANGE_CELLS}"
+                    )));
+                }
+                let shift = (c_start.0 - start.0) as usize;
+                (full.range(c_start, c_end), shift)
+            }
+            None => (full, 0),
         };
 
         let rows: Vec<&[Data]> = range.rows().collect();
@@ -148,21 +176,31 @@ impl Tool for ExcelToTableTool {
             )));
         }
 
-        // Split header vs data rows. field_names_row is 1-based within the range;
-        // 0 means "no header".
+        // Split header vs data rows. field_names_row is 1-based within the
+        // requested range (before clipping leading empty rows); 0 means "no
+        // header".
         let (field_names, data_rows): (Vec<String>, &[&[Data]]) = if field_names_row == 0 {
             let names = (1..=ncols).map(|c| format!("Field{c}")).collect();
             (names, &rows[..])
         } else {
-            let hidx = field_names_row - 1;
-            if hidx >= rows.len() {
-                return Err(ToolError::Validation(format!(
-                    "field_names_row {field_names_row} is beyond the selected range ({} row(s))",
-                    rows.len()
-                )));
+            let requested_idx = field_names_row - 1;
+            if requested_idx < row_clip_shift {
+                // Requested header row lay in empty rows clipped above the used
+                // range; treat it as an empty header row (Field1..FieldN) and
+                // keep all used rows as data.
+                let names = (1..=ncols).map(|c| format!("Field{c}")).collect();
+                (names, &rows[..])
+            } else {
+                let hidx = requested_idx - row_clip_shift;
+                if hidx >= rows.len() {
+                    return Err(ToolError::Validation(format!(
+                        "field_names_row {field_names_row} is beyond the selected range ({} row(s))",
+                        rows.len() + row_clip_shift
+                    )));
+                }
+                let header = header_names(rows[hidx], ncols);
+                (header, &rows[hidx + 1..])
             }
-            let header = header_names(rows[hidx], ncols);
-            (header, &rows[hidx + 1..])
         };
 
         // Infer one FieldType per column across the data rows.
@@ -209,19 +247,30 @@ impl Tool for ExcelToTableTool {
 /// Builds unique, non-empty field names from a header row, padding to `ncols`.
 fn header_names(header: &[Data], ncols: usize) -> Vec<String> {
     let mut names: Vec<String> = Vec::with_capacity(ncols);
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut used: HashSet<String> = HashSet::with_capacity(ncols);
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     for c in 0..ncols {
         let raw = header.get(c).map(cell_to_string).unwrap_or_default();
-        let mut name = raw.trim().to_string();
-        if name.is_empty() {
-            name = format!("Field{}", c + 1);
-        }
-        // Disambiguate duplicate column names deterministically.
-        let count = seen.entry(name.clone()).or_insert(0);
-        if *count > 0 {
-            name = format!("{name}_{count}");
-        }
-        *seen.entry(name.clone()).or_insert(0) += 1;
+        let trimmed = raw.trim();
+        let base = if trimmed.is_empty() {
+            format!("Field{}", c + 1)
+        } else {
+            trimmed.to_string()
+        };
+        // Disambiguate duplicate column names deterministically in O(1) amortized.
+        let name = if used.insert(base.clone()) {
+            base
+        } else {
+            let counter = next_suffix.entry(base.clone()).or_insert(1);
+            loop {
+                let k = *counter;
+                *counter += 1;
+                let candidate = format!("{base}_{k}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        };
         names.push(name);
     }
     names
@@ -243,8 +292,12 @@ fn infer_field_type(rows: &[&[Data]], c: usize) -> FieldType {
             Some(Data::Float(f)) => {
                 any = true;
                 all_bool = false;
-                // A whole-valued float can still stay integer-typed.
-                if f.fract() != 0.0 {
+                // A whole-valued float within i64 range can still stay integer-typed.
+                if !(f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= (i64::MIN as f64)
+                    && *f < (i64::MAX as f64))
+                {
                     all_int = false;
                 }
             }
@@ -604,5 +657,81 @@ mod tests {
         assert!(
             bad(json!({ "input": "a.xlsx", "cell_range": "B2:E40", "field_names_row": 2 })).is_ok()
         );
+    }
+
+    #[test]
+    fn cell_range_clamps_to_used_bounds() {
+        let path = people_fixture();
+        // Requesting a range much larger than the 4x4 used area must clamp to used bounds.
+        let (out, layer) = run(json!({
+            "input": path.to_str().unwrap(),
+            "cell_range": "A1:Z1000",
+        }));
+        assert_eq!(out.outputs["field_count"], json!(4));
+        assert_eq!(out.outputs["row_count"], json!(3));
+        assert_eq!(layer.len(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cell_range_preserves_header_row_origin_when_clipping_leading_empty_rows() {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        // Headers at B3:C3 (row 2, cols 1..=2) and data at B4:C5 (rows 3..=4).
+        ws.write_string(2, 1, "city").unwrap();
+        ws.write_string(2, 2, "pop").unwrap();
+        ws.write_string(3, 1, "Austin").unwrap();
+        ws.write_number(3, 2, 100.0).unwrap();
+        ws.write_string(4, 1, "Boston").unwrap();
+        ws.write_number(4, 2, 200.0).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "excel_to_table_clip_origin_{}.xlsx",
+            std::process::id()
+        ));
+        wb.save(&path).unwrap();
+
+        let (out, layer) = run(json!({
+            "input": path.to_str().unwrap(),
+            "cell_range": "B1:C5",
+            "field_names_row": 3,
+        }));
+        assert_eq!(out.outputs["field_names"], json!(["city", "pop"]));
+        assert_eq!(out.outputs["row_count"], json!(2));
+        assert_eq!(layer.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn header_names_disambiguates_repeated_and_colliding_duplicates() {
+        let row1 = vec![
+            Data::String("A".into()),
+            Data::String("A".into()),
+            Data::String("A".into()),
+        ];
+        assert_eq!(header_names(&row1, 3), vec!["A", "A_1", "A_2"]);
+
+        let row2 = vec![
+            Data::String("A".into()),
+            Data::String("A_1".into()),
+            Data::String("A".into()),
+        ];
+        assert_eq!(header_names(&row2, 3), vec!["A", "A_1", "A_2"]);
+    }
+
+    #[test]
+    fn infer_field_type_keeps_out_of_i64_range_floats_as_float() {
+        let big = [Data::Float(1e20)];
+        let neg_big = [Data::Float(-1e20)];
+        let max_boundary = [Data::Float(i64::MAX as f64)];
+        let rows_big: [&[Data]; 1] = [&big];
+        let rows_neg: [&[Data]; 1] = [&neg_big];
+        let rows_bound: [&[Data]; 1] = [&max_boundary];
+        assert_eq!(infer_field_type(&rows_big, 0), FieldType::Float);
+        assert_eq!(infer_field_type(&rows_neg, 0), FieldType::Float);
+        assert_eq!(infer_field_type(&rows_bound, 0), FieldType::Float);
+
+        let exact = [Data::Float(42.0)];
+        let rows_exact: [&[Data]; 1] = [&exact];
+        assert_eq!(infer_field_type(&rows_exact, 0), FieldType::Integer);
     }
 }

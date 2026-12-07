@@ -24,6 +24,8 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
+use crate::common::is_nodata;
+
 /// Column offsets for the eight D8 neighbours, indexed 1..=8 (index 0 unused).
 const DCOL: [isize; 9] = [0, -1, -1, 0, 1, 1, 1, 0, -1];
 /// Row offsets for the eight D8 neighbours, indexed 1..=8.
@@ -208,8 +210,8 @@ fn label_ocean(
         for c in 0..cols {
             let i = r * cols + c;
             let is_border = r == 0 || c == 0 || r == rows - 1 || c == cols - 1;
-            let is_nodata = dem[i] == nodata;
-            if is_nodata || (edge_outlet && is_border) {
+            let cell_nodata = is_nodata(dem[i], nodata);
+            if cell_nodata || (edge_outlet && is_border) {
                 // First (and only) labeling pass, so no cell is OCEAN yet.
                 label[i] = OCEAN;
                 queue.push_back(i);
@@ -233,7 +235,7 @@ fn label_ocean(
                 if label[ni] == OCEAN {
                     continue;
                 }
-                if dem[ni] == nodata || dem[ni] <= level {
+                if is_nodata(dem[ni], nodata) || dem[ni] <= level {
                     label[ni] = OCEAN;
                     queue.push_back(ni);
                 }
@@ -251,6 +253,7 @@ fn get_depression_hierarchy(
     dem: &[f64],
     rows: usize,
     cols: usize,
+    nodata: f64,
     label: &mut [u32],
 ) -> Result<(Vec<Depression>, Vec<u8>), String> {
     let n = rows * cols;
@@ -285,8 +288,13 @@ fn get_depression_hierarchy(
                 }
             }
             if borders_land {
+                let elev = if is_nodata(dem[i], nodata) {
+                    f64::NEG_INFINITY
+                } else {
+                    dem[i]
+                };
                 pq.push(PqItem {
-                    elev: dem[i],
+                    elev,
                     seq,
                     cell: i,
                 });
@@ -314,7 +322,8 @@ fn get_depression_hierarchy(
                 if !in_bounds(rn, cn, rows, cols) {
                     continue;
                 }
-                if dem[rn as usize * cols + cn as usize] < my_elev {
+                let ni = rn as usize * cols + cn as usize;
+                if is_nodata(dem[ni], nodata) || dem[ni] < my_elev {
                     has_lower = true;
                     break;
                 }
@@ -376,9 +385,14 @@ fn get_depression_hierarchy(
                 // of the two cells.
                 let mut out_cell = ci;
                 let mut out_elev = celev;
-                if dem[ni] > out_elev {
+                let nelev = if is_nodata(dem[ni], nodata) {
+                    f64::NEG_INFINITY
+                } else {
+                    dem[ni]
+                };
+                if nelev > out_elev {
                     out_cell = ni;
-                    out_elev = dem[ni];
+                    out_elev = nelev;
                 }
                 let key = if clabel < nlabel {
                     (clabel, nlabel)
@@ -971,12 +985,12 @@ pub fn fill_spill_merge(
     // NoData cells.
     let mut wtd = vec![0.0f64; n];
     for i in 0..n {
-        if label[i] != OCEAN && dem[i] != nodata {
+        if label[i] != OCEAN && !is_nodata(dem[i], nodata) && initial_wtd[i].is_finite() {
             wtd[i] = initial_wtd[i].max(0.0);
         }
     }
 
-    let (mut deps, flowdirs) = get_depression_hierarchy(dem, rows, cols, &mut label)?;
+    let (mut deps, flowdirs) = get_depression_hierarchy(dem, rows, cols, nodata, &mut label)?;
     move_water_into_pits(rows, cols, &label, &flowdirs, &mut deps, &mut wtd);
     move_water_in_dep_hier(&mut deps);
     find_depressions_to_fill(dem, cols, &label, &deps, &mut wtd);
@@ -1111,5 +1125,29 @@ mod tests {
         let dem = vec![1.0; 9];
         let water = vec![1.0; 4];
         assert!(fill_spill_merge(&dem, 3, 3, -9999.0, &water, None, true).is_err());
+    }
+
+    #[test]
+    fn nan_nodata_cells_act_as_ocean_outlets() {
+        // 5x5 bowl with edge_outlet=false and a single NaN nodata cell at (0, 2)
+        // acting as the only ocean outlet.
+        let rows = 5;
+        let cols = 5;
+        let nodata = f64::NAN;
+        #[rustfmt::skip]
+        let dem = vec![
+            10.0, 10.0, nodata, 10.0, 10.0,
+            10.0,  5.0,    5.0,  5.0, 10.0,
+            10.0,  5.0,    0.0,  5.0, 10.0,
+            10.0,  5.0,    5.0,  5.0, 10.0,
+            10.0, 10.0,   10.0, 10.0, 10.0,
+        ];
+        let water = vec![0.2; rows * cols];
+        let res = fill_spill_merge(&dem, rows, cols, nodata, &water, None, false)
+            .expect("NaN nodata cell should be recognized as an ocean outlet");
+        assert!(res.wtd.iter().all(|v| v.is_finite()), "wtd has non-finite values: {:?}", res.wtd);
+        assert_eq!(res.wtd[2], 0.0, "NaN ocean cell should hold no standing water");
+        assert!(res.wtd[2 * cols + 2] > 0.0, "pit center should collect standing water");
+        assert!(res.ocean_volume.is_finite());
     }
 }

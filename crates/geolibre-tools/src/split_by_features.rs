@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use geo::{BooleanOps, Coord as GeoCoord, LineString, MultiLineString, MultiPolygon, Polygon};
+use geo::{
+    BooleanOps, BoundingRect, Coord as GeoCoord, LineString, MultiLineString, MultiPolygon, Polygon,
+};
+use rstar::RTree;
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -27,7 +30,8 @@ use wbcore::{
 use wbvector::{Coord, FieldValue, Geometry, Layer, Ring};
 
 use crate::vector_common::{
-    ensure_parent_dir, geometry_contains_point, load_input_layer, parse_optional_str,
+    bbox_to_aabb, ensure_parent_dir, geometry_contains_point, load_input_layer, parse_optional_str,
+    rect_to_aabb, IndexedFeature,
 };
 
 pub struct SplitByFeaturesTool;
@@ -120,13 +124,51 @@ impl Tool for SplitByFeaturesTool {
         ctx.progress
             .info(&format!("splitting into {} zone(s)", order.len()));
 
+        let feature_index = RTree::bulk_load(
+            layer
+                .features
+                .iter()
+                .enumerate()
+                .filter_map(|(index, feat)| {
+                    feat.geometry
+                        .as_ref()?
+                        .bbox()
+                        .and_then(bbox_to_aabb)
+                        .map(|envelope| IndexedFeature { index, envelope })
+                })
+                .collect(),
+        );
+        let field_names: Vec<String> = layer
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+
         let names = safe_file_names(&order);
         let mut written: Vec<Value> = Vec::new();
         let mut empty_zones = 0usize;
         let mut total_out = 0usize;
+        let mut candidates: Vec<usize> = Vec::new();
 
         for (key, name) in order.iter().zip(names.iter()) {
             let zone = &zones[key];
+            let Some(zbox) = zone.bounding_rect().and_then(rect_to_aabb) else {
+                empty_zones += 1;
+                continue;
+            };
+            candidates.clear();
+            candidates.extend(
+                feature_index
+                    .locate_in_envelope_intersecting(zbox)
+                    .map(|item| item.index),
+            );
+            if candidates.is_empty() {
+                empty_zones += 1;
+                continue;
+            }
+            candidates.sort_unstable();
+
             // Converted once per zone: `zone_contains` used to rebuild this for
             // every coordinate tested, deep-cloning every ring per point.
             let zone_geom = multipolygon_to_geometry(zone);
@@ -140,14 +182,9 @@ impl Tool for SplitByFeaturesTool {
             for fd in layer.schema.fields() {
                 out.add_field(fd.clone());
             }
-            let field_names: Vec<String> = layer
-                .schema
-                .fields()
-                .iter()
-                .map(|f| f.name.clone())
-                .collect();
 
-            for feat in layer.iter() {
+            for &idx in &candidates {
+                let feat = &layer.features[idx];
                 let Some(g) = &feat.geometry else { continue };
                 let Some(clipped) = clip_geometry(g, zone, &zone_geom) else {
                     continue;

@@ -156,22 +156,26 @@ pub fn aggregate(pts: &[Pt], mode: Aggregation, cell: f64) -> Vec<Pt> {
     match mode {
         Aggregation::Snap => {
             // Merge points sharing a snap cell; weighted point at their mean.
-            let mut acc: BTreeMap<(i64, i64), (f64, f64, f64)> = BTreeMap::new();
+            let mut acc: BTreeMap<(i64, i64), (f64, f64, f64, usize)> = BTreeMap::new();
             for p in pts {
                 let key = (
                     ((p.x - xmin) / cell).floor() as i64,
                     ((p.y - ymin) / cell).floor() as i64,
                 );
-                let e = acc.entry(key).or_insert((0.0, 0.0, 0.0));
+                let e = acc.entry(key).or_insert((0.0, 0.0, 0.0, 0));
                 e.0 += p.x;
                 e.1 += p.y;
                 e.2 += p.val;
+                e.3 += 1;
             }
             acc.values()
-                .map(|(sx, sy, w)| Pt {
-                    x: sx / w.max(1.0),
-                    y: sy / w.max(1.0),
-                    val: *w,
+                .map(|&(sx, sy, sum_val, count)| {
+                    let n = count as f64;
+                    Pt {
+                        x: sx / n,
+                        y: sy / n,
+                        val: sum_val,
+                    }
                 })
                 .collect()
         }
@@ -507,6 +511,19 @@ pub fn fdr_bins(pvals: &[f64], zs: &[f64]) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_aggregation_averages_coordinates_by_point_count_not_weight() {
+        let pts = vec![
+            Pt { x: 10.0, y: 20.0, val: 5.0 },
+            Pt { x: 10.4, y: 20.4, val: 15.0 },
+        ];
+        let out = aggregate(&pts, Aggregation::Snap, 1.0);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].x - 10.2).abs() < 1e-9, "expected x=10.2, got {}", out[0].x);
+        assert!((out[0].y - 20.2).abs() < 1e-9, "expected y=20.2, got {}", out[0].y);
+        assert!((out[0].val - 20.0).abs() < 1e-9, "expected val=20.0, got {}", out[0].val);
+    }
 
     /// Dense O(n^2) reference implementation of global_g_z to verify exact
     /// numerical agreement with the R-tree path.

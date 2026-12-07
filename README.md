@@ -510,16 +510,18 @@ The `dist` profile is the release profile optimised for speed instead of size
 
 ## Build
 
-```bash
-rustup target add wasm32-wasip1
-sudo apt-get install -y binaryen   # provides wasm-opt
-./build.sh                         # -> npm/geolibre-cli.wasm
-```
+Building both WASM artifacts locally requires the `wasm32-unknown-unknown` and
+`wasm32-wasip1` Rust targets, `wasm-pack`, `wasi-sdk` (for `zstd-sys` under
+WASI), and `binaryen` >= 133 (`wasm-opt`). Do not install older distro
+`binaryen` packages (for example Ubuntu 24.04's `binaryen` 108), which corrupt
+the `__wbindgen_externrefs` table export produced by `wasm-bindgen` >= 0.2.130;
+see `.github/workflows/ci.yml` or `Dockerfile` for the exact pinned toolchain
+setup.
 
-The `whitebox_next_gen` crates are referenced as path dependencies in
-`crates/geolibre-cli/Cargo.toml`. Switch them to git or published versions before
-releasing (note `wbtools_oss` is `publish = false`, so git or vendoring is
-required).
+```bash
+rustup target add wasm32-unknown-unknown wasm32-wasip1
+./build.sh                         # -> npm/geolibre_wasm* and npm/geolibre-cli.wasm
+```
 
 ## Use from JavaScript
 
@@ -758,7 +760,7 @@ gl.run_tool("render_raster_png",
             input={"dem.tif": dem})
 ```
 
-Run `gl.list_tools()` for all 740+ tool ids and `gl.list_manifests()` for each
+Run `gl.list_tools()` for all 1,060+ tool ids and `gl.list_manifests()` for each
 tool's parameters and provenance (`"source": "geolibre" | "whitebox"`).
 
 ## GeoLibre integration
@@ -773,7 +775,7 @@ The interface is byte-compatible with the existing `whitebox-wasm/tools` client:
    client and a source toggle in `ProcessingDialog.tsx`.
 
 `listManifests()` is a value-add over the legacy package: it lets GeoLibre build
-tool dialogs (parameter schemas, `raster_in`/`vector_in` roles) fully offline,
+tool dialogs (parameter schemas, `io_role` and `data_kind` roles) fully offline,
 without the Python sidecar.
 
 ## License

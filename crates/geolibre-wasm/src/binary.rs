@@ -139,8 +139,8 @@ impl VectorBinary {
             .map(|(n, t)| {
                 format!(
                     "{{\"name\":\"{}\",\"type\":\"{}\"}}",
-                    n.replace('"', "'"),
-                    t.as_str()
+                    crate::json_escape(n),
+                    crate::json_escape(t.as_str())
                 )
             })
             .collect();
@@ -684,5 +684,20 @@ mod tests {
         assert!(b.line_path_indices().is_empty());
         assert!(b.polygon_indices().is_empty());
         assert!(b.polygon_primitive_polygon_indices().is_empty());
+    }
+
+    #[test]
+    fn schema_json_escapes_quotes_backslashes_and_control_chars() {
+        let mut layer = Layer::new("pts");
+        let name = "col\"\\line\n\t\x01";
+        layer.add_field(FieldDef::new(name, FieldType::Text));
+        let b = build(&layer);
+        let json = b.schema_json();
+        assert!(json.contains("col\\\"\\\\line\\n\\t\\u0001"), "{json}");
+        #[cfg(feature = "geoparquet")]
+        {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v[0]["name"], name);
+        }
     }
 }

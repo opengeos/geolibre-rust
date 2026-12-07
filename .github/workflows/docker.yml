@@ -4,8 +4,6 @@ name: Publish demo image
 # (a few minutes), so this runs on releases/tags rather than every push to main;
 # trigger it by hand from the Actions tab when needed.
 on:
-  release:
-    types: [published]
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -19,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@v4
 
@@ -34,12 +34,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=ref,event=tag
             type=sha
-            type=raw,value=latest
 
       - name: Build and push
         uses: docker/build-push-action@v7

@@ -171,6 +171,8 @@ struct ClusterResult {
     outlier: Vec<f64>,
 }
 
+const MAX_LAMBDA: f64 = 1e18;
+
 fn hdbscan(pts: &[(f64, f64)], min_cluster_size: usize, min_samples: usize) -> ClusterResult {
     let n = pts.len();
     // Pairwise distances.
@@ -244,7 +246,11 @@ fn hdbscan(pts: &[(f64, f64)], min_cluster_size: usize, min_samples: usize) -> C
         children[new_id] = (na, nb);
         node_dist[new_id] = w;
         size[new_id] = size[na] + size[nb];
-        let lam = if w > 0.0 { 1.0 / w } else { f64::INFINITY };
+        let lam = if w > 0.0 {
+            (1.0 / w).min(MAX_LAMBDA)
+        } else {
+            MAX_LAMBDA
+        };
         lambda_birth[na] = lam;
         lambda_birth[nb] = lam;
         let r = uf.union(ra, rb);
@@ -270,18 +276,18 @@ fn hdbscan(pts: &[(f64, f64)], min_cluster_size: usize, min_samples: usize) -> C
     let mut stack = vec![(root, root)];
     while let Some((node, cluster)) = stack.pop() {
         if node < n {
-            // Leaf: it stays in `cluster` down to λ = ∞ (its own birth lambda).
-            let lam = lambda_birth[node].min(1e18);
+            // Leaf: it stays in `cluster` down to its own birth lambda (clamped).
+            let lam = lambda_birth[node].min(MAX_LAMBDA);
             point_lambda[node] = lam;
             point_cluster[node] = cluster;
-            *stability.get_mut(&cluster).unwrap() += lam - cluster_lambda_birth[&cluster];
+            *stability.get_mut(&cluster).unwrap() += (lam - cluster_lambda_birth[&cluster]).max(0.0);
             continue;
         }
         let (a, b) = children[node];
         let lam_split = if node_dist[node] > 0.0 {
-            1.0 / node_dist[node]
+            (1.0 / node_dist[node]).min(MAX_LAMBDA)
         } else {
-            f64::INFINITY
+            MAX_LAMBDA
         };
         let a_big = size[a] >= min_cluster_size;
         let b_big = size[b] >= min_cluster_size;
@@ -471,7 +477,7 @@ fn fall_out(
         if nd < n {
             point_lambda[nd] = lam;
             point_cluster[nd] = cluster;
-            *stability.get_mut(&cluster).unwrap() += lam - birth;
+            *stability.get_mut(&cluster).unwrap() += (lam - birth).max(0.0);
         } else {
             let (a, b) = children[nd];
             stack.push(a);
@@ -663,5 +669,47 @@ mod tests {
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({ "input": "a.geojson", "min_cluster_size": 1 })).is_err());
         assert!(bad(json!({ "input": "a.geojson", "min_cluster_size": 5 })).is_ok());
+    }
+
+    /// Coincident/duplicate points produce zero mutual-reachability distance
+    /// (infinite raw lambda); probabilities, outlier scores, and cluster
+    /// selection must stay finite with no NaN or -inf.
+    #[test]
+    fn coincident_points_produce_finite_probabilities_and_clusters() {
+        let mut pts = Vec::new();
+        // Cluster A: 6 exact duplicates at (0, 0) plus 4 nearby points.
+        for _ in 0..6 {
+            pts.push((0.0, 0.0));
+        }
+        for i in 1..=4 {
+            pts.push((0.05 * i as f64, 0.0));
+        }
+        // Cluster B: 6 exact duplicates at (100, 100) plus 4 nearby points.
+        for _ in 0..6 {
+            pts.push((100.0, 100.0));
+        }
+        for i in 1..=4 {
+            pts.push((100.0 + 0.05 * i as f64, 100.0));
+        }
+        let (out, layer) = run(json!({
+            "input": layer_of(&pts),
+            "min_cluster_size": 4,
+            "min_samples": 4
+        }));
+        assert_eq!(out.outputs["cluster_count"], json!(2));
+        let pidx = layer.schema.field_index("probability").unwrap();
+        let oidx = layer.schema.field_index("outlier_score").unwrap();
+        for (i, f) in layer.features.iter().enumerate() {
+            let p = f.attributes[pidx].as_f64().unwrap();
+            let o = f.attributes[oidx].as_f64().unwrap();
+            assert!(
+                p.is_finite() && (0.0..=1.0).contains(&p),
+                "feature {i} has invalid probability {p}"
+            );
+            assert!(
+                o.is_finite() && (0.0..=1.0).contains(&o),
+                "feature {i} has invalid outlier_score {o}"
+            );
+        }
     }
 }

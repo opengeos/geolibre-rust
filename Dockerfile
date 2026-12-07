@@ -57,6 +57,7 @@ ARG BUILD_REF=docker
 RUN ./build.sh \
  && mkdir -p site \
  && cp demo/index.html           site/index.html \
+ && cp demo/benchmark.html       site/benchmark.html \
  && cp npm/tools.mjs             site/tools.mjs \
  && cp npm/geolibre-cli.wasm     site/geolibre-cli.wasm \
  && cp npm/geolibre_wasm.js      site/geolibre_wasm.js \
@@ -64,7 +65,7 @@ RUN ./build.sh \
  && cp examples/sample.tif       site/sample.tif \
  && cp LICENSE                   site/LICENSE.txt \
  && python3 scripts/third_party_notices.py site/THIRD-PARTY-NOTICES.txt \
- && sed -i "s/__BUILD__/${BUILD_REF}/g" site/index.html
+ && sed -i "s/__BUILD__/${BUILD_REF}/g" site/index.html site/benchmark.html
 
 # ---- Stage 2: serve the static site -----------------------------------------
 FROM nginx:alpine AS runtime

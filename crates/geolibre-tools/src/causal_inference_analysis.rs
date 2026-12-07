@@ -288,7 +288,7 @@ impl Tool for CausalInferenceAnalysisTool {
                     if let Some(j) = m {
                         match_of[i] = Some(j);
                         weight_of[i] = 1.0;
-                        weight_of[j] = 1.0;
+                        weight_of[j] += 1.0;
                     }
                 }
                 ate
@@ -566,7 +566,7 @@ fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
                 piv = r;
             }
         }
-        if best < 1e-12 {
+        if !best.is_finite() || best < 1e-12 {
             return None;
         }
         a.swap(col, piv);
@@ -590,6 +590,9 @@ fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
             s -= a[i][c] * x[c];
         }
         x[i] = s / a[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
     }
     Some(x)
 }
@@ -663,19 +666,24 @@ fn ipw_weights(ps: &[f64], treat: &[f64]) -> Vec<f64> {
 }
 
 fn truncate_weights(w: &[f64], tail: f64) -> Vec<f64> {
-    let n = w.len();
-    if n == 0 {
+    if w.is_empty() {
         return Vec::new();
     }
-    let mut sorted = w.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut sorted: Vec<f64> = w.iter().copied().filter(|v| v.is_finite()).collect();
+    let n = sorted.len();
+    if n == 0 {
+        return vec![0.0; w.len()];
+    }
+    sorted.sort_by(f64::total_cmp);
     let lo_idx = (((n as f64) * tail).floor() as usize).min(n - 1);
     let hi_idx = (((n as f64) * (1.0 - tail)).ceil() as usize)
         .min(n)
         .saturating_sub(1);
     let lo = sorted[lo_idx];
     let hi = sorted[hi_idx.max(lo_idx)];
-    w.iter().map(|&v| v.clamp(lo, hi.max(lo))).collect()
+    w.iter()
+        .map(|&v| if v.is_finite() { v.clamp(lo, hi.max(lo)) } else { lo })
+        .collect()
 }
 
 /// Hajek (weighted-mean-ratio) ATE estimator.
@@ -866,7 +874,7 @@ fn bootstrap_ci(
     if m == 0 {
         return (f64::NAN, f64::NAN, 0);
     }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    samples.sort_by(f64::total_cmp);
     let lo_idx = (((m as f64) * 0.025).floor() as usize).min(m - 1);
     let hi_idx = (((m as f64) * 0.975).ceil() as usize)
         .min(m)
@@ -1372,5 +1380,78 @@ mod tests {
         }))
         .unwrap();
         assert!(CausalInferenceAnalysisTool.run(&args, &ctx()).is_err());
+    }
+
+    /// Matching with replacement reuses controls; each reused control's
+    /// `ci_weight` must accumulate the number of treated units matched to it
+    /// so total control weight equals `n_matched` (total treated weight).
+    #[test]
+    fn ps_matching_accumulates_reused_control_weights() {
+        let mut layer = Layer::new("units").with_geom_type(GeometryType::Point);
+        layer.add_field(FieldDef::new("x1", FieldType::Float));
+        layer.add_field(FieldDef::new("treated", FieldType::Integer));
+        layer.add_field(FieldDef::new("outcome", FieldType::Float));
+        // 12 treated units and only 4 control units with overlapping x1 so
+        // controls are guaranteed to be matched multiple times.
+        for i in 0..12 {
+            let x = (i as f64 - 5.5) * 0.1;
+            layer
+                .add_feature(
+                    Some(Geometry::point(i as f64, 0.0)),
+                    &[
+                        ("x1", FieldValue::Float(x)),
+                        ("treated", FieldValue::Integer(1)),
+                        ("outcome", FieldValue::Float(5.0 + x)),
+                    ],
+                )
+                .unwrap();
+        }
+        for i in 0..4 {
+            let x = (i as f64 - 1.5) * 0.2;
+            layer
+                .add_feature(
+                    Some(Geometry::point(i as f64, 1.0)),
+                    &[
+                        ("x1", FieldValue::Float(x)),
+                        ("treated", FieldValue::Integer(0)),
+                        ("outcome", FieldValue::Float(x)),
+                    ],
+                )
+                .unwrap();
+        }
+        let id = memory_store::put_vector(layer);
+        let input = memory_store::make_vector_memory_path(&id);
+        let (out, out_layer) = run(json!({
+            "input": input,
+            "outcome_field": "outcome",
+            "treatment_field": "treated",
+            "confounding_fields": "x1",
+            "method": "ps_matching",
+        }));
+        let n_matched = out.outputs["n_matched"].as_u64().unwrap() as f64;
+        assert!(n_matched > 4.0, "expected >4 matched treated units, got {n_matched}");
+        let ti = out_layer.schema.field_index("treated").unwrap();
+        let wi = out_layer.schema.field_index("ci_weight").unwrap();
+        let control_weight_sum: f64 = out_layer
+            .features
+            .iter()
+            .filter(|f| f.attributes[ti].as_i64() == Some(0))
+            .map(|f| f.attributes[wi].as_f64().unwrap())
+            .sum();
+        assert!(
+            (control_weight_sum - n_matched).abs() < 1e-9,
+            "sum of matched control weights ({control_weight_sum}) must equal n_matched ({n_matched})"
+        );
+    }
+
+    #[test]
+    fn solve_rejects_nan_and_truncate_weights_handles_non_finite() {
+        let a = vec![vec![f64::NAN, 1.0], vec![1.0, 2.0]];
+        let b = vec![1.0, 2.0];
+        assert!(solve(&a, &b).is_none());
+
+        let truncated = truncate_weights(&[1.0, f64::NAN, 2.0, 3.0], 0.01);
+        assert_eq!(truncated.len(), 4);
+        assert!(truncated.iter().all(|v| v.is_finite()));
     }
 }

@@ -11,6 +11,8 @@
 //!   statistics, and the inertia-tensor shape descriptors (major/minor axis,
 //!   eccentricity, orientation) plus `skimage`'s 4-connectivity perimeter.
 
+use crate::common::is_nodata;
+
 /// 4-connectivity offsets (row, col): up, down, left, right.
 const NEIGHBORS_4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 
@@ -61,7 +63,7 @@ pub fn label_4(mask: &[bool], rows: usize, cols: usize) -> (Vec<u32>, usize) {
 pub fn region_group(values: &[f64], rows: usize, cols: usize, min_size: u64, nodata: f64) -> (Vec<u32>, usize) {
     let mask: Vec<bool> = values
         .iter()
-        .map(|&v| v != 0.0 && v != nodata)
+        .map(|&v| v != 0.0 && !is_nodata(v, nodata))
         .collect();
     let (labels, count) = label_4(&mask, rows, cols);
 
@@ -384,5 +386,23 @@ mod tests {
         assert_eq!(p.max_intensity, 4.0);
         assert_eq!(p.sum_intensity, 10.0);
         assert_eq!(p.extent, 1.0);
+    }
+
+    #[test]
+    fn region_group_excludes_nan_nodata() {
+        let rows = 3;
+        let cols = 3;
+        let nodata = f64::NAN;
+        let values = vec![
+            nodata, nodata, 0.0,
+            nodata,    5.0, 5.0,
+            0.0,       5.0, 5.0,
+        ];
+        let (labels, count) = region_group(&values, rows, cols, 1, nodata);
+        assert_eq!(count, 1, "NaN nodata cells must not be grouped as foreground");
+        assert_eq!(labels[0], 0);
+        assert_eq!(labels[1], 0);
+        assert_eq!(labels[3], 0);
+        assert_eq!(labels[4], 1);
     }
 }

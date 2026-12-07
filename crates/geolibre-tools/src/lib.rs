@@ -1207,6 +1207,7 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("flow_direction_type", ToolParamSchema::enum_values(&["d8", "mfd"])),
             ("report_edge_outflow", ToolParamSchema::bool()),
             ("check_circular", ToolParamSchema::bool()),
+            ("esri_pntr", ToolParamSchema::bool()),
             ("band", int()),
         ]),
         "intersect_3d_line_with_surface" => schemas(&[

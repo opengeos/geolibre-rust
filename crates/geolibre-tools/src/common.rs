@@ -12,6 +12,14 @@ use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
 use wbraster::{memory_store, DataType, Raster, RasterConfig, RasterFormat};
 
+/// Returns `true` when raster value `v` represents no-data for a raster whose
+/// declared sentinel is `nodata`. Handles `NaN` nodata (where IEEE-754
+/// `NaN == NaN` is always false) as well as any non-finite cell value.
+#[inline]
+pub fn is_nodata(v: f64, nodata: f64) -> bool {
+    !v.is_finite() || (if nodata.is_nan() { v.is_nan() } else { v == nodata })
+}
+
 /// Parses an optional string `output` parameter (absent / null / empty -> None).
 pub fn parse_optional_output<'a>(
     args: &'a ToolArgs,

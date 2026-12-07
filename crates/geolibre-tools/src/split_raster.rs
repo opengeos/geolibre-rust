@@ -318,18 +318,40 @@ fn write_tile(
         metadata: src.metadata.clone(),
     });
 
-    for band in 0..src.bands as isize {
+    // Precompute the 2D clip mask once when copying multiple bands so
+    // point-in-polygon tests are not repeated for every band.
+    let clip_mask: Option<Vec<bool>> = clip.filter(|_| src.bands > 1).map(|g| {
+        let mut mask = Vec::with_capacity(trows * tcols);
         for tr in 0..trows {
             let sr = r0 + tr as isize;
             for tc in 0..tcols {
                 let sc = c0 + tc as isize;
-                let mut v = src.get(band, sr, sc);
-                if let Some(g) = clip {
-                    let (x, y) = cell_center(src, sr, sc);
-                    if !geometry_contains_point(g, x, y) {
-                        v = src.nodata;
+                let (x, y) = cell_center(src, sr, sc);
+                mask.push(geometry_contains_point(g, x, y));
+            }
+        }
+        mask
+    });
+
+    for band in 0..src.bands as isize {
+        for tr in 0..trows {
+            let sr = r0 + tr as isize;
+            let row_off = tr * tcols;
+            for tc in 0..tcols {
+                let sc = c0 + tc as isize;
+                let inside = match (&clip_mask, clip) {
+                    (Some(mask), _) => mask[row_off + tc],
+                    (None, Some(g)) => {
+                        let (x, y) = cell_center(src, sr, sc);
+                        geometry_contains_point(g, x, y)
                     }
-                }
+                    (None, None) => true,
+                };
+                let v = if inside {
+                    src.get(band, sr, sc)
+                } else {
+                    src.nodata
+                };
                 tile.set(band, tr as isize, tc as isize, v)
                     .map_err(|e| ToolError::Execution(format!("failed writing tile cell: {e}")))?;
             }
@@ -529,6 +551,76 @@ mod tests {
         let tiles = out.outputs["tiles"].as_array().unwrap();
         let east = load_input_raster(tiles[1].as_str().unwrap()).unwrap();
         assert!((east.x_min - 2.0).abs() < 1e-9, "east x_min {}", east.x_min);
+    }
+
+    #[test]
+    fn polygon_mode_clips_all_bands_consistently_with_holes() {
+        let mut r = Raster::new(RasterConfig {
+            cols: 10,
+            rows: 10,
+            bands: 3,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: Default::default(),
+            metadata: Default::default(),
+        });
+        for b in 0..3isize {
+            for row in 0..10isize {
+                for col in 0..10isize {
+                    r.set(b, row, col, ((b + 1) * 100 + row * 10 + col) as f64)
+                        .unwrap();
+                }
+            }
+        }
+        let rid = wbraster::memory_store::put_raster(r);
+        let rpath = wbraster::memory_store::make_raster_memory_path(&rid);
+
+        let mut polys = wbvector::Layer::new("clips").with_geom_type(wbvector::GeometryType::Polygon);
+        let poly = wbvector::Geometry::polygon(
+            vec![
+                wbvector::Coord::xy(1.0, 1.0),
+                wbvector::Coord::xy(9.0, 1.0),
+                wbvector::Coord::xy(9.0, 9.0),
+                wbvector::Coord::xy(1.0, 9.0),
+            ],
+            vec![vec![
+                wbvector::Coord::xy(3.0, 3.0),
+                wbvector::Coord::xy(7.0, 3.0),
+                wbvector::Coord::xy(7.0, 7.0),
+                wbvector::Coord::xy(3.0, 7.0),
+            ]],
+        );
+        polys.add_feature(Some(poly), &[]).unwrap();
+        let pid = wbvector::memory_store::put_vector(polys);
+        let ppath = wbvector::memory_store::make_vector_memory_path(&pid);
+
+        let dir = tmp_dir("poly_multiband");
+        let out = run(json!({
+            "input": rpath,
+            "output_dir": dir,
+            "split_method": "polygons",
+            "polygons": ppath,
+        }));
+        assert_eq!(out.outputs["tile_count"], json!(1));
+        let tile_path = out.outputs["tiles"].as_array().unwrap()[0]
+            .as_str()
+            .unwrap();
+        let tile = load_input_raster(tile_path).unwrap();
+        assert_eq!(tile.bands, 3);
+        assert_eq!(tile.rows, 8);
+        assert_eq!(tile.cols, 8);
+
+        // Center (4x4 hole) must be nodata in every band; outer ring must be valid in every band.
+        for b in 0..3isize {
+            assert_eq!(tile.get(b, 4, 4), -9999.0, "hole pixel band {b}");
+            let expected_corner = ((b + 1) * 100 + 10 + 1) as f64;
+            assert_eq!(tile.get(b, 0, 0), expected_corner, "ring pixel band {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

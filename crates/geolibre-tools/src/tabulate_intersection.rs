@@ -31,9 +31,10 @@
 use std::collections::BTreeMap;
 
 use geo::{
-    Area, BooleanOps, Contains, Coord as GeoCoord, Euclidean, Length, LineString, MultiLineString,
-    MultiPolygon, Point, Polygon,
+    Area, BooleanOps, BoundingRect, Contains, Coord as GeoCoord, Euclidean, Length, LineString,
+    MultiLineString, MultiPolygon, Point, Polygon,
 };
+use rstar::{RTree, RTreeObject, AABB};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -139,6 +140,7 @@ impl Tool for TabulateIntersectionTool {
             /// Total measure of the whole class feature (area for polygons,
             /// length for lines), cached so apportionment is one division.
             total: f64,
+            bbox: Option<geo::Rect<f64>>,
             value: String,
             sums: Vec<f64>,
         }
@@ -166,22 +168,26 @@ impl Tool for TabulateIntersectionTool {
                 match class_kind {
                     ClassKind::Polygon => to_multipolygon(geom).map(|poly| {
                         let total = poly.unsigned_area();
+                        let bbox = poly.bounding_rect();
                         ClassFeat {
                             poly: Some(poly),
                             lines: None,
                             point: None,
                             total,
+                            bbox,
                             value,
                             sums,
                         }
                     }),
                     ClassKind::Line => to_multilinestring(geom).map(|lines| {
                         let total = Euclidean.length(&lines);
+                        let bbox = lines.bounding_rect();
                         ClassFeat {
                             poly: None,
                             lines: Some(lines),
                             point: None,
                             total,
+                            bbox,
                             value,
                             sums,
                         }
@@ -191,12 +197,36 @@ impl Tool for TabulateIntersectionTool {
                         lines: None,
                         point: Some(Point::new(x, y)),
                         total: 0.0,
+                        bbox: Some(geo::Rect::new(GeoCoord { x, y }, GeoCoord { x, y })),
                         value,
                         sums,
                     }),
                 }
             })
             .collect();
+
+        struct IndexedFeature {
+            index: usize,
+            envelope: AABB<[f64; 2]>,
+        }
+        impl RTreeObject for IndexedFeature {
+            type Envelope = AABB<[f64; 2]>;
+            fn envelope(&self) -> Self::Envelope {
+                self.envelope
+            }
+        }
+        let class_index = RTree::bulk_load(
+            class_feats
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cf)| {
+                    cf.bbox.and_then(rect_to_aabb).map(|envelope| IndexedFeature {
+                        index,
+                        envelope,
+                    })
+                })
+                .collect(),
+        );
 
         ctx.progress.info(&format!(
             "{} zone(s) x {} class feature(s) ({})",
@@ -239,8 +269,12 @@ impl Tool for TabulateIntersectionTool {
         });
 
         let mut rows = 0usize;
+        let mut candidates: Vec<usize> = Vec::new();
         for (zi, zone) in zones.features.iter().enumerate() {
             let Some(zone_mp) = zone.geometry.as_ref().and_then(to_multipolygon) else {
+                continue;
+            };
+            let Some(zone_env) = zone_mp.bounding_rect().and_then(rect_to_aabb) else {
                 continue;
             };
             let zone_id = match &zone_field {
@@ -251,8 +285,17 @@ impl Tool for TabulateIntersectionTool {
                 None => zi.to_string(),
             };
 
+            candidates.clear();
+            candidates.extend(
+                class_index
+                    .locate_in_envelope_intersecting(zone_env)
+                    .map(|item| item.index),
+            );
+            candidates.sort_unstable();
+
             let mut by_class: BTreeMap<String, Accum> = BTreeMap::new();
-            for cf in &class_feats {
+            for &ci in &candidates {
+                let cf = &class_feats[ci];
                 let acc = match class_kind {
                     ClassKind::Polygon => {
                         let cpoly = cf.poly.as_ref().unwrap();
@@ -386,6 +429,15 @@ impl ClassKind {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn rect_to_aabb(r: geo::Rect<f64>) -> Option<AABB<[f64; 2]>> {
+    let (min, max) = (r.min(), r.max());
+    if min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite() {
+        Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
+    } else {
+        None
+    }
+}
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)

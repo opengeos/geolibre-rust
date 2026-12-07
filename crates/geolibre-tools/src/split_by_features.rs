@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use geo::{BooleanOps, Coord as GeoCoord, LineString, MultiLineString, MultiPolygon, Polygon};
+use geo::{
+    BooleanOps, BoundingRect, Coord as GeoCoord, LineString, MultiLineString, MultiPolygon, Polygon,
+};
+use rstar::{RTree, RTreeObject, AABB};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -120,13 +123,83 @@ impl Tool for SplitByFeaturesTool {
         ctx.progress
             .info(&format!("splitting into {} zone(s)", order.len()));
 
+        struct IndexedFeature {
+            index: usize,
+            envelope: AABB<[f64; 2]>,
+        }
+        impl RTreeObject for IndexedFeature {
+            type Envelope = AABB<[f64; 2]>;
+            fn envelope(&self) -> Self::Envelope {
+                self.envelope
+            }
+        }
+        let feature_index = RTree::bulk_load(
+            layer
+                .features
+                .iter()
+                .enumerate()
+                .filter_map(|(index, feat)| {
+                    let bb = feat.geometry.as_ref()?.bbox()?;
+                    if bb.min_x.is_finite()
+                        && bb.min_y.is_finite()
+                        && bb.max_x.is_finite()
+                        && bb.max_y.is_finite()
+                    {
+                        Some(IndexedFeature {
+                            index,
+                            envelope: AABB::from_corners(
+                                [bb.min_x, bb.min_y],
+                                [bb.max_x, bb.max_y],
+                            ),
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        );
+        let field_names: Vec<String> = layer
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+
         let names = safe_file_names(&order);
         let mut written: Vec<Value> = Vec::new();
         let mut empty_zones = 0usize;
         let mut total_out = 0usize;
+        let mut candidates: Vec<usize> = Vec::new();
 
         for (key, name) in order.iter().zip(names.iter()) {
             let zone = &zones[key];
+            let Some(zbox) = zone.bounding_rect().and_then(|r| {
+                let (min, max) = (r.min(), r.max());
+                if min.x.is_finite()
+                    && min.y.is_finite()
+                    && max.x.is_finite()
+                    && max.y.is_finite()
+                {
+                    Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
+                } else {
+                    None
+                }
+            }) else {
+                empty_zones += 1;
+                continue;
+            };
+            candidates.clear();
+            candidates.extend(
+                feature_index
+                    .locate_in_envelope_intersecting(zbox)
+                    .map(|item| item.index),
+            );
+            if candidates.is_empty() {
+                empty_zones += 1;
+                continue;
+            }
+            candidates.sort_unstable();
+
             // Converted once per zone: `zone_contains` used to rebuild this for
             // every coordinate tested, deep-cloning every ring per point.
             let zone_geom = multipolygon_to_geometry(zone);
@@ -140,14 +213,9 @@ impl Tool for SplitByFeaturesTool {
             for fd in layer.schema.fields() {
                 out.add_field(fd.clone());
             }
-            let field_names: Vec<String> = layer
-                .schema
-                .fields()
-                .iter()
-                .map(|f| f.name.clone())
-                .collect();
 
-            for feat in layer.iter() {
+            for &idx in &candidates {
+                let feat = &layer.features[idx];
                 let Some(g) = &feat.geometry else { continue };
                 let Some(clipped) = clip_geometry(g, zone, &zone_geom) else {
                     continue;

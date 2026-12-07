@@ -200,14 +200,23 @@ fn collect_images_depth(
     let entries = std::fs::read_dir(dir).map_err(|e| {
         ToolError::Execution(format!("failed reading folder '{}': {e}", dir.display()))
     })?;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            ToolError::Execution(format!(
+                "failed reading entry in '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let ft = entry.file_type().map_err(|e| {
+            ToolError::Execution(format!(
+                "failed inspecting '{}': {e}",
+                path.display()
+            ))
+        })?;
         if ft.is_symlink() {
             continue;
         }
-        let path = entry.path();
         if ft.is_dir() {
             if recursive && depth < MAX_RECURSION_DEPTH {
                 collect_images_depth(&path, recursive, depth + 1, out)?;

@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 
+use geo::{Area, BoundingRect};
 use h3o::geom::{ContainmentMode, TilerBuilder};
 use h3o::{CellIndex, Resolution};
 use serde_json::{json, Value};
@@ -119,6 +120,22 @@ impl Tool for H3PolyfillTool {
                 continue;
             }
             for poly in polys {
+                // Overflow-safe f64 pre-check (works on 32-bit wasm32 without
+                // relying on h3o's usize-wrapping coverage_size_hint). Accounts
+                // for interior holes via signed polygon area while still
+                // bounding extreme bbox scans before invoking into_coverage.
+                if let Some((est_cells, est_bbox_cells)) =
+                    estimate_polygon_cells_f64(&poly, resolution)
+                {
+                    if !est_cells.is_finite()
+                        || est_cells > (MAX_H3_CELLS as f64) * 2.0
+                        || est_bbox_cells > (MAX_H3_CELLS as f64) * 50.0
+                    {
+                        return Err(ToolError::Validation(format!(
+                            "estimated H3 polyfill cell count at resolution {res_u8} exceeds maximum of {MAX_H3_CELLS}; use a coarser resolution or smaller polygon"
+                        )));
+                    }
+                }
                 // A degenerate/invalid ring fails to tile; skip it rather than
                 // aborting the whole run.
                 let mut tiler = TilerBuilder::new(resolution)
@@ -127,11 +144,6 @@ impl Tool for H3PolyfillTool {
                 if tiler.add(poly).is_err() {
                     skipped += 1;
                     continue;
-                }
-                if tiler.coverage_size_hint() > MAX_H3_CELLS {
-                    return Err(ToolError::Validation(format!(
-                        "H3 polyfill would exceed maximum of {MAX_H3_CELLS} cells at resolution {res_u8}; use a coarser resolution or smaller polygon"
-                    )));
                 }
                 for cell in tiler.into_coverage() {
                     cells.insert(u64::from(cell));
@@ -236,6 +248,26 @@ fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
         .iter()
         .map(|ll| Coord::xy(ll.lng(), ll.lat()))
         .collect()
+}
+
+/// Estimates (net polygon cells, bounding-box cells) in `f64` so 32-bit targets
+/// cannot overflow before `into_coverage()` runs.
+fn estimate_polygon_cells_f64(
+    poly: &geo::Polygon<f64>,
+    resolution: Resolution,
+) -> Option<(f64, f64)> {
+    let rect = poly.bounding_rect()?;
+    let mid_lat = ((rect.min().y + rect.max().y) * 0.5).clamp(-89.9, 89.9);
+    let km2_per_deg2 = 111.32_f64 * 111.32_f64 * mid_lat.to_radians().cos().abs().max(1e-3);
+    let cell_km2 = resolution.area_km2();
+    if !(cell_km2 > 0.0 && cell_km2.is_finite()) {
+        return None;
+    }
+    let net_area_km2 = poly.unsigned_area() * km2_per_deg2;
+    let bbox_area_km2 = (rect.max().x - rect.min().x).abs()
+        * (rect.max().y - rect.min().y).abs()
+        * km2_per_deg2;
+    Some((net_area_km2 / cell_km2, bbox_area_km2 / cell_km2))
 }
 
 #[cfg(test)]

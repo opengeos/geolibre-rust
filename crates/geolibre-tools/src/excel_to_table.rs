@@ -31,7 +31,7 @@
 //! (`.parquet`) is the natural table format; GeoJSON writes null-geometry
 //! features.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use calamine::{open_workbook_auto, Data, Reader};
 use serde_json::{json, Value};
@@ -138,7 +138,7 @@ impl Tool for ExcelToTableTool {
         let full = workbook.worksheet_range(&sheet_name).map_err(|e| {
             ToolError::Execution(format!("failed reading sheet '{sheet_name}': {e}"))
         })?;
-        let range = match cell_range {
+        let (range, row_clip_shift) = match cell_range {
             Some((start, end)) => {
                 let (Some(used_start), Some(used_end)) = (full.start(), full.end()) else {
                     return Err(ToolError::Execution(format!(
@@ -162,9 +162,10 @@ impl Tool for ExcelToTableTool {
                         "selected cell_range has {cells} cells, exceeding maximum of {MAX_RANGE_CELLS}"
                     )));
                 }
-                full.range(c_start, c_end)
+                let shift = (c_start.0 - start.0) as usize;
+                (full.range(c_start, c_end), shift)
             }
-            None => full,
+            None => (full, 0),
         };
 
         let rows: Vec<&[Data]> = range.rows().collect();
@@ -175,21 +176,31 @@ impl Tool for ExcelToTableTool {
             )));
         }
 
-        // Split header vs data rows. field_names_row is 1-based within the range;
-        // 0 means "no header".
+        // Split header vs data rows. field_names_row is 1-based within the
+        // requested range (before clipping leading empty rows); 0 means "no
+        // header".
         let (field_names, data_rows): (Vec<String>, &[&[Data]]) = if field_names_row == 0 {
             let names = (1..=ncols).map(|c| format!("Field{c}")).collect();
             (names, &rows[..])
         } else {
-            let hidx = field_names_row - 1;
-            if hidx >= rows.len() {
-                return Err(ToolError::Validation(format!(
-                    "field_names_row {field_names_row} is beyond the selected range ({} row(s))",
-                    rows.len()
-                )));
+            let requested_idx = field_names_row - 1;
+            if requested_idx < row_clip_shift {
+                // Requested header row lay in empty rows clipped above the used
+                // range; treat it as an empty header row (Field1..FieldN) and
+                // keep all used rows as data.
+                let names = (1..=ncols).map(|c| format!("Field{c}")).collect();
+                (names, &rows[..])
+            } else {
+                let hidx = requested_idx - row_clip_shift;
+                if hidx >= rows.len() {
+                    return Err(ToolError::Validation(format!(
+                        "field_names_row {field_names_row} is beyond the selected range ({} row(s))",
+                        rows.len() + row_clip_shift
+                    )));
+                }
+                let header = header_names(rows[hidx], ncols);
+                (header, &rows[hidx + 1..])
             }
-            let header = header_names(rows[hidx], ncols);
-            (header, &rows[hidx + 1..])
         };
 
         // Infer one FieldType per column across the data rows.
@@ -237,6 +248,7 @@ impl Tool for ExcelToTableTool {
 fn header_names(header: &[Data], ncols: usize) -> Vec<String> {
     let mut names: Vec<String> = Vec::with_capacity(ncols);
     let mut used: HashSet<String> = HashSet::with_capacity(ncols);
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     for c in 0..ncols {
         let raw = header.get(c).map(cell_to_string).unwrap_or_default();
         let trimmed = raw.trim();
@@ -245,17 +257,18 @@ fn header_names(header: &[Data], ncols: usize) -> Vec<String> {
         } else {
             trimmed.to_string()
         };
-        // Disambiguate duplicate column names deterministically.
+        // Disambiguate duplicate column names deterministically in O(1) amortized.
         let name = if used.insert(base.clone()) {
             base
         } else {
-            let mut k = 1usize;
+            let counter = next_suffix.entry(base.clone()).or_insert(1);
             loop {
+                let k = *counter;
+                *counter += 1;
                 let candidate = format!("{base}_{k}");
                 if used.insert(candidate.clone()) {
                     break candidate;
                 }
-                k += 1;
             }
         };
         names.push(name);
@@ -657,6 +670,34 @@ mod tests {
         assert_eq!(out.outputs["field_count"], json!(4));
         assert_eq!(out.outputs["row_count"], json!(3));
         assert_eq!(layer.len(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cell_range_preserves_header_row_origin_when_clipping_leading_empty_rows() {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        // Headers at B3:C3 (row 2, cols 1..=2) and data at B4:C5 (rows 3..=4).
+        ws.write_string(2, 1, "city").unwrap();
+        ws.write_string(2, 2, "pop").unwrap();
+        ws.write_string(3, 1, "Austin").unwrap();
+        ws.write_number(3, 2, 100.0).unwrap();
+        ws.write_string(4, 1, "Boston").unwrap();
+        ws.write_number(4, 2, 200.0).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "excel_to_table_clip_origin_{}.xlsx",
+            std::process::id()
+        ));
+        wb.save(&path).unwrap();
+
+        let (out, layer) = run(json!({
+            "input": path.to_str().unwrap(),
+            "cell_range": "B1:C5",
+            "field_names_row": 3,
+        }));
+        assert_eq!(out.outputs["field_names"], json!(["city", "pop"]));
+        assert_eq!(out.outputs["row_count"], json!(2));
+        assert_eq!(layer.len(), 2);
         let _ = std::fs::remove_file(&path);
     }
 

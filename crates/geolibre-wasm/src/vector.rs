@@ -101,22 +101,62 @@ pub fn vector_to_geojson_reproject(
 #[wasm_bindgen]
 pub fn vector_info(data: &[u8], format: &str) -> Result<String, JsValue> {
     let mut layer = read_layer(data, format)?;
+    Ok(format_vector_info(&mut layer))
+}
+
+fn format_vector_info(layer: &mut Layer) -> String {
     let count = layer.features.len();
     let geom = layer.geom_type
-        .map(|g| format!("\"{g:?}\""))
+        .map(|g| format!("\"{}\"", crate::json_escape(&format!("{g:?}"))))
         .unwrap_or_else(|| "null".into());
     let epsg = layer.crs_epsg().map(|e| e.to_string()).unwrap_or_else(|| "null".into());
     let fields: Vec<String> = layer.schema.fields().iter()
-        .map(|f| format!("{{\"name\":\"{}\",\"type\":\"{:?}\"}}", f.name, f.field_type))
+        .map(|f| {
+            format!(
+                "{{\"name\":\"{}\",\"type\":\"{}\"}}",
+                crate::json_escape(&f.name),
+                crate::json_escape(&format!("{:?}", f.field_type))
+            )
+        })
         .collect();
-    let name = layer.name.replace('"', "'");
+    let name = crate::json_escape(&layer.name);
     let bbox = match layer.bbox() {
-        Some(b) => format!("[{},{},{},{}]", b.min_x, b.min_y, b.max_x, b.max_y),
+        Some(b) => format!(
+            "[{},{},{},{}]",
+            crate::json_f64(b.min_x),
+            crate::json_f64(b.min_y),
+            crate::json_f64(b.max_x),
+            crate::json_f64(b.max_y)
+        ),
         None => "null".into(),
     };
-    Ok(format!(
+    format!(
         "{{\"ok\":true,\"name\":\"{name}\",\"features\":{count},\"geometry\":{geom},\"epsg\":{epsg},\
 \"fields\":[{}],\"bbox\":{bbox}}}",
         fields.join(",")
-    ))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbvector::feature::{FieldDef, FieldType};
+    use wbvector::geometry::Geometry;
+
+    #[test]
+    fn vector_info_escapes_strings_and_non_finite_bbox() {
+        let mut layer = Layer::new("layer \"1\"\\path\nline\x02");
+        layer.add_field(FieldDef::new("col\"\\name\t\n", FieldType::Text));
+        layer.add_feature(Some(Geometry::point(f64::NAN, 1.0)), &[]).unwrap();
+        let json = format_vector_info(&mut layer);
+        assert!(json.contains("\\\"1\\\"\\\\path\\nline\\u0002"), "{json}");
+        assert!(json.contains("col\\\"\\\\name\\t\\n"), "{json}");
+        assert!(!json.contains("NaN"), "{json}");
+        #[cfg(feature = "geoparquet")]
+        {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["name"], "layer \"1\"\\path\nline\x02");
+            assert_eq!(v["fields"][0]["name"], "col\"\\name\t\n");
+        }
+    }
 }

@@ -79,6 +79,7 @@ impl Tool for CalculateTransitServiceFrequencyTool {
         require_str(args, "input")?;
         parse_target(args)?;
         parse_count(args)?;
+        parse_duration_minutes(args)?;
         Ok(())
     }
 
@@ -90,7 +91,7 @@ impl Tool for CalculateTransitServiceFrequencyTool {
         let win_start = parse_optional_str(args, "start_time")?
             .map(parse_gtfs_time)
             .transpose()?;
-        let duration = parse_optional_f64(args, "duration_minutes")?;
+        let duration = parse_duration_minutes(args)?;
         let win_end = match (win_start, duration) {
             (Some(s), Some(d)) => Some(s + (d * 60.0) as i64),
             _ => None,
@@ -452,16 +453,15 @@ fn active_services(dir: &str, date: &str) -> Result<HashSet<String>, ToolError> 
 
 /// Day of week for a YYYYMMDD string, 0 = Monday .. 6 = Sunday (Sakamoto).
 fn weekday_of(date: &str) -> Result<usize, ToolError> {
-    if date.trim().len() != 8 {
-        return Err(ToolError::Validation(format!(
-            "date '{date}' must be YYYYMMDD"
-        )));
-    }
     let bad = || ToolError::Validation(format!("date '{date}' must be YYYYMMDD"));
-    let y: i64 = date[0..4].parse().map_err(|_| bad())?;
-    let m: i64 = date[4..6].parse().map_err(|_| bad())?;
-    let d: i64 = date[6..8].parse().map_err(|_| bad())?;
-    if !(1..=12).contains(&m) {
+    let trimmed = date.trim();
+    if trimmed.len() != 8 || !trimmed.is_ascii() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let y: i64 = trimmed[0..4].parse().map_err(|_| bad())?;
+    let m: i64 = trimmed[4..6].parse().map_err(|_| bad())?;
+    let d: i64 = trimmed[6..8].parse().map_err(|_| bad())?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return Err(bad());
     }
     // Sakamoto's algorithm (0 = Sunday).
@@ -470,7 +470,7 @@ fn weekday_of(date: &str) -> Result<usize, ToolError> {
     if m < 3 {
         yy -= 1;
     }
-    let dow_sun0 = (yy + yy / 4 - yy / 100 + yy / 400 + t[(m - 1) as usize] + d) % 7;
+    let dow_sun0 = (yy + yy / 4 - yy / 100 + yy / 400 + t[(m - 1) as usize] + d).rem_euclid(7);
     // Convert Sunday=0 -> Monday=0.
     Ok(((dow_sun0 + 6) % 7) as usize)
 }
@@ -590,6 +590,18 @@ fn parse_count(args: &ToolArgs) -> Result<CountField, ToolError> {
             "'count' must be 'departures' or 'arrivals', got '{o}'"
         ))),
     }
+}
+
+fn parse_duration_minutes(args: &ToolArgs) -> Result<Option<f64>, ToolError> {
+    let val = parse_optional_f64(args, "duration_minutes")?;
+    if let Some(d) = val {
+        if !d.is_finite() || d <= 0.0 {
+            return Err(ToolError::Validation(
+                "parameter 'duration_minutes' must be a finite positive number".to_string(),
+            ));
+        }
+    }
+    Ok(val)
 }
 
 fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
@@ -772,5 +784,29 @@ mod tests {
         assert!(bad(json!({ "input": "/d", "target": "bogus" })).is_err());
         assert!(bad(json!({ "input": "/d", "count": "middle" })).is_err());
         assert!(bad(json!({ "input": "/d" })).is_ok());
+    }
+
+    #[test]
+    fn weekday_of_handles_whitespace_non_ascii_and_invalid_day() {
+        // 20200106 is Monday (0); leading/trailing whitespace must trim cleanly.
+        assert_eq!(weekday_of("  20200106  ").unwrap(), 0);
+        // 8-byte UTF-8 string must return Err without panicking on char boundary.
+        assert!(weekday_of("éééé").is_err());
+        // Day outside 1..=31 must be rejected.
+        assert!(weekday_of("20200100").is_err());
+        assert!(weekday_of("20200132").is_err());
+    }
+
+    #[test]
+    fn rejects_non_positive_or_non_finite_duration_minutes() {
+        let validate = |v: serde_json::Value| {
+            let args: ToolArgs = serde_json::from_value(v).unwrap();
+            CalculateTransitServiceFrequencyTool.validate(&args)
+        };
+        assert!(validate(json!({ "input": "/d", "duration_minutes": 0 })).is_err());
+        assert!(validate(json!({ "input": "/d", "duration_minutes": -15 })).is_err());
+        assert!(validate(json!({ "input": "/d", "duration_minutes": "NaN" })).is_err());
+        assert!(validate(json!({ "input": "/d", "duration_minutes": "inf" })).is_err());
+        assert!(validate(json!({ "input": "/d", "duration_minutes": 30 })).is_ok());
     }
 }

@@ -48,15 +48,38 @@ pub fn lidar_info(data: &[u8], format: &str) -> Result<String, JsValue> {
         }
         other => return Err(JsValue::from_str(&format!("unsupported LiDAR format '{other}' (las, laz, ply)"))),
     };
+    Ok(format_lidar_info(format, points, epsg, pfmt, bounds, copc))
+}
+
+fn format_lidar_info(
+    format: &str,
+    points: u64,
+    epsg: Option<u32>,
+    pfmt: Option<String>,
+    bounds: Option<[f64; 6]>,
+    copc: bool,
+) -> String {
     let epsg = epsg.map(|e| e.to_string()).unwrap_or_else(|| "null".into());
-    let pfmt = pfmt.map(|s| format!("\"{s}\"")).unwrap_or_else(|| "null".into());
-    let bounds = bounds
-        .map(|b| format!("[{},{},{},{},{},{}]", b[0], b[1], b[2], b[3], b[4], b[5]))
+    let pfmt = pfmt
+        .map(|s| format!("\"{}\"", crate::json_escape(&s)))
         .unwrap_or_else(|| "null".into());
-    Ok(format!(
+    let bounds = bounds
+        .map(|b| {
+            format!(
+                "[{},{},{},{},{},{}]",
+                crate::json_f64(b[0]),
+                crate::json_f64(b[1]),
+                crate::json_f64(b[2]),
+                crate::json_f64(b[3]),
+                crate::json_f64(b[4]),
+                crate::json_f64(b[5]),
+            )
+        })
+        .unwrap_or_else(|| "null".into());
+    format!(
         "{{\"ok\":true,\"format\":\"{}\",\"points\":{points},\"epsg\":{epsg},\"point_format\":{pfmt},\"bounds\":{bounds},\"copc\":{copc}}}",
-        format.to_lowercase()
-    ))
+        crate::json_escape(&format.to_lowercase())
+    )
 }
 
 fn bounds_of(pts: &[PointRecord]) -> Option<[f64; 6]> {
@@ -120,4 +143,32 @@ pub fn lidar_read_classification(data: &[u8], format: &str) -> Result<Vec<u8>, J
 pub fn lidar_read_intensity(data: &[u8], format: &str) -> Result<Vec<u16>, JsValue> {
     let pts = read_all_points(data, format)?;
     Ok(pts.iter().map(|p| p.intensity).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lidar_info_escapes_strings_and_non_finite_bounds() {
+        let json = format_lidar_info(
+            "las",
+            10,
+            None,
+            Some("Format\"\\1\n".into()),
+            Some([0.0, f64::NAN, f64::INFINITY, 1.0, 2.0, f64::NEG_INFINITY]),
+            false,
+        );
+        assert!(json.contains("Format\\\"\\\\1\\n"), "{json}");
+        assert!(!json.contains("NaN"), "{json}");
+        assert!(!json.contains("inf"), "{json}");
+        #[cfg(feature = "geoparquet")]
+        {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["point_format"], "Format\"\\1\n");
+            assert!(v["bounds"][1].is_null());
+            assert!(v["bounds"][2].is_null());
+            assert!(v["bounds"][5].is_null());
+        }
+    }
 }

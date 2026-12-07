@@ -570,10 +570,12 @@ fn full_fit(
     neighbor_cap: usize,
 ) -> Option<FullFit> {
     let n = data.ys.len();
+    if n == 0 {
+        return None;
+    }
     let p = data.p;
     let mut residual = vec![0.0; n];
     let mut trace = 0.0;
-    let mut solved = 0usize;
 
     for i in 0..n {
         let (xi, yi) = data.locs[i];
@@ -609,22 +611,14 @@ fn full_fit(
                 rhs[r] += wr * yj;
             }
         }
-        let Some(beta) = solve(&a, &rhs) else {
-            continue;
-        };
-        let Some(z) = solve(&a, &data.xs[i]) else {
-            continue;
-        };
+        let beta = solve(&a, &rhs)?;
+        let z = solve(&a, &data.xs[i])?;
         let s_ii: f64 = (0..p).map(|c| data.xs[i][c] * z[c]).sum();
         let yhat_i: f64 = (0..p).map(|c| data.xs[i][c] * beta[c]).sum();
         residual[i] = data.ys[i] - yhat_i;
         trace += s_ii;
-        solved += 1;
     }
 
-    if solved == 0 {
-        return None;
-    }
     let rss: f64 = residual.iter().map(|r| r * r).sum();
     let aicc = model_aicc(n, rss, trace);
     Some(FullFit { trace, aicc })
@@ -701,9 +695,11 @@ fn univariate_fit(
     neighbor_cap: usize,
 ) -> Option<UniFit> {
     let n = data.ys.len();
+    if n == 0 {
+        return None;
+    }
     let mut coef = vec![0.0; n];
     let mut trace = 0.0;
-    let mut solved = 0usize;
     for i in 0..n {
         let (xi, yi) = data.locs[i];
         let d: Vec<f64> = (0..n)
@@ -731,18 +727,14 @@ fn univariate_fit(
             sxx += w * xkj * xkj;
             sxy += w * xkj * target[j];
         }
-        if sxx <= 1e-12 {
-            continue;
+        if !sxx.is_finite() || sxx <= 1e-12 {
+            return None;
         }
         let beta_i = sxy / sxx;
         coef[i] = beta_i;
         let xki = data.xs[i][col];
         let w_ii = kernel.weight(0.0, bw);
         trace += w_ii * xki * xki / sxx;
-        solved += 1;
-    }
-    if solved == 0 {
-        return None;
     }
     Some(UniFit { coef, trace })
 }
@@ -1006,7 +998,7 @@ fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
                 piv = r;
             }
         }
-        if best < 1e-12 {
+        if !best.is_finite() || best < 1e-12 {
             return None;
         }
         a.swap(col, piv);
@@ -1375,5 +1367,37 @@ mod tests {
             "input": "p.geojson", "dependent_field": "yv", "explanatory_fields": "x1"
         }))
         .is_ok());
+    }
+
+    /// Both `full_fit` and `univariate_fit` must return `None` when any
+    /// observation fails to solve, rather than continuing with residual=0 / coef=0.
+    #[test]
+    fn full_and_univariate_fit_return_none_on_partial_singularity() {
+        let mut locs = Vec::new();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for i in 0..10 {
+            let px = i as f64;
+            let x1 = (i as f64 * 0.7).sin() * 2.0 + 0.5;
+            locs.push((px, 0.0));
+            xs.push(vec![1.0, x1]);
+            ys.push(2.0 + 3.0 * x1);
+        }
+        // Isolated point with x1 = 0.0: under bisquare fixed bandwidth 3.0,
+        // both full_fit (rank-1 2x2) and univariate_fit for col=1 (sxx = 0)
+        // fail on this point while succeeding on all other 10 points.
+        locs.push((1000.0, 1000.0));
+        xs.push(vec![1.0, 0.0]);
+        ys.push(5.0);
+        let data = Data { locs, xs, ys, p: 2 };
+
+        assert!(
+            full_fit(&data, 3.0, Kernel::Bisquare, false, 100).is_none(),
+            "full_fit must return None when any observation is singular"
+        );
+        assert!(
+            univariate_fit(&data, 1, &data.ys, 3.0, Kernel::Bisquare, false, 100).is_none(),
+            "univariate_fit must return None when any observation has sxx <= 1e-12"
+        );
     }
 }

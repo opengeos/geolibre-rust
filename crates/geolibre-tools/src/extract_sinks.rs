@@ -16,8 +16,8 @@ use wbcore::{
 use wbraster::DataType;
 
 use crate::common::{
-    band_to_vec, load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
-    write_text_output,
+    band_to_vec, is_nodata, load_input_raster, parse_optional_output, raster_like_with_data,
+    write_or_store_output, write_text_output,
 };
 use crate::fill::fill_depressions_wang_and_liu;
 use crate::polygonize::{polygonize_to_geojson, PolygonizeParams};
@@ -53,7 +53,7 @@ pub fn extract_sinks_core(
     // Fill depth; 0 outside depressions and at no-data cells.
     let mut diff = vec![0.0_f64; rows * cols];
     for i in 0..rows * cols {
-        if dem[i] != nodata && filled[i] != nodata {
+        if !is_nodata(dem[i], nodata) && !is_nodata(filled[i], nodata) {
             let d = filled[i] - dem[i];
             diff[i] = if d > 0.0 { d } else { 0.0 };
         }
@@ -67,7 +67,7 @@ pub fn extract_sinks_core(
     let mut region = vec![0.0_f64; rows * cols];
     let mut depth = vec![0.0_f64; rows * cols];
     for i in 0..rows * cols {
-        if labels[i] != 0 && dem[i] != nodata {
+        if labels[i] != 0 && !is_nodata(dem[i], nodata) {
             sink[i] = dem[i];
             region[i] = labels[i] as f64;
             depth[i] = diff[i];
@@ -329,5 +329,31 @@ mod tests {
         // Filled center is raised to the rim.
         assert_eq!(result.filled[2 * cols + 2], 10.0);
         assert!(result.depth[2 * cols + 2] > 0.0);
+    }
+
+    #[test]
+    fn extracts_sink_with_nan_nodata() {
+        // 5x5 plateau with a 3x3 pit breached to the border by a NaN nodata channel:
+        // when NaN is properly treated as nodata, the channel drains the pit so 0 sinks
+        // are reported (matching nodata = -9999.0).
+        let rows = 5;
+        let cols = 5;
+        let nodata = f64::NAN;
+        let mut dem = vec![10.0; rows * cols];
+        for r in 1..4 {
+            for c in 1..4 {
+                dem[r * cols + c] = 1.0;
+            }
+        }
+        dem[2] = nodata; // breach at top rim connecting directly to pit at (1, 2)
+        let result = extract_sinks_core(&dem, rows, cols, nodata, 1, 0.0);
+        assert!(result.filled[2].is_nan());
+        assert_eq!(result.sink[2], 0.0);
+        assert_eq!(result.depth[2], 0.0);
+        assert_eq!(
+            result.props.len(),
+            0,
+            "pit breached by a NaN nodata channel must drain instead of forming a false sink"
+        );
     }
 }

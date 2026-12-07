@@ -287,10 +287,10 @@ fn format_from_path(p: &str) -> Option<&'static str> {
 }
 
 fn replace_ext(path: &str, ext: &str) -> String {
-    match path.rfind('.') {
-        Some(i) => format!("{}.{ext}", &path[..i]),
-        None => format!("{path}.{ext}"),
-    }
+    std::path::Path::new(path)
+        .with_extension(ext)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn triangle_area(t: &[[f64; 3]; 3]) -> f64 {
@@ -1087,5 +1087,14 @@ mod tests {
         assert!(bad(
             json!({"input": "a.shp", "output": "m.glb", "y_up": "yes"})
         ));
+    }
+
+    #[test]
+    fn replace_ext_preserves_dots_in_parent_directories() {
+        assert_eq!(replace_ext("/tmp/dir.v1/mesh", "mtl"), "/tmp/dir.v1/mesh.mtl");
+        assert_eq!(
+            replace_ext("/tmp/dir.v1/mesh.obj", "mtl"),
+            "/tmp/dir.v1/mesh.mtl"
+        );
     }
 }

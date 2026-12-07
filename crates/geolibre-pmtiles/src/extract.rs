@@ -170,15 +170,18 @@ impl Extractor {
         };
         Progress {
             phase,
-            tiles_selected: self.selected.iter().map(|e| e.run_length as u64).sum(),
+            tiles_selected: self
+                .selected
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.run_length as u64)),
             blobs_total: self.blobs_total,
             data_bytes_total: self.data_bytes_total,
             data_bytes_received: self.data_bytes_received,
             // Blobs + metadata + a generous directory/header allowance.
             estimated_output_bytes: if self.planned {
                 self.blob_bytes
-                    + self.metadata_raw.as_ref().map_or(0, |m| m.len() as u64)
-                    + PRELUDE_LEN as u64
+                    .saturating_add(self.metadata_raw.as_ref().map_or(0, |m| m.len() as u64))
+                    .saturating_add(PRELUDE_LEN as u64)
             } else {
                 0
             },
@@ -208,7 +211,9 @@ impl Extractor {
                 range.length
             )));
         }
-        let bytes = &bytes[..bytes.len().min(range.length as usize)];
+        let slice_len = usize::try_from(range.length)
+            .map_or(bytes.len(), |n| bytes.len().min(n));
+        let bytes = &bytes[..slice_len];
 
         match tag {
             Tag::Prelude => self.process_prelude(bytes)?,
@@ -245,7 +250,9 @@ impl Extractor {
         // Lay out the new tile-data section in tile-id order, deduplicating
         // blobs, and merge segments that are contiguous both in id space and
         // in content back into runs.
-        let mut out_data: Vec<u8> = Vec::with_capacity(self.blob_bytes as usize);
+        let out_cap = usize::try_from(self.blob_bytes)
+            .map_err(|_| PmtilesError::Corrupt("tile data exceeds addressable memory".into()))?;
+        let mut out_data: Vec<u8> = Vec::with_capacity(out_cap);
         let mut new_offsets: HashMap<(u64, u32), u64> = HashMap::new();
         let mut entries: Vec<Entry> = Vec::with_capacity(selected.len());
         for seg in &selected {
@@ -259,14 +266,41 @@ impl Extractor {
                 }
             };
             match entries.last_mut() {
-                Some(last)
+                Some(last) => {
+                    let last_end = last
+                        .tile_id
+                        .checked_add(last.run_length as u64)
+                        .ok_or_else(|| PmtilesError::Corrupt("tile run_length overflow".into()))?;
+                    if last_end > seg.tile_id {
+                        return Err(PmtilesError::Corrupt(format!(
+                            "overlapping or duplicate tile id {}",
+                            seg.tile_id
+                        )));
+                    }
                     if last.offset == new_offset
                         && last.length == seg.length
-                        && last.tile_id + last.run_length as u64 == seg.tile_id =>
-                {
-                    last.run_length += seg.run_length;
+                        && last_end == seg.tile_id
+                    {
+                        if let Some(merged) = last.run_length.checked_add(seg.run_length) {
+                            last.run_length = merged;
+                        } else {
+                            entries.push(Entry {
+                                tile_id: seg.tile_id,
+                                offset: new_offset,
+                                length: seg.length,
+                                run_length: seg.run_length,
+                            });
+                        }
+                    } else {
+                        entries.push(Entry {
+                            tile_id: seg.tile_id,
+                            offset: new_offset,
+                            length: seg.length,
+                            run_length: seg.run_length,
+                        });
+                    }
                 }
-                _ => entries.push(Entry {
+                None => entries.push(Entry {
                     tile_id: seg.tile_id,
                     offset: new_offset,
                     length: seg.length,
@@ -274,6 +308,14 @@ impl Extractor {
                 }),
             }
         }
+
+        let num_tile_contents = new_offsets.len() as u64;
+        // Release fetched ranges and temporary tables before `assemble`
+        // allocates the final output buffer, cutting peak memory.
+        self.data.clear();
+        self.data.shrink_to_fit();
+        drop(new_offsets);
+        drop(selected);
 
         let metadata_raw = self.metadata_raw.expect("done implies metadata");
         let metadata = if metadata_raw.is_empty() {
@@ -306,7 +348,7 @@ impl Extractor {
             center_lon: (bounds.min_lon + bounds.max_lon) / 2.0,
             center_lat: (bounds.min_lat + bounds.max_lat) / 2.0,
             num_addressed_tiles: entries.iter().map(|e| e.run_length as u64).sum(),
-            num_tile_contents: new_offsets.len() as u64,
+            num_tile_contents,
         };
         assemble(&entries, &out_data, &metadata, &params)
     }
@@ -337,11 +379,14 @@ impl Extractor {
 
         // Metadata: empty, already in the prelude, or a follow-up request.
         let (m_off, m_len) = (header.metadata_offset, header.metadata_length);
+        let m_end = m_off
+            .checked_add(m_len)
+            .ok_or_else(|| PmtilesError::Corrupt("metadata range overflow".into()))?;
         if m_len == 0 {
             self.metadata_raw = Some(Vec::new());
-        } else if m_off + m_len <= bytes.len() as u64 {
+        } else if m_end <= bytes.len() as u64 {
             self.metadata_raw =
-                Some(bytes[m_off as usize..(m_off + m_len) as usize].to_vec());
+                Some(bytes[m_off as usize..m_end as usize].to_vec());
         } else {
             self.pending
                 .push((ByteRange { offset: m_off, length: m_len }, Tag::Metadata));
@@ -350,9 +395,12 @@ impl Extractor {
         // Root directory: the spec puts it inside the prelude, but tolerate
         // archives that don't by fetching it explicitly.
         let (r_off, r_len) = (header.root_dir_offset, header.root_dir_length);
+        let r_end = r_off
+            .checked_add(r_len)
+            .ok_or_else(|| PmtilesError::Corrupt("root directory range overflow".into()))?;
         self.header = Some(header);
-        if r_off + r_len <= bytes.len() as u64 {
-            let root = bytes[r_off as usize..(r_off + r_len) as usize].to_vec();
+        if r_end <= bytes.len() as u64 {
+            let root = bytes[r_off as usize..r_end as usize].to_vec();
             self.process_directory(&root, 0)?;
             self.root_processed = true;
         } else {
@@ -369,6 +417,7 @@ impl Extractor {
         let leaf_base = header.leaf_dirs_offset;
 
         let mut new_leaves: Vec<ByteRange> = Vec::new();
+        let mut seen_leaves: HashMap<u64, u64> = HashMap::new();
         for (i, e) in entries.iter().enumerate() {
             if e.run_length == 0 {
                 // Leaf pointer, covering ids up to the next entry.
@@ -385,13 +434,33 @@ impl Extractor {
                 let mut hit = false;
                 intersect_ranges(e.tile_id, coverage_end, &self.wanted_ids, |_, _| hit = true);
                 if hit {
-                    new_leaves.push(ByteRange {
-                        offset: leaf_base + e.offset,
-                        length: e.length as u64,
-                    });
+                    let abs_off = leaf_base
+                        .checked_add(e.offset)
+                        .ok_or_else(|| PmtilesError::Corrupt("leaf directory offset overflow".into()))?;
+                    abs_off
+                        .checked_add(e.length as u64)
+                        .ok_or_else(|| PmtilesError::Corrupt("leaf directory range overflow".into()))?;
+                    match seen_leaves.get(&abs_off) {
+                        Some(&prev_len) if prev_len == e.length as u64 => {}
+                        Some(_) => {
+                            return Err(PmtilesError::Corrupt(
+                                "conflicting leaf directory lengths at same offset".into(),
+                            ));
+                        }
+                        None => {
+                            seen_leaves.insert(abs_off, e.length as u64);
+                            new_leaves.push(ByteRange {
+                                offset: abs_off,
+                                length: e.length as u64,
+                            });
+                        }
+                    }
                 }
             } else {
-                let end = e.tile_id + e.run_length as u64;
+                let end = e
+                    .tile_id
+                    .checked_add(e.run_length as u64)
+                    .ok_or_else(|| PmtilesError::Corrupt("tile run_length overflow".into()))?;
                 let (offset, length) = (e.offset, e.length);
                 intersect_ranges(e.tile_id, end, &self.wanted_ids, |s, seg_end| {
                     self.selected.push(Entry {
@@ -421,13 +490,34 @@ impl Extractor {
             ));
         }
 
+        // Guard against corrupt directories with overlapping or duplicate tile IDs.
+        self.selected.sort_unstable_by_key(|e| e.tile_id);
+        for w in self.selected.windows(2) {
+            let prev_end = w[0]
+                .tile_id
+                .checked_add(w[0].run_length as u64)
+                .ok_or_else(|| PmtilesError::Corrupt("tile run_length overflow".into()))?;
+            if prev_end > w[1].tile_id {
+                return Err(PmtilesError::Corrupt(format!(
+                    "overlapping or duplicate tile id {}",
+                    w[1].tile_id
+                )));
+            }
+        }
+
         // Distinct blobs, sorted by source offset.
         let mut blobs: Vec<(u64, u32)> =
             self.selected.iter().map(|e| (e.offset, e.length)).collect();
         blobs.sort_unstable();
         blobs.dedup();
         self.blobs_total = blobs.len() as u64;
-        self.blob_bytes = blobs.iter().map(|&(_, l)| l as u64).sum();
+        let mut blob_bytes = 0u64;
+        for &(_, l) in &blobs {
+            blob_bytes = blob_bytes
+                .checked_add(l as u64)
+                .ok_or_else(|| PmtilesError::Corrupt("total blob bytes overflow".into()))?;
+        }
+        self.blob_bytes = blob_bytes;
 
         // Coalesce into absolute ranges, bridging gaps up to max_range_gap.
         let mut ranges: Vec<ByteRange> = Vec::new();
@@ -435,18 +525,35 @@ impl Extractor {
             if len == 0 {
                 continue;
             }
-            let start = header.tile_data_offset + off;
-            let end = start + len as u64;
+            let start = header
+                .tile_data_offset
+                .checked_add(off)
+                .ok_or_else(|| PmtilesError::Corrupt("tile offset overflow".into()))?;
+            let end = start
+                .checked_add(len as u64)
+                .ok_or_else(|| PmtilesError::Corrupt("tile range overflow".into()))?;
             match ranges.last_mut() {
-                Some(last)
-                    if start <= last.offset + last.length + self.opts.max_range_gap =>
-                {
-                    last.length = last.length.max(end - last.offset);
+                Some(last) => {
+                    let last_end = last
+                        .offset
+                        .checked_add(last.length)
+                        .ok_or_else(|| PmtilesError::Corrupt("planned range overflow".into()))?;
+                    if start <= last_end.saturating_add(self.opts.max_range_gap) {
+                        last.length = last.length.max(end - last.offset);
+                    } else {
+                        ranges.push(ByteRange { offset: start, length: len as u64 });
+                    }
                 }
-                _ => ranges.push(ByteRange { offset: start, length: len as u64 }),
+                None => ranges.push(ByteRange { offset: start, length: len as u64 }),
             }
         }
-        self.data_bytes_total = ranges.iter().map(|r| r.length).sum();
+        let mut data_bytes_total = 0u64;
+        for r in &ranges {
+            data_bytes_total = data_bytes_total
+                .checked_add(r.length)
+                .ok_or_else(|| PmtilesError::Corrupt("total data bytes overflow".into()))?;
+        }
+        self.data_bytes_total = data_bytes_total;
         self.data = vec![None; ranges.len()];
         self.pending.extend(
             ranges
@@ -468,14 +575,24 @@ impl Extractor {
         if seg.length == 0 {
             return Ok(&[]);
         }
-        let abs = header.tile_data_offset + seg.offset;
+        let abs = header
+            .tile_data_offset
+            .checked_add(seg.offset)
+            .ok_or_else(|| PmtilesError::Corrupt("tile offset overflow".into()))?;
+        let abs_end = abs
+            .checked_add(seg.length as u64)
+            .ok_or_else(|| PmtilesError::Corrupt("tile range overflow".into()))?;
         let idx = self
             .data_ranges
             .partition_point(|r| r.offset <= abs)
             .checked_sub(1)
             .ok_or_else(|| PmtilesError::Corrupt("tile offset before data section".into()))?;
         let range = self.data_ranges[idx];
-        if abs + seg.length as u64 > range.offset + range.length {
+        let range_end = range
+            .offset
+            .checked_add(range.length)
+            .ok_or_else(|| PmtilesError::Corrupt("planned range overflow".into()))?;
+        if abs_end > range_end {
             return Err(PmtilesError::Corrupt(format!(
                 "tile at source offset {} escapes its planned range",
                 seg.offset
@@ -484,8 +601,14 @@ impl Extractor {
         let bytes = self.data[idx]
             .as_ref()
             .expect("done implies all data ranges fetched");
-        let rel = (abs - range.offset) as usize;
-        Ok(&bytes[rel..rel + seg.length as usize])
+        let rel = usize::try_from(abs - range.offset)
+            .map_err(|_| PmtilesError::Corrupt("tile relative offset overflows usize".into()))?;
+        let rel_end = rel
+            .checked_add(seg.length as usize)
+            .ok_or_else(|| PmtilesError::Corrupt("tile slice end overflows usize".into()))?;
+        bytes
+            .get(rel..rel_end)
+            .ok_or_else(|| PmtilesError::Corrupt("tile bytes truncated".into()))
     }
 }
 
@@ -810,5 +933,146 @@ mod tests {
         let p = ex.progress();
         assert_eq!(p.phase, "done");
         assert_eq!(p.data_bytes_received, p.data_bytes_total);
+    }
+
+    #[test]
+    fn hostile_header_offset_overflow_is_rejected() {
+        let mut h = Header::parse(&pyramid_archive(0)).unwrap();
+        h.metadata_offset = u64::MAX - 4;
+        h.metadata_length = 10;
+        let mut ex = Extractor::new(ExtractOptions::new(QUADRANT, 0, 0)).unwrap();
+        let err = ex.feed(0, &h.to_bytes()).unwrap_err();
+        assert!(matches!(err, PmtilesError::Corrupt(_)), "{err}");
+
+        let mut h = Header::parse(&pyramid_archive(0)).unwrap();
+        h.root_dir_offset = u64::MAX - 4;
+        h.root_dir_length = 10;
+        let mut ex = Extractor::new(ExtractOptions::new(QUADRANT, 0, 0)).unwrap();
+        let err = ex.feed(0, &h.to_bytes()).unwrap_err();
+        assert!(matches!(err, PmtilesError::Corrupt(_)), "{err}");
+    }
+
+    #[test]
+    fn hostile_directory_overflows_and_max_gap_are_handled() {
+        use crate::format::{compress, serialize_directory, COMPRESSION_GZIP};
+
+        // 1. Leaf offset overflow.
+        let root_entries = vec![Entry { tile_id: 0, offset: 10, length: 16, run_length: 0 }];
+        let root_bytes = compress(&serialize_directory(&root_entries), COMPRESSION_GZIP).unwrap();
+        let mut h = Header::parse(&pyramid_archive(0)).unwrap();
+        h.root_dir_offset = HEADER_LEN as u64;
+        h.root_dir_length = root_bytes.len() as u64;
+        h.metadata_offset = HEADER_LEN as u64;
+        h.metadata_length = 0;
+        h.leaf_dirs_offset = u64::MAX - 5;
+        let mut prelude = h.to_bytes().to_vec();
+        prelude.extend_from_slice(&root_bytes);
+        let mut ex = Extractor::new(ExtractOptions::new(QUADRANT, 0, 0)).unwrap();
+        assert!(matches!(ex.feed(0, &prelude), Err(PmtilesError::Corrupt(_))));
+
+        // 2. Tile run_length overflow (tile_id + run_length > u64::MAX).
+        let root_entries = vec![Entry {
+            tile_id: u64::MAX - 1,
+            offset: 0,
+            length: 4,
+            run_length: 10,
+        }];
+        let root_bytes = compress(&serialize_directory(&root_entries), COMPRESSION_GZIP).unwrap();
+        h.leaf_dirs_offset = 0;
+        h.root_dir_length = root_bytes.len() as u64;
+        let mut prelude = h.to_bytes().to_vec();
+        prelude.extend_from_slice(&root_bytes);
+        let mut ex = Extractor::new(ExtractOptions::new(QUADRANT, 0, 0)).unwrap();
+        assert!(matches!(ex.feed(0, &prelude), Err(PmtilesError::Corrupt(_))));
+
+        // 3. Tile data offset overflow in maybe_plan.
+        let root_entries = vec![Entry { tile_id: 0, offset: 10, length: 4, run_length: 1 }];
+        let root_bytes = compress(&serialize_directory(&root_entries), COMPRESSION_GZIP).unwrap();
+        h.tile_data_offset = u64::MAX - 5;
+        h.root_dir_length = root_bytes.len() as u64;
+        let mut prelude = h.to_bytes().to_vec();
+        prelude.extend_from_slice(&root_bytes);
+        let mut ex = Extractor::new(ExtractOptions::new(QUADRANT, 0, 0)).unwrap();
+        assert!(matches!(ex.feed(0, &prelude), Err(PmtilesError::Corrupt(_))));
+
+        // 4. max_range_gap = u64::MAX must not overflow range coalescing.
+        let src = pyramid_archive(2);
+        let mut opts = ExtractOptions::new(QUADRANT, 0, 2);
+        opts.max_range_gap = u64::MAX;
+        assert!(drive(&src, opts).is_ok());
+    }
+
+    #[test]
+    fn duplicate_leaf_pointers_are_deduplicated() {
+        use crate::format::{compress, serialize_directory, COMPRESSION_GZIP};
+
+        let world =
+            LonLatBounds { min_lon: -180.0, min_lat: -85.0, max_lon: 180.0, max_lat: 85.0 };
+        let leaf_entries = vec![Entry { tile_id: 0, offset: 0, length: 4, run_length: 1 }];
+        let leaf_bytes = compress(&serialize_directory(&leaf_entries), COMPRESSION_GZIP).unwrap();
+        // Two leaf pointers pointing to the exact same leaf range (offset 0, length leaf_bytes.len()).
+        let root_entries = vec![
+            Entry { tile_id: 0, offset: 0, length: leaf_bytes.len() as u32, run_length: 0 },
+            Entry { tile_id: 1, offset: 0, length: leaf_bytes.len() as u32, run_length: 0 },
+        ];
+        let root_bytes = compress(&serialize_directory(&root_entries), COMPRESSION_GZIP).unwrap();
+
+        let mut h = Header::parse(&pyramid_archive(1)).unwrap();
+        h.root_dir_offset = HEADER_LEN as u64;
+        h.root_dir_length = root_bytes.len() as u64;
+        h.metadata_offset = HEADER_LEN as u64;
+        h.metadata_length = 0;
+        let leaf_off = (PRELUDE_LEN as u64) + 100;
+        h.leaf_dirs_offset = leaf_off;
+        h.leaf_dirs_length = leaf_bytes.len() as u64;
+        let data_off = leaf_off + leaf_bytes.len() as u64;
+        h.tile_data_offset = data_off;
+        h.tile_data_length = 4;
+
+        let mut prelude = h.to_bytes().to_vec();
+        prelude.extend_from_slice(&root_bytes);
+
+        let mut ex = Extractor::new(ExtractOptions::new(world, 0, 1)).unwrap();
+        ex.feed(0, &prelude).unwrap();
+        let wants = ex.wanted();
+        assert_eq!(wants.len(), 1, "duplicate leaf pointer must be deduplicated");
+        ex.feed(wants[0].offset, &leaf_bytes).unwrap();
+        let data_wants = ex.wanted();
+        assert_eq!(data_wants.len(), 1);
+        ex.feed(data_wants[0].offset, b"tile").unwrap();
+        let out = ex.finish().unwrap();
+        assert_eq!(get_tile(&out, 0, 0, 0).as_deref(), Some(b"tile".as_slice()));
+    }
+
+    #[test]
+    fn overlapping_tile_ids_are_rejected() {
+        use crate::format::{compress, serialize_directory, COMPRESSION_GZIP};
+
+        let world =
+            LonLatBounds { min_lon: -180.0, min_lat: -85.0, max_lon: 180.0, max_lat: 85.0 };
+        let root_entries = vec![
+            Entry { tile_id: 0, offset: 0, length: 4, run_length: 2 },
+            Entry { tile_id: 1, offset: 0, length: 4, run_length: 1 },
+        ];
+        let root_bytes = compress(&serialize_directory(&root_entries), COMPRESSION_GZIP).unwrap();
+        let mut h = Header::parse(&pyramid_archive(1)).unwrap();
+        h.root_dir_offset = HEADER_LEN as u64;
+        h.root_dir_length = root_bytes.len() as u64;
+        h.metadata_offset = HEADER_LEN as u64;
+        h.metadata_length = 0;
+        h.tile_data_offset = PRELUDE_LEN as u64;
+        h.tile_data_length = 4;
+
+        let mut prelude = h.to_bytes().to_vec();
+        prelude.extend_from_slice(&root_bytes);
+
+        let mut ex = Extractor::new(ExtractOptions::new(world, 0, 1)).unwrap();
+        let res = ex.feed(0, &prelude).and_then(|()| {
+            for r in ex.wanted() {
+                ex.feed(r.offset, b"tile")?;
+            }
+            ex.finish().map(|_| ())
+        });
+        assert!(matches!(res, Err(PmtilesError::Corrupt(_))), "got {res:?}");
     }
 }

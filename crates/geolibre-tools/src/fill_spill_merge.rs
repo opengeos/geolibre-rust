@@ -28,7 +28,7 @@ use wbcore::{
 use wbraster::DataType;
 
 use crate::common::{
-    band_to_vec, load_input_raster, parse_optional_output, raster_like_with_data,
+    band_to_vec, is_nodata, load_input_raster, parse_optional_output, raster_like_with_data,
     write_or_store_output,
 };
 use crate::fill_spill_merge_core::fill_spill_merge;
@@ -137,7 +137,7 @@ impl Tool for FillSpillMergeTool {
             let mut buf = band_to_vec(&sw, 0);
             let sw_nodata = sw.nodata;
             for v in buf.iter_mut() {
-                if *v == sw_nodata || *v < 0.0 {
+                if is_nodata(*v, sw_nodata) || *v < 0.0 {
                     *v = 0.0;
                 }
             }
@@ -165,7 +165,7 @@ impl Tool for FillSpillMergeTool {
         // Standing water depth (NoData preserved at DEM NoData cells).
         let mut wtd = result.wtd.clone();
         for i in 0..rows * cols {
-            if dem[i] == nodata {
+            if is_nodata(dem[i], nodata) {
                 wtd[i] = nodata;
             }
         }
@@ -176,7 +176,7 @@ impl Tool for FillSpillMergeTool {
         if let Some(path) = water_surface_out {
             let mut surf = vec![nodata; rows * cols];
             for i in 0..rows * cols {
-                if dem[i] != nodata {
+                if !is_nodata(dem[i], nodata) {
                     surf[i] = dem[i] + result.wtd[i];
                 }
             }
@@ -190,7 +190,7 @@ impl Tool for FillSpillMergeTool {
         if let Some(path) = flood_extent_out {
             let mut mask = vec![0.0f64; rows * cols];
             for i in 0..rows * cols {
-                if dem[i] != nodata && result.wtd[i] > 0.0 {
+                if !is_nodata(dem[i], nodata) && result.wtd[i] > 0.0 {
                     mask[i] = 1.0;
                 }
             }
@@ -202,12 +202,17 @@ impl Tool for FillSpillMergeTool {
         }
 
         // Summary metrics useful to a caller/UI.
-        let flooded_cells = result.wtd.iter().filter(|&&v| v > 0.0).count();
+        let flooded_cells = result
+            .wtd
+            .iter()
+            .enumerate()
+            .filter(|(i, &v)| !is_nodata(dem[*i], nodata) && v > 0.0)
+            .count();
         let standing_volume: f64 = result
             .wtd
             .iter()
             .enumerate()
-            .filter(|(i, _)| dem[*i] != nodata)
+            .filter(|(i, _)| !is_nodata(dem[*i], nodata))
             .map(|(_, &v)| v)
             .sum();
         outputs.insert("flooded_cells".to_string(), json!(flooded_cells));
@@ -364,5 +369,41 @@ mod tests {
         let mut args = ToolArgs::new();
         args.insert("water_level".to_string(), json!(1.0));
         assert!(tool.validate(&args).is_err());
+    }
+
+    #[test]
+    fn preserves_nan_nodata_in_outputs() {
+        #[rustfmt::skip]
+        let data = vec![
+            f64::NAN, 10.0, 10.0, 10.0, 10.0,
+            10.0,      5.0,  5.0,  5.0, 10.0,
+            10.0,      5.0,  0.0,  5.0, 10.0,
+            10.0,      5.0,  5.0,  5.0, 10.0,
+            10.0,     10.0, 10.0, 10.0, 10.0,
+        ];
+        let cfg = RasterConfig {
+            cols: 5,
+            rows: 5,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: f64::NAN,
+            data_type: DataType::F32,
+            crs: CrsInfo::from_epsg(3857),
+            metadata: Vec::new(),
+        };
+        let id = memory_store::put_raster(Raster::from_data(cfg, data).unwrap());
+        let dem_path = memory_store::make_raster_memory_path(&id);
+        let mut args = ToolArgs::new();
+        args.insert("dem".to_string(), json!(dem_path));
+        args.insert("water_level".to_string(), json!(0.3));
+        let out = run_tool(args);
+        let standing = out.outputs["standing_water_volume"].as_f64().unwrap();
+        assert!(standing.is_finite() && standing > 0.0, "standing={standing}");
+        let wtd_r = load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
+        assert!(wtd_r.get(0, 0, 0).is_nan(), "NaN nodata must be preserved at (0,0)");
+        assert!(wtd_r.get(0, 2, 2) > 0.0, "pit center should pool water");
     }
 }

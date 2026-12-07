@@ -58,7 +58,7 @@ use geo::{
     Geometry as GeoGeometry, Length, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
     Polygon,
 };
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::RTree;
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -67,8 +67,8 @@ use wbcore::{
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 use crate::vector_common::{
-    coords_to_linestring, load_input_layer, parse_optional_str, to_multilinestring,
-    write_or_store_layer,
+    coords_to_linestring, load_input_layer, parse_optional_str, rect_to_aabb, to_multilinestring,
+    write_or_store_layer, IndexedFeature,
 };
 
 pub struct SummarizeNearbyTool;
@@ -320,27 +320,6 @@ impl Tool for SummarizeNearbyTool {
 }
 
 // ── Summarization ──────────────────────────────────────────────────────────────
-
-struct IndexedFeature {
-    index: usize,
-    envelope: AABB<[f64; 2]>,
-}
-
-impl RTreeObject for IndexedFeature {
-    type Envelope = AABB<[f64; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        self.envelope
-    }
-}
-
-fn rect_to_aabb(r: geo::Rect<f64>) -> Option<AABB<[f64; 2]>> {
-    let (min, max) = (r.min(), r.max());
-    if min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite() {
-        Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
-    } else {
-        None
-    }
-}
 
 struct SummaryFeat {
     poly: Option<MultiPolygon>,

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use geo::{
     BooleanOps, BoundingRect, Coord as GeoCoord, LineString, MultiLineString, MultiPolygon, Polygon,
 };
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::RTree;
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -30,7 +30,8 @@ use wbcore::{
 use wbvector::{Coord, FieldValue, Geometry, Layer, Ring};
 
 use crate::vector_common::{
-    ensure_parent_dir, geometry_contains_point, load_input_layer, parse_optional_str,
+    bbox_to_aabb, ensure_parent_dir, geometry_contains_point, load_input_layer, parse_optional_str,
+    rect_to_aabb, IndexedFeature,
 };
 
 pub struct SplitByFeaturesTool;
@@ -123,38 +124,17 @@ impl Tool for SplitByFeaturesTool {
         ctx.progress
             .info(&format!("splitting into {} zone(s)", order.len()));
 
-        struct IndexedFeature {
-            index: usize,
-            envelope: AABB<[f64; 2]>,
-        }
-        impl RTreeObject for IndexedFeature {
-            type Envelope = AABB<[f64; 2]>;
-            fn envelope(&self) -> Self::Envelope {
-                self.envelope
-            }
-        }
         let feature_index = RTree::bulk_load(
             layer
                 .features
                 .iter()
                 .enumerate()
                 .filter_map(|(index, feat)| {
-                    let bb = feat.geometry.as_ref()?.bbox()?;
-                    if bb.min_x.is_finite()
-                        && bb.min_y.is_finite()
-                        && bb.max_x.is_finite()
-                        && bb.max_y.is_finite()
-                    {
-                        Some(IndexedFeature {
-                            index,
-                            envelope: AABB::from_corners(
-                                [bb.min_x, bb.min_y],
-                                [bb.max_x, bb.max_y],
-                            ),
-                        })
-                    } else {
-                        None
-                    }
+                    feat.geometry
+                        .as_ref()?
+                        .bbox()
+                        .and_then(bbox_to_aabb)
+                        .map(|envelope| IndexedFeature { index, envelope })
                 })
                 .collect(),
         );
@@ -173,18 +153,7 @@ impl Tool for SplitByFeaturesTool {
 
         for (key, name) in order.iter().zip(names.iter()) {
             let zone = &zones[key];
-            let Some(zbox) = zone.bounding_rect().and_then(|r| {
-                let (min, max) = (r.min(), r.max());
-                if min.x.is_finite()
-                    && min.y.is_finite()
-                    && max.x.is_finite()
-                    && max.y.is_finite()
-                {
-                    Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
-                } else {
-                    None
-                }
-            }) else {
+            let Some(zbox) = zone.bounding_rect().and_then(rect_to_aabb) else {
                 empty_zones += 1;
                 continue;
             };

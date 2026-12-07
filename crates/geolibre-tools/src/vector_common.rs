@@ -6,9 +6,49 @@
 use std::sync::Arc;
 
 use geo::{Coord as GeoCoord, LineString, MultiLineString};
+use rstar::{RTreeObject, AABB};
 use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
-use wbvector::{memory_store, Coord, Geometry, Layer, VectorFormat};
+use wbvector::{memory_store, BBox, Coord, Geometry, Layer, VectorFormat};
+
+/// Spatial-index entry pairing a feature index with its finite 2D AABB.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexedFeature {
+    pub(crate) index: usize,
+    pub(crate) envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for IndexedFeature {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
+
+/// Converts a `geo::Rect` to an `rstar` AABB, returning `None` if any bound is
+/// non-finite.
+pub(crate) fn rect_to_aabb(r: geo::Rect<f64>) -> Option<AABB<[f64; 2]>> {
+    let (min, max) = (r.min(), r.max());
+    if min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite() {
+        Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
+    } else {
+        None
+    }
+}
+
+/// Converts a `wbvector::BBox` to an `rstar` AABB, returning `None` if any
+/// bound is non-finite.
+pub(crate) fn bbox_to_aabb(bb: BBox) -> Option<AABB<[f64; 2]>> {
+    if bb.min_x.is_finite()
+        && bb.min_y.is_finite()
+        && bb.max_x.is_finite()
+        && bb.max_y.is_finite()
+    {
+        Some(AABB::from_corners([bb.min_x, bb.min_y], [bb.max_x, bb.max_y]))
+    } else {
+        None
+    }
+}
 
 /// Even-odd ray-casting test: is `(x, y)` inside the closed ring `coords`?
 /// Points exactly on an edge are treated as inside (deterministic tie-break).

@@ -34,7 +34,7 @@ use geo::{
     Area, BooleanOps, BoundingRect, Contains, Coord as GeoCoord, Euclidean, Length, LineString,
     MultiLineString, MultiPolygon, Point, Polygon,
 };
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::RTree;
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -43,8 +43,8 @@ use wbcore::{
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 use crate::vector_common::{
-    load_input_layer, multilinestring_to_geometry, parse_optional_str, to_multilinestring,
-    write_or_store_layer,
+    load_input_layer, multilinestring_to_geometry, parse_optional_str, rect_to_aabb,
+    to_multilinestring, write_or_store_layer, IndexedFeature,
 };
 
 pub struct TabulateIntersectionTool;
@@ -205,16 +205,6 @@ impl Tool for TabulateIntersectionTool {
             })
             .collect();
 
-        struct IndexedFeature {
-            index: usize,
-            envelope: AABB<[f64; 2]>,
-        }
-        impl RTreeObject for IndexedFeature {
-            type Envelope = AABB<[f64; 2]>;
-            fn envelope(&self) -> Self::Envelope {
-                self.envelope
-            }
-        }
         let class_index = RTree::bulk_load(
             class_feats
                 .iter()
@@ -429,15 +419,6 @@ impl ClassKind {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn rect_to_aabb(r: geo::Rect<f64>) -> Option<AABB<[f64; 2]>> {
-    let (min, max) = (r.min(), r.max());
-    if min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite() {
-        Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
-    } else {
-        None
-    }
-}
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)

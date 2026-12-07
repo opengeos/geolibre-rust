@@ -16,7 +16,7 @@ import tempfile
 import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional, Union
 
 import wasmtime
@@ -38,13 +38,12 @@ def _http_get(url: str, timeout: int) -> bytes:
 
 #: Release whose ``geolibre-cli.wasm`` asset this wrapper downloads by default.
 #: Kept in sync with the package version's ``vMAJOR.MINOR.PATCH`` tag.
-RUNTIME_VERSION = "v0.9.0"
+RUNTIME_VERSION = "v1.9.0"
 _ASSET = f"geolibre-cli-{RUNTIME_VERSION}.wasm"
 _RELEASE_URL = (
     "https://github.com/opengeos/geolibre-rust/releases/download/"
     f"{RUNTIME_VERSION}/{_ASSET}"
 )
-_STDOUT_CAPTURE = ".geolibre-stdout"
 #: Network timeout (seconds) for fetching http(s) input files.
 _INPUT_TIMEOUT = 120
 
@@ -66,9 +65,15 @@ def _materialize_input(value: InputSource) -> bytes:
     """
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
-    if isinstance(value, str) and value.startswith(("http://", "https://")):
+    if isinstance(value, str) and value.lower().startswith(("http://", "https://")):
         return _http_get(value, _INPUT_TIMEOUT)
-    if isinstance(value, (str, os.PathLike)):
+    if isinstance(value, os.PathLike):
+        path = Path(value)
+        if path.is_file():
+            return path.read_bytes()
+        if not path.exists():
+            raise FileNotFoundError(str(value))
+    elif isinstance(value, str):
         path = Path(value)
         if path.is_file():
             return path.read_bytes()
@@ -76,6 +81,32 @@ def _materialize_input(value: InputSource) -> bytes:
         "input values must be bytes, an http(s) URL, or a path to an existing "
         f"file; got {value!r}"
     )
+
+
+def _validate_work_relpath(name: str) -> PurePosixPath:
+    """Validate and normalize an input key to a safe relative POSIX path."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"invalid input path: {name!r}")
+    if name.startswith(("/", "\\")) or name.endswith(("/", "\\")):
+        raise ValueError(f"input path must be a relative file path: {name!r}")
+    if PureWindowsPath(name).drive:
+        raise ValueError(f"input path must not have a drive prefix: {name!r}")
+    raw_parts = name.replace("\\", "/").split("/")
+    if ".." in raw_parts:
+        raise ValueError(f"input path must not contain '..': {name!r}")
+    clean_parts = [part for part in raw_parts if part and part != "."]
+    if not clean_parts:
+        raise ValueError(f"invalid input path: {name!r}")
+    return PurePosixPath(*clean_parts)
+
+
+def _read_captured_output(stdout_file: Path, stderr_file: Path) -> list[str]:
+    """Read captured stdout and stderr lines from separate host files."""
+    lines: list[str] = []
+    for capture in (stdout_file, stderr_file):
+        if capture.exists():
+            lines.extend(capture.read_text(errors="replace").splitlines())
+    return lines
 
 
 @dataclass
@@ -125,14 +156,35 @@ def download_runtime(dest: Optional[PathLike] = None) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     data = _http_get(_RELEASE_URL, _DOWNLOAD_TIMEOUT)
     # Guard against truncated or error-page downloads: every wasm module starts
-    # with the "\0asm" magic.
+    # with the "\0asm" magic and must pass wasmtime module validation.
     if not data.startswith(_WASM_MAGIC):
         raise RuntimeError(
             f"downloaded runtime from {_RELEASE_URL} is not a valid WASM module"
         )
-    tmp = target.with_name(target.name + ".download")
-    tmp.write_bytes(data)
-    tmp.replace(target)
+    try:
+        wasmtime.Module.validate(_get_engine(), data)
+    except wasmtime.WasmtimeError as exc:
+        raise RuntimeError(
+            f"downloaded runtime from {_RELEASE_URL} is not a valid WASM module: {exc}"
+        ) from exc
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent,
+            prefix=target.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(data)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     return str(target)
 
 
@@ -175,21 +227,32 @@ def _exec(
     inputs = inputs or {}
     module = _load_module(runtime_path(wasm_path))
     engine = _get_engine()
-    work = Path(tempfile.mkdtemp(prefix="geolibre-"))
+    tmp_root = Path(tempfile.mkdtemp(prefix="geolibre-"))
     try:
+        work = tmp_root / "work"
+        work.mkdir()
+        work_resolved = work.resolve()
+
+        input_names: set[str] = set()
         for name, value in inputs.items():
-            dest = work / name
+            rel = _validate_work_relpath(name)
+            dest = (work / rel).resolve()
+            if not dest.is_relative_to(work_resolved) or dest == work_resolved:
+                raise ValueError(f"input path escapes /work: {name!r}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(_materialize_input(value))
+            input_names.add(rel.as_posix())
 
-        stdout_file = work / _STDOUT_CAPTURE
+        stdout_file = tmp_root / "stdout"
+        stderr_file = tmp_root / "stderr"
         store = wasmtime.Store(engine)
         wasi = wasmtime.WasiConfig()
         wasi.argv = ["geolibre", *argv]
         wasi.preopen_dir(str(work), "/work")
-        # Merge stdout + stderr into one capture, matching tools.mjs.
+        # Keep stdout and stderr separate and outside /work so stderr cannot
+        # overwrite stdout at offset 0 and guests cannot inspect capture files.
         wasi.stdout_file = str(stdout_file)
-        wasi.stderr_file = str(stdout_file)
+        wasi.stderr_file = str(stderr_file)
         store.set_wasi(wasi)
 
         linker = wasmtime.Linker(engine)
@@ -202,24 +265,32 @@ def _exec(
             start(store)  # WASI returns by calling proc_exit -> ExitTrap
         except wasmtime.ExitTrap as exit_trap:
             exit_code = exit_trap.code
+        except wasmtime.Trap as trap:
+            captured = _read_captured_output(stdout_file, stderr_file)
+            tail = "\n".join([line for line in captured if line.strip()][-12:])
+            tool = argv[0] if argv else "geolibre"
+            msg = f"{tool} crashed: {trap}"
+            if tail:
+                msg = f"{msg}\n{tail}"
+            raise RuntimeError(msg) from trap
 
-        stdout: list[str] = []
-        if stdout_file.exists():
-            stdout = stdout_file.read_text(errors="replace").splitlines()
+        stdout = _read_captured_output(stdout_file, stderr_file)
 
-        input_names = set(inputs)
         files: dict[str, bytes] = {}
         for path in sorted(work.rglob("*")):
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
-            rel = path.relative_to(work).as_posix()
-            if rel == _STDOUT_CAPTURE or rel in input_names:
+            resolved = path.resolve()
+            if not resolved.is_relative_to(work_resolved):
                 continue
-            files[rel] = path.read_bytes()
+            rel_posix = path.relative_to(work).as_posix()
+            if rel_posix in input_names:
+                continue
+            files[rel_posix] = resolved.read_bytes()
 
         return ToolResult(exit_code=exit_code, stdout=stdout, files=files)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def list_tools(wasm_path: Optional[PathLike] = None) -> list[str]:
@@ -232,6 +303,12 @@ def list_tools(wasm_path: Optional[PathLike] = None) -> list[str]:
         The tool ids, one per registered tool.
     """
     result = _exec(["list"], wasm_path=wasm_path)
+    if result.exit_code != 0:
+        detail = "\n".join(result.stdout[-12:]).strip()
+        msg = f"list failed with exit code {result.exit_code}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise RuntimeError(msg)
     return [line.strip() for line in result.stdout if line.strip()]
 
 
@@ -247,6 +324,12 @@ def list_manifests(wasm_path: Optional[PathLike] = None) -> list[dict]:
         (``{"category": "Terrain", "subcategory": "Derivatives"}``).
     """
     result = _exec(["manifests"], wasm_path=wasm_path)
+    if result.exit_code != 0:
+        detail = "\n".join(result.stdout[-12:]).strip()
+        msg = f"manifests failed with exit code {result.exit_code}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise RuntimeError(msg)
     return json.loads("".join(result.stdout))
 
 

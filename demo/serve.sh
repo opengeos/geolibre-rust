@@ -37,6 +37,6 @@ sed 's/__BUILD__/dev/g' "$DEMO_DIR/index.html" > "$STAGE/index.html"
 sed 's/__BUILD__/dev/g' "$DEMO_DIR/benchmark.html" > "$STAGE/benchmark.html"
 cp "$TOOLS_MJS" "$CLI_WASM" "$LIB_JS" "$LIB_WASM" "$SAMPLE" "$STAGE/"
 
-echo "Serving demo at http://localhost:$PORT/  (Ctrl-C to stop)"
+echo "Serving demo at http://127.0.0.1:$PORT/  (Ctrl-C to stop)"
 cd "$STAGE"
-exec python3 -m http.server "$PORT"
+python3 -m http.server --bind 127.0.0.1 "$PORT"

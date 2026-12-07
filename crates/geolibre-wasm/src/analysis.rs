@@ -87,12 +87,12 @@ fn morans_i_impl(points_xy: &[f64], values: &[f64], distance_threshold: f64) -> 
     let t2 = distance_threshold * distance_threshold;
     let mut neighbors: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for i in 0..n {
-        for j in 0..n {
-            if i == j { continue; }
+        for j in (i + 1)..n {
             let dx = pts[i].0 - pts[j].0;
             let dy = pts[i].1 - pts[j].1;
             if dx * dx + dy * dy <= t2 {
                 neighbors[i].push((j, 1.0));
+                neighbors[j].push((i, 1.0));
             }
         }
     }
@@ -147,5 +147,50 @@ mod tests {
             assert!(v["variance"].is_null());
             assert!(v["z_score"].is_null());
         }
+    }
+
+    #[test]
+    fn morans_i_symmetric_neighbors_match_full_scan() {
+        let pts_xy = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 5.0, 5.0, 5.5, 5.0];
+        let vals = [10.0, 11.0, 9.5, 10.5, 1.0, 1.5];
+        let threshold = 1.5;
+
+        let got = morans_i(&pts_xy, &vals, threshold).unwrap();
+
+        // Reference full O(n^2) neighbor construction.
+        let n = vals.len();
+        let pts: Vec<(f64, f64)> = (0..n).map(|i| (pts_xy[2 * i], pts_xy[2 * i + 1])).collect();
+        let t2 = threshold * threshold;
+        let mut neighbors: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let dx = pts[i].0 - pts[j].0;
+                let dy = pts[i].1 - pts[j].1;
+                if dx * dx + dy * dy <= t2 {
+                    neighbors[i].push((j, 1.0));
+                }
+            }
+        }
+        let counts: Vec<usize> = neighbors.iter().map(|v| v.len()).collect();
+        let diagnostics = SpatialWeightsDiagnostics {
+            n_features: n,
+            n_islands: counts.iter().filter(|&&c| c == 0).count(),
+            neighbor_count_min: *counts.iter().min().unwrap_or(&0),
+            neighbor_count_mean: counts.iter().sum::<usize>() as f64 / n as f64,
+            neighbor_count_max: *counts.iter().max().unwrap_or(&0),
+            connected_component_count: wbspatialstats::weights::connected_components(&neighbors),
+            row_standardized: false,
+            dropped_feature_count: 0,
+        };
+        let weights = SpatialWeightsGraph { neighbors, diagnostics, warnings: Vec::new() };
+        let r = wbspatialstats::autocorrelation::morans_i(&vals, &weights).unwrap();
+        let expected = format!(
+            "{{\"ok\":true,\"morans_i\":{},\"expected\":{},\"variance\":{},\"z_score\":{},\"p_value\":{},\"n\":{}}}",
+            r.statistic, r.expected_value, r.variance, r.z_score, r.p_value, r.n_features
+        );
+        assert_eq!(got, expected);
     }
 }

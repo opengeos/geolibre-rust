@@ -212,7 +212,7 @@ pub fn build_png(
 /// protobuf; each blob is gzipped here to match the `GZIP` tile compression
 /// recorded in the header, which is what MVT readers expect (unlike PNG, which
 /// is already compressed and so ships as `NONE`). `tiles` need not be sorted;
-/// identical blobs are deduplicated after compression.
+/// identical blobs are deduplicated before compression.
 ///
 /// `metadata` is uncompressed TileJSON, supplied by the caller rather than
 /// built here so this crate stays free of a JSON dependency. It must carry a
@@ -238,17 +238,17 @@ pub fn build_mvt(
 
     let addressed = tiles.len() as u64;
     let mut tile_data: Vec<u8> = Vec::new();
-    let mut seen: HashMap<Vec<u8>, (u64, u32)> = HashMap::new();
+    let mut seen: HashMap<&[u8], (u64, u32)> = HashMap::new();
     let mut entries: Vec<Entry> = Vec::with_capacity(tiles.len());
     for t in &tiles {
-        let blob = compress(&t.data, COMPRESSION_GZIP)?;
-        let (offset, length) = match seen.get(&blob) {
+        let (offset, length) = match seen.get(t.data.as_slice()) {
             Some(&(off, len)) => (off, len),
             None => {
+                let blob = compress(&t.data, COMPRESSION_GZIP)?;
                 let off = tile_data.len() as u64;
                 let len = blob.len() as u32;
                 tile_data.extend_from_slice(&blob);
-                seen.insert(blob, (off, len));
+                seen.insert(t.data.as_slice(), (off, len));
                 (off, len)
             }
         };
@@ -305,6 +305,44 @@ mod tests {
         let entries = parse_directory(&root).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].offset, entries[1].offset);
+    }
+
+    #[test]
+    fn build_mvt_deduplicates_before_compression() {
+        let payload = b"mvt-tile-payload-repeated".to_vec();
+        let other = b"mvt-tile-payload-unique".to_vec();
+        let tiles = vec![
+            Tile { z: 1, x: 0, y: 0, data: payload.clone() },
+            Tile { z: 1, x: 1, y: 0, data: payload.clone() },
+            Tile { z: 1, x: 1, y: 1, data: other.clone() },
+        ];
+        let archive = build_mvt(tiles, &world(), 1, 1, br#"{"vector_layers":[]}"#).unwrap();
+        let h = Header::parse(&archive).unwrap();
+        assert_eq!(h.tile_type, TILETYPE_MVT);
+        assert_eq!(h.tile_compression, COMPRESSION_GZIP);
+        assert_eq!(h.num_addressed_tiles, 3);
+        assert_eq!(h.num_tile_contents, 2);
+        let root = decompress(
+            &archive[h.root_dir_offset as usize..(h.root_dir_offset + h.root_dir_length) as usize],
+            h.internal_compression,
+        )
+        .unwrap();
+        let entries = parse_directory(&root).unwrap();
+        assert_eq!(entries.len(), 3);
+        let id_dup0 = crate::tilemath::zxy_to_tile_id(1, 0, 0);
+        let id_dup1 = crate::tilemath::zxy_to_tile_id(1, 1, 0);
+        let id_other = crate::tilemath::zxy_to_tile_id(1, 1, 1);
+        let e0 = entries.iter().find(|e| e.tile_id == id_dup0).unwrap();
+        let e1 = entries.iter().find(|e| e.tile_id == id_dup1).unwrap();
+        let e2 = entries.iter().find(|e| e.tile_id == id_other).unwrap();
+        assert_eq!(e0.offset, e1.offset);
+        assert_eq!(e0.length, e1.length);
+        let s0 = (h.tile_data_offset + e0.offset) as usize;
+        let dec0 = decompress(&archive[s0..s0 + e0.length as usize], COMPRESSION_GZIP).unwrap();
+        assert_eq!(dec0, payload);
+        let s2 = (h.tile_data_offset + e2.offset) as usize;
+        let dec2 = decompress(&archive[s2..s2 + e2.length as usize], COMPRESSION_GZIP).unwrap();
+        assert_eq!(dec2, other);
     }
 
     #[test]

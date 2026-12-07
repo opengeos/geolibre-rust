@@ -47,9 +47,22 @@ use crate::args_common::{band_index, bool_or, choice_or, req_str};
 use crate::common::{load_input_raster, parse_optional_output};
 use crate::vector_common::write_or_store_layer;
 
-/// D8 codes in the ESRI/whitebox convention, and the (row, col) step each
-/// means. Row increases southward.
-const D8: [(f64, isize, isize); 8] = [
+/// D8 codes in the Whitebox convention (default, `esri_pntr = false`), and the
+/// (row, col) step each means. Row increases southward.
+const D8_WHITEBOX: [(f64, isize, isize); 8] = [
+    (1.0, -1, 1),   // north-east
+    (2.0, 0, 1),    // east
+    (4.0, 1, 1),    // south-east
+    (8.0, 1, 0),    // south
+    (16.0, 1, -1),  // south-west
+    (32.0, 0, -1),  // west
+    (64.0, -1, -1), // north-west
+    (128.0, -1, 0), // north
+];
+
+/// D8 codes in the ESRI convention (`esri_pntr = true`), and the (row, col)
+/// step each means. Row increases southward.
+const D8_ESRI: [(f64, isize, isize); 8] = [
     (1.0, 0, 1),    // east
     (2.0, 1, 1),    // south-east
     (4.0, 1, 0),    // south
@@ -94,6 +107,11 @@ impl Tool for ValidateFlowDirectionTool {
                 ToolParamSpec {
                     name: "check_circular",
                     description: "Detect circular flow paths (default true).",
+                    required: false,
+                },
+                ToolParamSpec {
+                    name: "esri_pntr",
+                    description: "Use ESRI D8 pointer encoding (1=E, 2=SE, 4=S, 8=SW, 16=W, 32=NW, 64=N, 128=NE) instead of Whitebox D8 encoding (default false: 1=NE, 2=E, 4=SE, 8=S, 16=SW, 32=W, 64=NW, 128=N).",
                     required: false,
                 },
                 ToolParamSpec {
@@ -151,7 +169,7 @@ impl Tool for ValidateFlowDirectionTool {
                     }
                     continue;
                 }
-                let steps = decode(code, prm.mfd);
+                let steps = decode(code, prm.mfd, prm.esri_pntr);
                 if steps.is_empty() {
                     problem[i] = Some(Problem::InvalidCode);
                     continue;
@@ -196,8 +214,9 @@ impl Tool for ValidateFlowDirectionTool {
             cycle_cells = mark_cycles(&next, &mut problem, rows * cols);
         }
 
+        let encoding = if prm.esri_pntr { "esri" } else { "whitebox" };
         ctx.progress.info(&format!(
-            "{rows}x{cols}, {} problem cell(s){}",
+            "{rows}x{cols} ({encoding}), {} problem cell(s){}",
             problem.iter().filter(|p| p.is_some()).count(),
             if cycle_cells > 0 {
                 format!(", {cycle_cells} on circular paths")
@@ -265,6 +284,8 @@ impl Tool for ValidateFlowDirectionTool {
             "flow_direction_type".to_string(),
             json!(if prm.mfd { "mfd" } else { "d8" }),
         );
+        outputs.insert("esri_pntr".to_string(), json!(prm.esri_pntr));
+        outputs.insert("encoding".to_string(), json!(encoding));
         Ok(ToolRunResult { outputs })
     }
 }
@@ -276,13 +297,14 @@ impl Tool for ValidateFlowDirectionTool {
 /// cover all eight bits of a byte, so every whole number in `1..=255` decodes to
 /// a non-empty step list: under MFD the `invalid_code` check catches fractional,
 /// negative and out-of-range values only, not a bit pattern.
-fn decode(code: f64, mfd: bool) -> Vec<(isize, isize)> {
+fn decode(code: f64, mfd: bool, esri_pntr: bool) -> Vec<(isize, isize)> {
     // Directions are integers; a fractional value cannot be one.
     if code < 0.0 || code.fract() != 0.0 || code > 255.0 {
         return Vec::new();
     }
+    let table = if esri_pntr { &D8_ESRI } else { &D8_WHITEBOX };
     if !mfd {
-        return D8
+        return table
             .iter()
             .find(|(v, _, _)| *v == code)
             .map(|&(_, dr, dc)| vec![(dr, dc)])
@@ -290,7 +312,7 @@ fn decode(code: f64, mfd: bool) -> Vec<(isize, isize)> {
     }
     let bits = code as u32;
     let mut out = Vec::new();
-    for &(v, dr, dc) in &D8 {
+    for &(v, dr, dc) in table {
         if bits & (v as u32) != 0 {
             out.push((dr, dc));
         }
@@ -383,6 +405,7 @@ struct Params {
     mfd: bool,
     report_edge_outflow: bool,
     check_circular: bool,
+    esri_pntr: bool,
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
@@ -391,6 +414,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         mfd,
         report_edge_outflow: bool_or(args, "report_edge_outflow", false)?,
         check_circular: bool_or(args, "check_circular", true)?,
+        esri_pntr: bool_or(args, "esri_pntr", false)?,
     })
 }
 
@@ -469,14 +493,17 @@ mod tests {
     /// A well-formed pointer raster reports nothing.
     #[test]
     fn a_valid_raster_is_clean() {
-        // Everything flows east; the last column leaves the raster, which is
+        // Everything flows east (ESRI 1); the last column leaves the raster, which is
         // normal boundary behaviour and off by default.
         let (rows, cols) = (3, 4);
         let (layer, outputs) = run(json!({
-            "input": raster_of(cols, rows, &[1.0; 12])
+            "input": raster_of(cols, rows, &[1.0; 12]),
+            "esri_pntr": true
         }));
         assert_eq!(layer.len(), 0, "a clean raster should report nothing");
         assert!(outputs["valid"].as_bool().unwrap());
+        assert_eq!(outputs["encoding"].as_str(), Some("esri"));
+        assert_eq!(outputs["esri_pntr"].as_bool(), Some(true));
     }
 
     /// A resampled or reclassed raster picks up codes that are not directions;
@@ -507,7 +534,7 @@ mod tests {
         v[at(1, 2)] = 4.0; // south
         v[at(2, 2)] = 16.0; // west
         v[at(2, 1)] = 64.0; // north
-        let (layer, outputs) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let (layer, outputs) = run(json!({ "input": raster_of(cols, rows, &v), "esri_pntr": true }));
         let found = problems(&layer);
         let cycle: Vec<&(i64, i64, String)> = found
             .iter()
@@ -528,7 +555,7 @@ mod tests {
         let mut v = vec![1.0; rows * cols];
         v[cols + 1] = 1.0; // east
         v[cols + 2] = 16.0; // west, straight back
-        let (layer, _) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let (layer, _) = run(json!({ "input": raster_of(cols, rows, &v), "esri_pntr": true }));
         let found = problems(&layer);
         assert_eq!(
             found
@@ -546,7 +573,7 @@ mod tests {
         let (rows, cols) = (3, 3);
         let mut v = vec![1.0; 9];
         v[5] = -9999.0; // the cell east of the centre is missing
-        let (layer, _) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let (layer, _) = run(json!({ "input": raster_of(cols, rows, &v), "esri_pntr": true }));
         let found = problems(&layer);
         assert!(
             found.contains(&(1, 1, "flows_to_nodata".to_string())),
@@ -580,11 +607,11 @@ mod tests {
     fn edge_outflow_is_opt_in() {
         let (rows, cols) = (2, 2);
         let v = vec![1.0; 4]; // everything flows east, off the raster
-        let (quiet, _) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let (quiet, _) = run(json!({ "input": raster_of(cols, rows, &v), "esri_pntr": true }));
         assert_eq!(quiet.len(), 0);
 
         let (loud, outputs) = run(json!({
-            "input": raster_of(cols, rows, &v), "report_edge_outflow": true
+            "input": raster_of(cols, rows, &v), "report_edge_outflow": true, "esri_pntr": true
         }));
         assert_eq!(loud.len(), 2, "the two right-hand cells flow off the edge");
         assert_eq!(
@@ -600,14 +627,14 @@ mod tests {
         let (rows, cols) = (3, 3);
         let mut v = vec![1.0; 9];
         v[4] = 5.0; // east + south, legal under MFD
-        let (d8, _) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let (d8, _) = run(json!({ "input": raster_of(cols, rows, &v), "esri_pntr": true }));
         assert!(
             problems(&d8).contains(&(1, 1, "invalid_code".to_string())),
             "5 is not a D8 code"
         );
 
         let (mfd, outputs) = run(json!({
-            "input": raster_of(cols, rows, &v), "flow_direction_type": "mfd"
+            "input": raster_of(cols, rows, &v), "flow_direction_type": "mfd", "esri_pntr": true
         }));
         assert!(
             !problems(&mfd)
@@ -626,7 +653,7 @@ mod tests {
         v[cols + 1] = 1.0;
         v[cols + 2] = 16.0;
         let (off, _) = run(json!({
-            "input": raster_of(cols, rows, &v), "check_circular": false
+            "input": raster_of(cols, rows, &v), "check_circular": false, "esri_pntr": true
         }));
         assert!(!problems(&off).iter().any(|(_, _, p)| p == "circular_flow"));
     }
@@ -639,7 +666,7 @@ mod tests {
         let (rows, cols) = (2, 6);
         let mut v = vec![1.0; rows * cols];
         v[cols] = 128.0; // (1,0) flows north-east into row 0
-        let (layer, outputs) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let (layer, outputs) = run(json!({ "input": raster_of(cols, rows, &v), "esri_pntr": true }));
         assert!(
             !problems(&layer).iter().any(|(_, _, p)| p == "circular_flow"),
             "converging flow is not circular: {:?}",
@@ -657,5 +684,64 @@ mod tests {
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({"input": "a.tif", "flow_direction_type": "dinf"})).is_err());
         assert!(bad(json!({"input": "a.tif", "flow_direction_type": "mfd"})).is_ok());
+    }
+
+    /// Default encoding is Whitebox D8 (1=NE, 2=E, 4=SE, 8=S, 16=SW, 32=W, 64=NW, 128=N).
+    /// Regression test for #665: a valid Whitebox pointer raster where (1,1)=1 (NE)
+    /// and (1,2)=16 (SW) flows cleanly off the edges under Whitebox, whereas ESRI
+    /// misinterprets 1=E and 16=W as a false 2-cell cycle.
+    #[test]
+    fn default_whitebox_encoding_accepts_valid_whitebox_pointers() {
+        let (rows, cols) = (3, 4);
+        let mut v = vec![2.0; rows * cols]; // Whitebox E
+        v[cols + 1] = 1.0; // Whitebox NE -> (0, 2)
+        v[cols + 2] = 16.0; // Whitebox SW -> (2, 1)
+        let (layer, outputs) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        assert_eq!(
+            layer.len(),
+            0,
+            "valid Whitebox pointers should report 0 problems: {:?}",
+            problems(&layer)
+        );
+        assert!(outputs["valid"].as_bool().unwrap());
+        assert_eq!(outputs["encoding"].as_str(), Some("whitebox"));
+        assert_eq!(outputs["esri_pntr"].as_bool(), Some(false));
+    }
+
+    /// Default Whitebox encoding detects a real Whitebox 2-cell cycle:
+    /// (1,1)=2(E) -> (1,2)=32(W) -> (1,1), which ESRI misreads as SE/NW (no cycle).
+    #[test]
+    fn default_whitebox_encoding_detects_whitebox_cycle() {
+        let (rows, cols) = (4, 4);
+        let mut v = vec![2.0; rows * cols]; // Whitebox E
+        let at = |r: usize, c: usize| r * cols + c;
+        v[at(1, 1)] = 2.0; // Whitebox E -> (1, 2)
+        v[at(1, 2)] = 32.0; // Whitebox W -> (1, 1)
+        let (layer, outputs) = run(json!({ "input": raster_of(cols, rows, &v) }));
+        let found = problems(&layer);
+        assert!(
+            found.contains(&(1, 1, "circular_flow".to_string()))
+                && found.contains(&(1, 2, "circular_flow".to_string())),
+            "both Whitebox loop cells (1,1) and (1,2) must be flagged: {found:?}"
+        );
+        assert!(!outputs["valid"].as_bool().unwrap());
+
+        // Misinterpreting the valid Whitebox raster from the previous test as ESRI
+        // reproduces #665: (1,1)=1(NE) and (1,2)=16(SW) become a false E<->W cycle.
+        let (wrows, wcols) = (3, 4);
+        let mut wv = vec![2.0; wrows * wcols];
+        wv[wcols + 1] = 1.0;
+        wv[wcols + 2] = 16.0;
+        let (esri_layer, esri_out) = run(json!({
+            "input": raster_of(wcols, wrows, &wv),
+            "esri_pntr": true
+        }));
+        let esri_found = problems(&esri_layer);
+        assert!(
+            esri_found.contains(&(1, 1, "circular_flow".to_string()))
+                && esri_found.contains(&(1, 2, "circular_flow".to_string())),
+            "ESRI encoding on Whitebox codes should reproduce the false cycle: {esri_found:?}"
+        );
+        assert!(!esri_out["valid"].as_bool().unwrap());
     }
 }

@@ -117,7 +117,6 @@ impl Tool for RasterToTilesTool {
             })?
             .trim_end_matches('/');
         let band_1based = args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1);
-        let band = (band_1based - 1) as isize;
         let colormap = match args.get("colormap").and_then(Value::as_str) {
             Some(c) => Colormap::parse(c)?,
             None => Colormap::Viridis,
@@ -128,12 +127,19 @@ impl Tool for RasterToTilesTool {
         };
 
         let raster = load_input_raster(input)?;
-        if band as usize >= raster.bands {
+        let band_idx = band_1based - 1;
+        if band_idx >= raster.bands as u64 {
             return Err(ToolError::Validation(format!(
                 "band {band_1based} out of range (raster has {} band(s))",
                 raster.bands
             )));
         }
+        let band = isize::try_from(band_idx).map_err(|_| {
+            ToolError::Validation(format!(
+                "band {band_1based} out of range (raster has {} band(s))",
+                raster.bands
+            ))
+        })?;
 
         // Work in Web Mercator: reproject unless the source is already 3857.
         ctx.progress.info("reprojecting to EPSG:3857");
@@ -167,26 +173,30 @@ impl Tool for RasterToTilesTool {
         // Resolve the zoom range. Default to a single native zoom that matches
         // the reprojected pixel size.
         let native = native_zoom(merc.cell_size_x.abs());
-        let min_zoom = args
+        let min_zoom_u64 = args
             .get("min_zoom")
             .and_then(Value::as_u64)
-            .map(|z| z as u32)
-            .unwrap_or(native);
-        let max_zoom = args
+            .unwrap_or(u64::from(native));
+        if min_zoom_u64 > 24 {
+            return Err(ToolError::Validation(
+                "min_zoom must be <= 24".to_string(),
+            ));
+        }
+        let max_zoom_u64 = args
             .get("max_zoom")
             .and_then(Value::as_u64)
-            .map(|z| z as u32)
-            .unwrap_or(min_zoom)
-            .max(min_zoom);
-        if max_zoom > 24 {
+            .unwrap_or(min_zoom_u64);
+        if max_zoom_u64 > 24 {
             return Err(ToolError::Validation(
                 "max_zoom must be <= 24".to_string(),
             ));
         }
+        let min_zoom = min_zoom_u64 as u32;
+        let max_zoom = (max_zoom_u64 as u32).max(min_zoom);
 
         let ex = merc.extent();
         let mut written = 0usize;
-        let mut total = 0usize;
+        let mut total = 0u64;
         let mut zoom_summaries = Vec::new();
 
         for z in min_zoom..=max_zoom {
@@ -196,10 +206,10 @@ impl Tool for RasterToTilesTool {
             // Y tile index increases southward (row 0 at the top / north).
             let (ty_min, ty_max) = tile_range(ORIGIN - ex.y_max, ORIGIN - ex.y_min, 0.0, span, n);
 
-            let count_this_zoom =
-                ((tx_max - tx_min + 1) as usize) * ((ty_max - ty_min + 1) as usize);
-            total += count_this_zoom;
-            if total > MAX_TILES {
+            let count_this_zoom = (tx_max.saturating_sub(tx_min).saturating_add(1))
+                .saturating_mul(ty_max.saturating_sub(ty_min).saturating_add(1));
+            total = total.saturating_add(count_this_zoom);
+            if total > MAX_TILES as u64 {
                 return Err(ToolError::Validation(format!(
                     "tile pyramid would exceed {MAX_TILES} tiles; narrow the zoom range (min_zoom/max_zoom)"
                 )));
@@ -257,6 +267,9 @@ pub(crate) fn render_tile(
         for px in 0..TILE_SIZE {
             let wx = x0 + (px as f64 + 0.5) * px_span;
             if let Some(v) = merc.sample_world(band, wx, wy, method, NodataPolicy::Strict) {
+                if !v.is_finite() {
+                    continue;
+                }
                 let idx = (py * TILE_SIZE + px) * 4;
                 let [r, g, b] = colormap.rgb(normalize(v, min, max));
                 rgba[idx] = r;
@@ -292,4 +305,115 @@ pub(crate) fn native_zoom(cell_size_m: f64) -> u32 {
     // res(z) = (2*ORIGIN) / (256 * 2^z); solve for z so res ~= cell_size_m.
     let z = ((2.0 * ORIGIN / (TILE_SIZE as f64 * cell_size_m)).log2()).round();
     z.clamp(0.0, 24.0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbcore::{AllowAllCapabilities, ProgressSink};
+    use wbraster::{CrsInfo, DataType, RasterConfig};
+
+    struct NullProgress;
+    impl ProgressSink for NullProgress {}
+
+    fn ctx() -> ToolContext<'static> {
+        ToolContext {
+            progress: &NullProgress,
+            capabilities: &AllowAllCapabilities,
+        }
+    }
+
+    fn merc_raster(val: f64, span: f64) -> Raster {
+        let mut r = Raster::new(RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            x_min: -span,
+            y_min: -span,
+            cell_size: (2.0 * span) / 4.0,
+            cell_size_y: Some((2.0 * span) / 4.0),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: CrsInfo {
+                epsg: Some(WEB_MERCATOR_EPSG),
+                wkt: None,
+                proj4: None,
+            },
+            metadata: Vec::new(),
+        });
+        for row in 0..4 {
+            for col in 0..4 {
+                r.set(0, row, col, val).unwrap();
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn render_tile_skips_non_finite_pixels() {
+        let r = merc_raster(f64::NAN, 1000.0);
+        let tile = render_tile(
+            &r,
+            0,
+            -1000.0,
+            1000.0,
+            2000.0,
+            ResampleMethod::Nearest,
+            Colormap::Viridis,
+            0.0,
+            10.0,
+        )
+        .unwrap();
+        assert!(tile.is_none(), "all-NaN tile should be skipped as transparent");
+    }
+
+    #[test]
+    fn rejects_u64_wraparound_zoom_and_band() {
+        let id = wbraster::memory_store::put_raster(merc_raster(1.0, 1000.0));
+        let input = wbraster::memory_store::make_raster_memory_path(&id);
+        let dir = std::env::temp_dir().join(format!("r2t_wrap_{}", std::process::id()));
+
+        // min_zoom = 2^32 would wrap to 0 if cast to u32 before validation.
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output_dir": dir.to_str().unwrap(),
+            "min_zoom": 1u64 << 32,
+            "max_zoom": (1u64 << 32) + 1,
+        }))
+        .unwrap();
+        assert!(matches!(
+            RasterToTilesTool.run(&args, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+
+        // band = 2^32 + 1 must be rejected before casting to isize.
+        let args_band: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output_dir": dir.to_str().unwrap(),
+            "band": (1u64 << 32) + 1,
+        }))
+        .unwrap();
+        assert!(matches!(
+            RasterToTilesTool.run(&args_band, &ctx()),
+            Err(ToolError::Validation(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_zoom_24_world_extent_tile_overflow() {
+        let id = wbraster::memory_store::put_raster(merc_raster(1.0, ORIGIN));
+        let input = wbraster::memory_store::make_raster_memory_path(&id);
+        let dir = std::env::temp_dir().join(format!("r2t_z24_{}", std::process::id()));
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": input,
+            "output_dir": dir.to_str().unwrap(),
+            "min_zoom": 24,
+            "max_zoom": 24,
+        }))
+        .unwrap();
+        assert!(RasterToTilesTool.run(&args, &ctx()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

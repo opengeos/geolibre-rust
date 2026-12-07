@@ -13,8 +13,8 @@ use wbcore::{
 use wbraster::DataType;
 
 use crate::common::{
-    band_to_vec, load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
-    write_text_output,
+    band_to_vec, is_nodata, load_input_raster, parse_optional_output, raster_like_with_data,
+    write_or_store_output, write_text_output,
 };
 use crate::delineate_depressions::{delineate_core, depression_csv, depression_props_map};
 use crate::extract_sinks::extract_sinks_core;
@@ -27,10 +27,16 @@ pub fn flip_dem(dem: &[f64], nodata: f64, delta: f64) -> Vec<f64> {
     let max_elev = dem
         .iter()
         .cloned()
-        .filter(|&v| v != nodata)
+        .filter(|&v| !is_nodata(v, nodata))
         .fold(f64::NEG_INFINITY, f64::max);
     dem.iter()
-        .map(|&v| if v == nodata { nodata } else { -v + max_elev + delta })
+        .map(|&v| {
+            if is_nodata(v, nodata) {
+                nodata
+            } else {
+                -v + max_elev + delta
+            }
+        })
         .collect()
 }
 
@@ -211,5 +217,39 @@ mod tests {
             delineate_core(&sinks.sink, rows, cols, 1.0, 1, 1.0)
         };
         assert!(!result.depressions.is_empty());
+    }
+
+    #[test]
+    fn flip_and_delineate_mounts_with_nan_nodata() {
+        // Flipping a DEM with NaN nodata must match the behavior of -9999.0 nodata,
+        // including when a NaN channel cuts into the rim of the flipped mount.
+        let rows = 7;
+        let cols = 7;
+        let mut dem_nan = vec![1.0; rows * cols];
+        let mut dem_num = vec![1.0; rows * cols];
+        for r in 1..6 {
+            for c in 1..6 {
+                let cheb = (r as i64 - 3).abs().max((c as i64 - 3).abs()) as f64;
+                dem_nan[r * cols + c] = 4.0 - cheb;
+                dem_num[r * cols + c] = 4.0 - cheb;
+            }
+        }
+        // Cut a nodata channel from the border into the mount flank.
+        dem_nan[3] = f64::NAN;
+        dem_nan[cols + 3] = f64::NAN;
+        dem_num[3] = -9999.0;
+        dem_num[cols + 3] = -9999.0;
+
+        let flipped_nan = flip_dem(&dem_nan, f64::NAN, 100.0);
+        let flipped_num = flip_dem(&dem_num, -9999.0, 100.0);
+        assert!(flipped_nan[3].is_nan());
+        assert!(flipped_nan[cols + 3].is_nan());
+
+        let sinks_nan = extract_sinks_core(&flipped_nan, rows, cols, f64::NAN, 1, 0.0);
+        let sinks_num = extract_sinks_core(&flipped_num, rows, cols, -9999.0, 1, 0.0);
+        assert_eq!(
+            sinks_nan.sink, sinks_num.sink,
+            "NaN-nodata flipped DEM sink extraction must match numeric nodata"
+        );
     }
 }

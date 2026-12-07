@@ -21,9 +21,8 @@ pub(crate) fn geometry_from_json(geom: &Value) -> Option<Geometry> {
         return None;
     }
     let coords = geom.get("coordinates")?.as_array()?;
-    let mut rings = coords.iter().filter_map(ring_from_json);
-    let exterior = rings.next()?;
-    let interiors: Vec<Ring> = rings.collect();
+    let exterior = ring_from_json(coords.first()?)?;
+    let interiors: Vec<Ring> = coords[1..].iter().filter_map(ring_from_json).collect();
     Some(Geometry::Polygon {
         exterior,
         interiors,
@@ -84,5 +83,17 @@ mod tests {
             "coordinates": [[[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]
         });
         assert!(geometry_from_json(&degenerate).is_none());
+    }
+
+    #[test]
+    fn degenerate_exterior_does_not_promote_hole_to_exterior() {
+        let g = json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]],
+                [[1.0, 1.0], [1.0, 2.0], [2.0, 2.0], [2.0, 1.0], [1.0, 1.0]]
+            ]
+        });
+        assert!(geometry_from_json(&g).is_none());
     }
 }

@@ -100,7 +100,13 @@ impl Tool for SplitByAttributesTool {
         for (fidx, feature) in layer.features.iter().enumerate() {
             let key = field_idx
                 .iter()
-                .map(|&i| value_string(&feature.attributes[i]))
+                .map(|&i| {
+                    feature
+                        .attributes
+                        .get(i)
+                        .map(value_string)
+                        .unwrap_or_else(|| "NULL".to_string())
+                })
                 .collect::<Vec<_>>()
                 .join("__");
             groups.entry(key).or_default().push(fidx);
@@ -145,7 +151,12 @@ impl Tool for SplitByAttributesTool {
             wbvector::write(&group_layer, &path_str, format)
                 .map_err(|e| ToolError::Execution(format!("failed writing group '{key}': {e}")))?;
 
-            summary.push_str(&format!("{key},{},{filename}\n", indices.len()));
+            summary.push_str(&format!(
+                "{},{},{}\n",
+                csv_escape(key),
+                indices.len(),
+                csv_escape(&filename)
+            ));
             files.push(path_str);
         }
 
@@ -165,13 +176,22 @@ impl Tool for SplitByAttributesTool {
     }
 }
 
+/// Escapes a CSV field per RFC 4180 when it contains commas, quotes, or newlines.
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 /// A stable string for a field value used as the group key.
 fn value_string(fv: &FieldValue) -> String {
     match fv {
         FieldValue::Null => "NULL".to_string(),
         FieldValue::Integer(i) => i.to_string(),
         FieldValue::Float(f) => format!("{f}"),
-        FieldValue::Text(s) => s.clone(),
+        FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s) => s.clone(),
         FieldValue::Boolean(b) => b.to_string(),
         other => other.as_f64().map(|v| v.to_string()).unwrap_or_default(),
     }
@@ -334,5 +354,51 @@ mod tests {
         assert!(
             bad(json!({ "input": "a.geojson", "output_dir": "/tmp/x", "fields": "c" })).is_ok()
         );
+    }
+
+    #[test]
+    fn value_string_preserves_date_and_datetime() {
+        assert_eq!(
+            value_string(&FieldValue::Date("2026-01-01".into())),
+            "2026-01-01"
+        );
+        assert_eq!(
+            value_string(&FieldValue::DateTime("2026-01-01T12:00:00Z".into())),
+            "2026-01-01T12:00:00Z"
+        );
+    }
+
+    #[test]
+    fn escapes_csv_keys_and_handles_short_attribute_rows() {
+        let mut l = Layer::new("pts")
+            .with_geom_type(GeometryType::Point)
+            .with_crs_epsg(4326);
+        l.add_field(FieldDef::new("label", FieldType::Text));
+        l.add_feature(
+            Some(Geometry::point(0.0, 0.0)),
+            &[("label", FieldValue::Text("a, \"b\"".into()))],
+        )
+        .unwrap();
+        // Push a feature with a shorter attributes vec than the schema.
+        l.push(wbvector::Feature {
+            fid: 0,
+            geometry: Some(Geometry::point(1.0, 0.0)),
+            attributes: Vec::new(),
+        });
+        let id = memory_store::put_vector(l);
+        let input = memory_store::make_vector_memory_path(&id);
+        let dir = tmp_dir("csv_short");
+        let out = run(json!({
+            "input": input,
+            "output_dir": dir,
+            "fields": "label",
+        }));
+        assert_eq!(out.outputs["group_count"], json!(2));
+        let csv = std::fs::read_to_string(format!("{dir}/split_summary.csv")).unwrap();
+        assert!(
+            csv.contains("\"a, \"\"b\"\"\",1,"),
+            "expected RFC 4180 escaped key in CSV, got:\n{csv}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,9 +6,49 @@
 use std::sync::Arc;
 
 use geo::{Coord as GeoCoord, LineString, MultiLineString};
+use rstar::{RTreeObject, AABB};
 use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
-use wbvector::{memory_store, Coord, Geometry, Layer, VectorFormat};
+use wbvector::{memory_store, BBox, Coord, Geometry, Layer, VectorFormat};
+
+/// Spatial-index entry pairing a feature index with its finite 2D AABB.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexedFeature {
+    pub(crate) index: usize,
+    pub(crate) envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for IndexedFeature {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
+
+/// Converts a `geo::Rect` to an `rstar` AABB, returning `None` if any bound is
+/// non-finite.
+pub(crate) fn rect_to_aabb(r: geo::Rect<f64>) -> Option<AABB<[f64; 2]>> {
+    let (min, max) = (r.min(), r.max());
+    if min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite() {
+        Some(AABB::from_corners([min.x, min.y], [max.x, max.y]))
+    } else {
+        None
+    }
+}
+
+/// Converts a `wbvector::BBox` to an `rstar` AABB, returning `None` if any
+/// bound is non-finite.
+pub(crate) fn bbox_to_aabb(bb: BBox) -> Option<AABB<[f64; 2]>> {
+    if bb.min_x.is_finite()
+        && bb.min_y.is_finite()
+        && bb.max_x.is_finite()
+        && bb.max_y.is_finite()
+    {
+        Some(AABB::from_corners([bb.min_x, bb.min_y], [bb.max_x, bb.max_y]))
+    } else {
+        None
+    }
+}
 
 /// Even-odd ray-casting test: is `(x, y)` inside the closed ring `coords`?
 /// Points exactly on an edge are treated as inside (deterministic tie-break).
@@ -30,20 +70,6 @@ pub fn ring_contains(coords: &[Coord], x: f64, y: f64) -> bool {
     inside
 }
 
-/// Tests whether `(x, y)` falls inside a polygon (inside its exterior and
-/// outside every hole).
-pub fn polygon_contains(exterior: &[Coord], interiors: &[Vec<Coord>], x: f64, y: f64) -> bool {
-    if !ring_contains(exterior, x, y) {
-        return false;
-    }
-    for hole in interiors {
-        if ring_contains(hole, x, y) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Tests whether `(x, y)` falls inside a `Polygon`/`MultiPolygon` geometry.
 /// Non-areal geometries always return `false`.
 pub fn geometry_contains_point(geom: &Geometry, x: f64, y: f64) -> bool {
@@ -52,12 +78,11 @@ pub fn geometry_contains_point(geom: &Geometry, x: f64, y: f64) -> bool {
             exterior,
             interiors,
         } => {
-            let holes: Vec<Vec<Coord>> = interiors.iter().map(|r| r.0.clone()).collect();
-            polygon_contains(&exterior.0, &holes, x, y)
+            ring_contains(&exterior.0, x, y)
+                && !interiors.iter().any(|r| ring_contains(&r.0, x, y))
         }
         Geometry::MultiPolygon(polys) => polys.iter().any(|(ext, hs)| {
-            let holes: Vec<Vec<Coord>> = hs.iter().map(|r| r.0.clone()).collect();
-            polygon_contains(&ext.0, &holes, x, y)
+            ring_contains(&ext.0, x, y) && !hs.iter().any(|r| ring_contains(&r.0, x, y))
         }),
         Geometry::GeometryCollection(gs) => gs.iter().any(|g| geometry_contains_point(g, x, y)),
         _ => false,
@@ -189,5 +214,62 @@ pub(crate) fn multilinestring_to_geometry(ml: &MultiLineString) -> Geometry {
         Geometry::LineString(parts.pop().expect("len checked"))
     } else {
         Geometry::MultiLineString(parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbvector::Ring;
+
+    #[test]
+    fn geometry_contains_point_respects_holes_and_multipolygons() {
+        let poly = Geometry::polygon(
+            vec![
+                Coord::xy(0.0, 0.0),
+                Coord::xy(10.0, 0.0),
+                Coord::xy(10.0, 10.0),
+                Coord::xy(0.0, 10.0),
+            ],
+            vec![vec![
+                Coord::xy(3.0, 3.0),
+                Coord::xy(7.0, 3.0),
+                Coord::xy(7.0, 7.0),
+                Coord::xy(3.0, 7.0),
+            ]],
+        );
+        assert!(geometry_contains_point(&poly, 1.0, 1.0));
+        assert!(!geometry_contains_point(&poly, 5.0, 5.0), "inside hole");
+        assert!(!geometry_contains_point(&poly, 15.0, 5.0), "outside");
+
+        let mp = Geometry::MultiPolygon(vec![
+            (
+                Ring::new(vec![
+                    Coord::xy(0.0, 0.0),
+                    Coord::xy(4.0, 0.0),
+                    Coord::xy(4.0, 4.0),
+                    Coord::xy(0.0, 4.0),
+                ]),
+                vec![Ring::new(vec![
+                    Coord::xy(1.0, 1.0),
+                    Coord::xy(3.0, 1.0),
+                    Coord::xy(3.0, 3.0),
+                    Coord::xy(1.0, 3.0),
+                ])],
+            ),
+            (
+                Ring::new(vec![
+                    Coord::xy(10.0, 0.0),
+                    Coord::xy(14.0, 0.0),
+                    Coord::xy(14.0, 4.0),
+                    Coord::xy(10.0, 4.0),
+                ]),
+                vec![],
+            ),
+        ]);
+        assert!(geometry_contains_point(&mp, 0.5, 0.5));
+        assert!(!geometry_contains_point(&mp, 2.0, 2.0), "first part hole");
+        assert!(geometry_contains_point(&mp, 12.0, 2.0), "second part");
+        assert!(!geometry_contains_point(&mp, 7.0, 2.0), "between parts");
     }
 }

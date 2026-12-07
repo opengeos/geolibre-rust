@@ -30,6 +30,9 @@ use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, L
 
 use crate::vector_common::{parse_optional_str, write_or_store_layer};
 
+/// Maximum uncompressed KML payload accepted from a KMZ archive (128 MiB).
+const MAX_KML_BYTES: u64 = 128 * 1024 * 1024;
+
 pub struct KmlToFeaturesTool;
 
 impl Tool for KmlToFeaturesTool {
@@ -180,9 +183,11 @@ fn read_kml_text(path: &str) -> Result<String, ToolError> {
             .map_err(|e| ToolError::Execution(format!("failed opening {path}: {e}")))?;
         let mut zip = zip::ZipArchive::new(file)
             .map_err(|e| ToolError::Execution(format!("failed reading KMZ archive: {e}")))?;
-        // The OGC KMZ convention is a root `doc.kml`; fall back to the first
-        // `.kml` entry otherwise.
-        let mut chosen: Option<usize> = None;
+        // The OGC KMZ convention is a root `doc.kml`; prefer exact root
+        // `doc.kml`, then a nested `*/doc.kml`, then the first `.kml` entry.
+        let mut root_doc: Option<usize> = None;
+        let mut nested_doc: Option<usize> = None;
+        let mut first_kml: Option<usize> = None;
         for i in 0..zip.len() {
             let name = zip
                 .by_index(i)
@@ -191,25 +196,42 @@ fn read_kml_text(path: &str) -> Result<String, ToolError> {
                 .map_err(|e| ToolError::Execution(format!("failed reading KMZ entry name: {e}")))?
                 .to_string();
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".kml") {
-                if lower == "doc.kml" || lower.ends_with("/doc.kml") {
-                    chosen = Some(i);
-                    break;
-                }
-                chosen.get_or_insert(i);
+            if lower == "doc.kml" {
+                root_doc = Some(i);
+                break;
+            } else if lower.ends_with("/doc.kml") {
+                nested_doc.get_or_insert(i);
+            } else if lower.ends_with(".kml") {
+                first_kml.get_or_insert(i);
             }
         }
-        let idx = chosen.ok_or_else(|| {
-            ToolError::Execution("KMZ archive contains no .kml entry".to_string())
-        })?;
-        let mut entry = zip
+        let idx = root_doc
+            .or(nested_doc)
+            .or(first_kml)
+            .ok_or_else(|| {
+                ToolError::Execution("KMZ archive contains no .kml entry".to_string())
+            })?;
+        let entry = zip
             .by_index(idx)
             .map_err(|e| ToolError::Execution(format!("failed reading KMZ entry: {e}")))?;
-        let mut text = String::new();
+        if entry.size() > MAX_KML_BYTES {
+            return Err(ToolError::Execution(format!(
+                "KMZ KML entry size ({} bytes) exceeds maximum allowed {MAX_KML_BYTES} bytes",
+                entry.size()
+            )));
+        }
+        let mut buf = Vec::new();
         entry
-            .read_to_string(&mut text)
-            .map_err(|e| ToolError::Execution(format!("failed decoding KML from KMZ: {e}")))?;
-        Ok(text)
+            .take(MAX_KML_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| ToolError::Execution(format!("failed reading KML from KMZ: {e}")))?;
+        if buf.len() as u64 > MAX_KML_BYTES {
+            return Err(ToolError::Execution(format!(
+                "KMZ KML entry exceeds maximum allowed {MAX_KML_BYTES} bytes"
+            )));
+        }
+        String::from_utf8(buf)
+            .map_err(|e| ToolError::Execution(format!("failed decoding KML from KMZ: {e}")))
     } else {
         std::fs::read_to_string(path)
             .map_err(|e| ToolError::Execution(format!("failed reading {path}: {e}")))
@@ -332,7 +354,9 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
                                 in_inner,
                             }) => {
                                 if *in_inner {
-                                    interiors.push(coords);
+                                    if coords.len() >= 3 {
+                                        interiors.push(coords);
+                                    }
                                 } else {
                                     *exterior = coords;
                                 }
@@ -386,7 +410,13 @@ fn parse_coords(s: &str) -> Vec<Coord> {
             let mut it = tok.split(',');
             let lon: f64 = it.next()?.trim().parse().ok()?;
             let lat: f64 = it.next()?.trim().parse().ok()?;
-            let alt = it.next().and_then(|a| a.trim().parse::<f64>().ok());
+            if !lon.is_finite() || !lat.is_finite() {
+                return None;
+            }
+            let alt = it
+                .next()
+                .and_then(|a| a.trim().parse::<f64>().ok())
+                .filter(|z| z.is_finite());
             Some(match alt {
                 Some(z) => Coord::xyz(lon, lat, z),
                 None => Coord::xy(lon, lat),
@@ -540,5 +570,82 @@ mod tests {
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({ "input": "" })).is_err());
         assert!(bad(json!({ "input": "/some/file.kml" })).is_ok());
+    }
+
+    #[test]
+    fn kmz_prefers_root_doc_kml_over_nested() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("kmz_root_pref_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nested_first.kmz");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sub/doc.kml", opts).unwrap();
+            zw.write_all(b"<kml><Document><Placemark><name>Nested</name><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>").unwrap();
+            zw.start_file("doc.kml", opts).unwrap();
+            zw.write_all(b"<kml><Document><Placemark><name>Root</name><Point><coordinates>3,4</coordinates></Point></Placemark></Document></kml>").unwrap();
+            zw.finish().unwrap();
+        }
+        let text = read_kml_text(path.to_str().unwrap()).unwrap();
+        let pms = parse_placemarks(&text).unwrap();
+        assert_eq!(pms.len(), 1);
+        assert_eq!(pms[0].name, "Root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kmz_rejects_oversized_entry() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("kmz_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oversized.kmz");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
+            zw.start_file("doc.kml", opts).unwrap();
+            // Write 128 MiB + 1024 bytes of spaces (compresses tightly).
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..128 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.write_all(&[b' '; 1024]).unwrap();
+            zw.finish().unwrap();
+        }
+        match read_kml_text(path.to_str().unwrap()) {
+            Err(err) => assert!(format!("{err}").contains("exceeds maximum"), "{err}"),
+            Ok(s) => panic!("expected oversized KMZ to fail, got {} bytes", s.len()),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_coords_rejects_non_finite_lon_lat_and_drops_non_finite_alt() {
+        let coords = parse_coords("NaN,40.0 inf,40.0 -74.0,NaN -74.0,40.0,inf -73.0,41.0,5.0");
+        assert_eq!(coords.len(), 2);
+        assert!((coords[0].x - (-74.0)).abs() < 1e-9);
+        assert!((coords[0].y - 40.0).abs() < 1e-9);
+        assert_eq!(coords[0].z, None);
+        assert_eq!(coords[1].z, Some(5.0));
+    }
+
+    #[test]
+    fn polygon_filters_degenerate_inner_holes() {
+        let kml = r#"<kml><Document><Placemark><name>P</name><Polygon>
+            <outerBoundaryIs><LinearRing><coordinates>0,0 4,0 4,4 0,4 0,0</coordinates></LinearRing></outerBoundaryIs>
+            <innerBoundaryIs><LinearRing><coordinates>1,1 2,2</coordinates></LinearRing></innerBoundaryIs>
+            <innerBoundaryIs><LinearRing><coordinates>1,1 2,1 2,2 1,2 1,1</coordinates></LinearRing></innerBoundaryIs>
+        </Polygon></Placemark></Document></kml>"#;
+        let pms = parse_placemarks(kml).unwrap();
+        assert_eq!(pms.len(), 1);
+        if let Geometry::Polygon { interiors, .. } = &pms[0].geoms[0] {
+            assert_eq!(interiors.len(), 1, "degenerate 2-vertex hole must be filtered");
+        } else {
+            panic!("expected Polygon");
+        }
     }
 }

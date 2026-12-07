@@ -231,16 +231,22 @@ fn adaptive_radius(
 /// coefficient vector ordered `[x², y², xy, x, y, 1, (x²y, xy², x²y²)]`. Returns
 /// `None` if the normal equations are singular.
 fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec<f64>> {
-    // Normalize local coordinates by their max extent so A^T A stays
-    // well-conditioned for both geographic (degree) and large projected cells.
-    let mut scale = 0.0_f64;
+    // Normalize each local coordinate axis by its own max extent so A^T A stays
+    // well-conditioned for geographic, large-cell, and strongly rectangular grids.
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
     for (&x, &y) in xs.iter().zip(ys.iter()) {
-        scale = scale.max(x.abs()).max(y.abs());
+        sx = sx.max(x.abs());
+        sy = sy.max(y.abs());
     }
-    if !(scale.is_finite() && scale > 0.0) {
-        scale = 1.0;
+    if !(sx.is_finite() && sx > 0.0) {
+        sx = 1.0;
     }
-    let inv_scale = 1.0 / scale;
+    if !(sy.is_finite() && sy > 0.0) {
+        sy = 1.0;
+    }
+    let inv_sx = 1.0 / sx;
+    let inv_sy = 1.0 / sy;
 
     let terms = |u: f64, v: f64| -> [f64; 9] {
         [
@@ -255,11 +261,11 @@ fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec
             u * u * v * v,
         ]
     };
-    // Normal equations A^T A c = A^T z in dimensionless (u, v) = (x/scale, y/scale).
+    // Normal equations A^T A c = A^T z in dimensionless (u, v) = (x/sx, y/sy).
     let mut ata = vec![vec![0.0_f64; n_terms]; n_terms];
     let mut atz = vec![0.0_f64; n_terms];
     for i in 0..zs.len() {
-        let t = terms(xs[i] * inv_scale, ys[i] * inv_scale);
+        let t = terms(xs[i] * inv_sx, ys[i] * inv_sy);
         for a in 0..n_terms {
             atz[a] += t[a] * zs[i];
             for b in 0..n_terms {
@@ -269,19 +275,18 @@ fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec
     }
     let mut coef = solve(ata, atz)?;
     // Rescale coefficients from (u, v) back to map-unit (x, y) coordinates.
-    let s2 = scale * scale;
-    coef[0] /= s2; // x^2
-    coef[1] /= s2; // y^2
-    coef[2] /= s2; // xy
-    coef[3] /= scale; // x
-    coef[4] /= scale; // y
+    let sx2 = sx * sx;
+    let sy2 = sy * sy;
+    coef[0] /= sx2; // x^2
+    coef[1] /= sy2; // y^2
+    coef[2] /= sx * sy; // xy
+    coef[3] /= sx; // x
+    coef[4] /= sy; // y
     // coef[5] is the constant term (1), unchanged.
     if n_terms > 6 {
-        let s3 = s2 * scale;
-        let s4 = s2 * s2;
-        coef[6] /= s3; // x^2 y
-        coef[7] /= s3; // x y^2
-        coef[8] /= s4; // x^2 y^2
+        coef[6] /= sx2 * sy; // x^2 y
+        coef[7] /= sx * sy2; // x y^2
+        coef[8] /= sx2 * sy2; // x^2 y^2
     }
     Some(coef)
 }
@@ -684,5 +689,24 @@ mod tests {
             got != NODATA_OUT && (got - expected).abs() < expected * 1e-3,
             "expected gaussian curvature ~{expected}, got {got}"
         );
+    }
+
+    #[test]
+    fn strongly_rectangular_biquadratic_preserves_slope() {
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut zs = Vec::new();
+        for dr in -1..=1 {
+            for dc in -1..=1 {
+                let x = dc as f64 * 1000.0;
+                let y = -dr as f64 * 1.0;
+                xs.push(x);
+                ys.push(y);
+                zs.push(x);
+            }
+        }
+        let coef = fit_surface(&xs, &ys, &zs, 9).expect("rectangular biquadratic fit must succeed");
+        let slope_deg = (coef[3].hypot(coef[4])).atan().to_degrees();
+        assert!((slope_deg - 45.0).abs() < 1e-6, "got {slope_deg}");
     }
 }

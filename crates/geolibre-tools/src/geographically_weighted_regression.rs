@@ -818,19 +818,19 @@ mod tests {
         }
         let data = Data { locs, xs, ys, p: 2 };
         // Very small Gaussian bandwidth forces trace_s close to n (> n - 2).
-        if let Some(fit) = gwr_fit(&data, 2.0, Kernel::Gaussian, false) {
-            assert!(
-                fit.trace_s < data.ys.len() as f64 - 2.0 || fit.aicc.is_infinite(),
-                "when trace_s ({}) >= n - 2, aicc must be +inf, got {}",
-                fit.trace_s,
-                fit.aicc
-            );
-            assert!(
-                !fit.aicc.is_finite() || fit.aicc > -1e6,
-                "aicc blew up negatively: {}",
-                fit.aicc
-            );
-        }
+        let fit = gwr_fit(&data, 2.0, Kernel::Gaussian, false)
+            .expect("small bandwidth fit should succeed to exercise AICc guard");
+        assert!(
+            fit.trace_s >= data.ys.len() as f64 - 2.0,
+            "expected trace_s >= n - 2, got {}",
+            fit.trace_s
+        );
+        assert_eq!(
+            fit.aicc,
+            f64::INFINITY,
+            "when trace_s ({}) >= n - 2, aicc must be +inf",
+            fit.trace_s
+        );
     }
 
     /// Fixed-bandwidth selection on coincident points (diag == 0) returns an

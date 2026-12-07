@@ -110,19 +110,20 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         ));
     }
     let band_1based = band_raw.max(1.0) as usize;
-    let number_zones = parse_optional_number(args, "number_zones")?.unwrap_or(10.0);
-    if !number_zones.is_finite()
-        || number_zones < 2.0
-        || number_zones > MAX_ZONES as f64
-        || number_zones.fract() != 0.0
-    {
-        return Err(ToolError::Validation(format!(
-            "parameter 'number_zones' must be an integer in 2..={MAX_ZONES}"
-        )));
-    }
     let slice_type = match args.get("slice_type").and_then(Value::as_str) {
         Some(s) => SliceType::parse(s)?,
         None => SliceType::EqualInterval,
+    };
+    let number_zones = if matches!(slice_type, SliceType::StdDev) {
+        10usize
+    } else {
+        let nz = parse_optional_number(args, "number_zones")?.unwrap_or(10.0);
+        if !nz.is_finite() || nz < 2.0 || nz > MAX_ZONES as f64 || nz.fract() != 0.0 {
+            return Err(ToolError::Validation(format!(
+                "parameter 'number_zones' must be an integer in 2..={MAX_ZONES}"
+            )));
+        }
+        nz as usize
     };
     let base_raw = parse_optional_number(args, "base_output_zone")?.unwrap_or(1.0);
     if !base_raw.is_finite() {
@@ -139,7 +140,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     }
     Ok(Params {
         band: (band_1based - 1) as isize,
-        number_zones: number_zones as usize,
+        number_zones,
         slice_type,
         base_output_zone,
         class_interval_size,
@@ -203,24 +204,36 @@ fn geometric_breaks(min: f64, max: f64, k: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Standard-deviation breaks at `mean ± m·(σ·iv)` for integer `m`, strictly
-/// inside `(min, max)`. `number_zones` is ignored; the count follows the spread.
-fn stddev_breaks(min: f64, max: f64, mean: f64, std: f64, iv: f64) -> Vec<f64> {
+/// Standard-deviation breaks with explicit resource-limit checking so tiny
+/// intervals return an error rather than silently truncating zones.
+fn stddev_breaks_checked(
+    min: f64,
+    max: f64,
+    mean: f64,
+    std: f64,
+    iv: f64,
+) -> Result<Vec<f64>, ToolError> {
     let range = max - min;
-    if !(std.is_finite()
-        && std > 0.0
-        && iv.is_finite()
-        && iv > 0.0
-        && range.is_finite()
-        && range > 0.0)
-    {
-        return Vec::new();
+    if !(std.is_finite() && std > 0.0 && range.is_finite() && range > 0.0) {
+        return Ok(Vec::new());
+    }
+    if !(iv.is_finite() && iv > 0.0) {
+        return Err(ToolError::Validation(
+            "parameter 'class_interval_size' must be a finite number > 0".to_string(),
+        ));
     }
     let width = std * iv;
-    if !(width.is_finite() && width > range * 1e-6) {
-        return Vec::new();
+    let steps = if width.is_finite() && width > 0.0 {
+        range / width
+    } else {
+        f64::INFINITY
+    };
+    if !steps.is_finite() || steps > MAX_ZONES as f64 {
+        return Err(ToolError::Validation(format!(
+            "class_interval_size {iv} is too small for the raster spread (exceeds maximum of {MAX_ZONES} zones)"
+        )));
     }
-    let m_max = ((range / width).ceil() as usize).min(MAX_ZONES);
+    let m_max = steps.ceil() as usize;
     let mut breaks = Vec::new();
     // m = 0 places a break at the mean; expand outward until outside the range.
     for m in 0..=m_max {
@@ -242,7 +255,13 @@ fn stddev_breaks(min: f64, max: f64, mean: f64, std: f64, iv: f64) -> Vec<f64> {
         }
     }
     breaks.sort_by(f64::total_cmp);
-    dedup_monotonic(breaks)
+    Ok(dedup_monotonic(breaks))
+}
+
+/// Standard-deviation breaks at `mean ± m·(σ·iv)` for integer `m`, strictly
+/// inside `(min, max)`. `number_zones` is ignored; the count follows the spread.
+fn stddev_breaks(min: f64, max: f64, mean: f64, std: f64, iv: f64) -> Vec<f64> {
+    stddev_breaks_checked(min, max, mean, std, iv).unwrap_or_default()
 }
 
 /// Mean and population standard deviation of the values.
@@ -452,12 +471,23 @@ impl Tool for SliceRasterTool {
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
         ctx.progress.info("computing class breaks");
-        let breaks = compute_breaks(
-            &sorted,
-            params.number_zones,
-            params.slice_type,
-            params.class_interval_size,
-        );
+        let breaks = if matches!(params.slice_type, SliceType::StdDev) {
+            let min = sorted[0];
+            let max = sorted[sorted.len() - 1];
+            if max <= min {
+                Vec::new()
+            } else {
+                let (mean, std) = mean_std(&sorted);
+                stddev_breaks_checked(min, max, mean, std, params.class_interval_size)?
+            }
+        } else {
+            compute_breaks(
+                &sorted,
+                params.number_zones,
+                params.slice_type,
+                params.class_interval_size,
+            )
+        };
 
         ctx.progress.info("assigning zones");
         let mut zone_data = vec![OUT_NODATA; cells.len()];
@@ -705,5 +735,19 @@ mod tests {
         let s = sorted(&[0.0, 25.0, 50.0, 75.0, 100.0]);
         assert!(compute_breaks(&s, 10, SliceType::StdDev, f64::NAN).is_empty());
         assert!(compute_breaks(&s, 10, SliceType::StdDev, 1e-300).is_empty());
+        let (mean, std) = mean_std(&s);
+        assert!(stddev_breaks_checked(0.0, 100.0, mean, std, 1e-5).is_err());
+        assert!(stddev_breaks_checked(0.0, 100.0, mean, std, 1e-300).is_err());
+        // std_dev ignores oversized number_zones during validation.
+        assert!(SliceRasterTool
+            .validate(
+                &serde_json::from_value(json!({
+                    "input": "x",
+                    "slice_type": "std_dev",
+                    "number_zones": 100000
+                }))
+                .unwrap()
+            )
+            .is_ok());
     }
 }

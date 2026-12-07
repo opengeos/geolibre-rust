@@ -10,6 +10,8 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
+use crate::common::is_nodata;
+
 /// 8-connectivity offsets used by the flood.
 const DX: [isize; 8] = [1, 1, 1, 0, -1, -1, -1, 0];
 const DY: [isize; 8] = [-1, 0, 1, 1, 1, 0, -1, -1];
@@ -86,7 +88,7 @@ pub fn fill_depressions_wang_and_liu(
                 continue;
             }
             let zin = input[ni];
-            if zin == nodata {
+            if is_nodata(zin, nodata) {
                 out[ni] = nodata;
                 queue.push_back((rn, cn));
             } else {
@@ -111,7 +113,7 @@ pub fn fill_depressions_wang_and_liu(
                 continue;
             }
             let mut zn = input[ni];
-            if zn != nodata {
+            if !is_nodata(zn, nodata) {
                 if zn < z + small {
                     zn = z + small;
                 }
@@ -166,5 +168,35 @@ mod tests {
         let input = vec![4.0, 3.0, 2.0, 1.0];
         let out = fill_depressions_wang_and_liu(&input, rows, cols, nodata, 0.0);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn preserves_nan_nodata_and_drains_into_nan_bay() {
+        // 5x5 bowl with a NaN channel cutting from the border to the rim:
+        // NaN cells must act as no-data outlets just like -9999.0.
+        let rows = 5;
+        let cols = 5;
+        let nodata = f64::NAN;
+        #[rustfmt::skip]
+        let input = vec![
+            10.0, 10.0, nodata, 10.0, 10.0,
+            10.0,  8.0, nodata,  8.0, 10.0,
+            10.0,  8.0,    2.0,  8.0, 10.0,
+            10.0,  8.0,    8.0,  8.0, 10.0,
+            10.0, 10.0,   10.0, 10.0, 10.0,
+        ];
+        let out = fill_depressions_wang_and_liu(&input, rows, cols, nodata, 0.0);
+        // NaN cells stay NaN.
+        assert!(out[2].is_nan());
+        assert!(out[cols + 2].is_nan());
+        // The pit at (2, 2) touches the NaN outlet at (1, 2), so it drains
+        // directly out and stays at elevation 2.0 (not raised to 8.0 or 10.0).
+        assert_eq!(out[2 * cols + 2], 2.0);
+        // All non-nodata cells remain finite.
+        for (i, (&src, &dst)) in input.iter().zip(out.iter()).enumerate() {
+            if !src.is_nan() {
+                assert!(dst.is_finite(), "cell {i} became non-finite: {dst}");
+            }
+        }
     }
 }

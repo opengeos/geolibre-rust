@@ -231,24 +231,35 @@ fn adaptive_radius(
 /// coefficient vector ordered `[x², y², xy, x, y, 1, (x²y, xy², x²y²)]`. Returns
 /// `None` if the normal equations are singular.
 fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec<f64>> {
-    let terms = |x: f64, y: f64| -> [f64; 9] {
+    // Normalize local coordinates by their max extent so A^T A stays
+    // well-conditioned for both geographic (degree) and large projected cells.
+    let mut scale = 0.0_f64;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        scale = scale.max(x.abs()).max(y.abs());
+    }
+    if !(scale.is_finite() && scale > 0.0) {
+        scale = 1.0;
+    }
+    let inv_scale = 1.0 / scale;
+
+    let terms = |u: f64, v: f64| -> [f64; 9] {
         [
-            x * x,
-            y * y,
-            x * y,
-            x,
-            y,
+            u * u,
+            v * v,
+            u * v,
+            u,
+            v,
             1.0,
-            x * x * y,
-            x * y * y,
-            x * x * y * y,
+            u * u * v,
+            u * v * v,
+            u * u * v * v,
         ]
     };
-    // Normal equations A^T A c = A^T z.
+    // Normal equations A^T A c = A^T z in dimensionless (u, v) = (x/scale, y/scale).
     let mut ata = vec![vec![0.0_f64; n_terms]; n_terms];
     let mut atz = vec![0.0_f64; n_terms];
     for i in 0..zs.len() {
-        let t = terms(xs[i], ys[i]);
+        let t = terms(xs[i] * inv_scale, ys[i] * inv_scale);
         for a in 0..n_terms {
             atz[a] += t[a] * zs[i];
             for b in 0..n_terms {
@@ -256,7 +267,23 @@ fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec
             }
         }
     }
-    solve(ata, atz)
+    let mut coef = solve(ata, atz)?;
+    // Rescale coefficients from (u, v) back to map-unit (x, y) coordinates.
+    let s2 = scale * scale;
+    coef[0] /= s2; // x^2
+    coef[1] /= s2; // y^2
+    coef[2] /= s2; // xy
+    coef[3] /= scale; // x
+    coef[4] /= scale; // y
+    // coef[5] is the constant term (1), unchanged.
+    if n_terms > 6 {
+        let s3 = s2 * scale;
+        let s4 = s2 * s2;
+        coef[6] /= s3; // x^2 y
+        coef[7] /= s3; // x y^2
+        coef[8] /= s4; // x^2 y^2
+    }
+    Some(coef)
 }
 
 /// Gaussian elimination with partial pivoting for a small dense system.
@@ -604,6 +631,58 @@ mod tests {
         assert!(bad(json!({ "input": "x.tif", "fit": "cubic" })).is_err());
         assert!(
             bad(json!({ "input": "x.tif", "parameter": "aspect", "fit": "biquadratic" })).is_ok()
+        );
+    }
+
+    /// Geographic EPSG:4326 DEM (cell_size = 0.000277 deg, ~1 arc-second SRTM):
+    /// without coordinate normalization, x^4 ~ 6e-15 drops below the pivot
+    /// threshold and every cell becomes nodata.
+    #[test]
+    fn geographic_epsg4326_cell_size_produces_valid_slope() {
+        let cell = 0.000277;
+        // z = x => dz/dx = 1 => slope = 45 degrees.
+        let mut vals = vec![0.0; 25];
+        for r in 0..5 {
+            for c in 0..5 {
+                vals[r * 5 + c] = c as f64 * cell;
+            }
+        }
+        let r = run(json!({
+            "input": raster_path(5, 5, cell, &vals),
+            "parameter": "slope",
+            "fit": "quadratic"
+        }));
+        let slope = r.get(0, 2, 2);
+        assert!(
+            (slope - 45.0).abs() < 1e-3,
+            "expected ~45 deg on EPSG:4326 cell size {cell}, got {slope}"
+        );
+    }
+
+    /// Large-cell projected DEM (cell_size = 1000 m) with biquadratic fit:
+    /// without normalization, (x^2 y^2)^2 ~ 1e24 destroys conditioning.
+    #[test]
+    fn large_cell_projected_biquadratic_preserves_curvature() {
+        let cell = 1000.0;
+        let k = 1e-6; // z = k * (x^2 + y^2) => fxx = fyy = 2k, gaussian K = 4k^2 = 4e-12
+        let mut vals = vec![0.0; 25];
+        for r in 0..5 {
+            for c in 0..5 {
+                let x = (c as f64 - 2.0) * cell;
+                let y = (2.0 - r as f64) * cell;
+                vals[r * 5 + c] = k * (x * x + y * y);
+            }
+        }
+        let r = run(json!({
+            "input": raster_path(5, 5, cell, &vals),
+            "parameter": "gaussian_curvature",
+            "fit": "biquadratic"
+        }));
+        let expected = 4.0 * k * k;
+        let got = r.get(0, 2, 2);
+        assert!(
+            got != NODATA_OUT && (got - expected).abs() < expected * 1e-3,
+            "expected gaussian curvature ~{expected}, got {got}"
         );
     }
 }

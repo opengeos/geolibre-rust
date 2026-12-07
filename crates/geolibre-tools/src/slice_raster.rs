@@ -34,6 +34,9 @@ use crate::common::{
 const OUT_NODATA: f64 = -9999.0;
 /// Histogram resolution for the Fisher–Jenks dynamic program.
 const JENKS_BINS: usize = 256;
+/// Upper bound on `number_zones` and std-dev break steps to prevent runaway
+/// allocation or unbounded iteration.
+const MAX_ZONES: usize = 65_536;
 
 /// Classification method for [`SliceRasterTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,22 +103,38 @@ fn parse_optional_number(args: &ToolArgs, key: &str) -> Result<Option<f64>, Tool
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let band_1based = parse_optional_number(args, "band")?.unwrap_or(1.0).max(1.0) as usize;
-    let number_zones = parse_optional_number(args, "number_zones")?.unwrap_or(10.0);
-    if number_zones < 2.0 || number_zones.fract() != 0.0 {
+    let band_raw = parse_optional_number(args, "band")?.unwrap_or(1.0);
+    if !band_raw.is_finite() {
         return Err(ToolError::Validation(
-            "parameter 'number_zones' must be an integer >= 2".to_string(),
+            "parameter 'band' must be a finite integer >= 1".to_string(),
         ));
+    }
+    let band_1based = band_raw.max(1.0) as usize;
+    let number_zones = parse_optional_number(args, "number_zones")?.unwrap_or(10.0);
+    if !number_zones.is_finite()
+        || number_zones < 2.0
+        || number_zones > MAX_ZONES as f64
+        || number_zones.fract() != 0.0
+    {
+        return Err(ToolError::Validation(format!(
+            "parameter 'number_zones' must be an integer in 2..={MAX_ZONES}"
+        )));
     }
     let slice_type = match args.get("slice_type").and_then(Value::as_str) {
         Some(s) => SliceType::parse(s)?,
         None => SliceType::EqualInterval,
     };
-    let base_output_zone = parse_optional_number(args, "base_output_zone")?.unwrap_or(1.0) as i64;
-    let class_interval_size = parse_optional_number(args, "class_interval_size")?.unwrap_or(1.0);
-    if class_interval_size <= 0.0 {
+    let base_raw = parse_optional_number(args, "base_output_zone")?.unwrap_or(1.0);
+    if !base_raw.is_finite() {
         return Err(ToolError::Validation(
-            "parameter 'class_interval_size' must be > 0".to_string(),
+            "parameter 'base_output_zone' must be a finite integer".to_string(),
+        ));
+    }
+    let base_output_zone = base_raw as i64;
+    let class_interval_size = parse_optional_number(args, "class_interval_size")?.unwrap_or(1.0);
+    if !class_interval_size.is_finite() || class_interval_size <= 0.0 {
+        return Err(ToolError::Validation(
+            "parameter 'class_interval_size' must be a finite number > 0".to_string(),
         ));
     }
     Ok(Params {
@@ -187,13 +206,24 @@ fn geometric_breaks(min: f64, max: f64, k: usize) -> Vec<f64> {
 /// Standard-deviation breaks at `mean ± m·(σ·iv)` for integer `m`, strictly
 /// inside `(min, max)`. `number_zones` is ignored; the count follows the spread.
 fn stddev_breaks(min: f64, max: f64, mean: f64, std: f64, iv: f64) -> Vec<f64> {
-    if std <= 0.0 {
+    let range = max - min;
+    if !(std.is_finite()
+        && std > 0.0
+        && iv.is_finite()
+        && iv > 0.0
+        && range.is_finite()
+        && range > 0.0)
+    {
         return Vec::new();
     }
     let width = std * iv;
+    if !(width.is_finite() && width > range * 1e-6) {
+        return Vec::new();
+    }
+    let m_max = ((range / width).ceil() as usize).min(MAX_ZONES);
     let mut breaks = Vec::new();
     // m = 0 places a break at the mean; expand outward until outside the range.
-    for m in 0.. {
+    for m in 0..=m_max {
         let v = mean + m as f64 * width;
         if v >= max {
             break;
@@ -202,7 +232,7 @@ fn stddev_breaks(min: f64, max: f64, mean: f64, std: f64, iv: f64) -> Vec<f64> {
             breaks.push(v);
         }
     }
-    for m in 1.. {
+    for m in 1..=m_max {
         let v = mean - m as f64 * width;
         if v <= min {
             break;
@@ -211,7 +241,7 @@ fn stddev_breaks(min: f64, max: f64, mean: f64, std: f64, iv: f64) -> Vec<f64> {
             breaks.push(v);
         }
     }
-    breaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    breaks.sort_by(f64::total_cmp);
     dedup_monotonic(breaks)
 }
 
@@ -640,5 +670,40 @@ mod tests {
         assert!(SliceRasterTool
             .validate(&serde_json::from_value(json!({"input": "x", "number_zones": "8"})).unwrap())
             .is_ok());
+    }
+
+    #[test]
+    fn rejects_non_finite_and_excessive_parameters() {
+        // NaN / Inf class_interval_size
+        assert!(SliceRasterTool
+            .validate(
+                &serde_json::from_value(json!({"input": "x", "class_interval_size": "NaN"}))
+                    .unwrap()
+            )
+            .is_err());
+        assert!(SliceRasterTool
+            .validate(
+                &serde_json::from_value(json!({"input": "x", "class_interval_size": "inf"}))
+                    .unwrap()
+            )
+            .is_err());
+        // Out-of-range number_zones (> 65536) and NaN
+        assert!(SliceRasterTool
+            .validate(
+                &serde_json::from_value(json!({"input": "x", "number_zones": 100000})).unwrap()
+            )
+            .is_err());
+        assert!(SliceRasterTool
+            .validate(
+                &serde_json::from_value(json!({"input": "x", "number_zones": "NaN"})).unwrap()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn stddev_breaks_terminates_on_nan_and_tiny_interval() {
+        let s = sorted(&[0.0, 25.0, 50.0, 75.0, 100.0]);
+        assert!(compute_breaks(&s, 10, SliceType::StdDev, f64::NAN).is_empty());
+        assert!(compute_breaks(&s, 10, SliceType::StdDev, 1e-300).is_empty());
     }
 }

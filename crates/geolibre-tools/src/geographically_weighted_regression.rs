@@ -275,13 +275,15 @@ struct Fit {
 #[allow(clippy::needless_range_loop)]
 fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Option<Fit> {
     let n = data.ys.len();
+    if n == 0 {
+        return None;
+    }
     let p = data.p;
     let mut coefs = vec![vec![f64::NAN; p]; n];
     let mut predicted = vec![f64::NAN; n];
     let mut residual = vec![0.0; n];
     let mut local_r2 = vec![0.0; n];
     let mut trace_s = 0.0;
-    let mut solved = 0usize;
 
     // Precompute distances lazily per point (O(n) each).
     for i in 0..n {
@@ -326,13 +328,9 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
             swy2 += w * yj * yj;
         }
 
-        let Some(beta) = solve(&a, &rhs) else {
-            continue;
-        };
+        let beta = solve(&a, &rhs)?;
         // Hat diagonal S_ii = x_iᵀ A⁻¹ x_i (self-weight is k(0)=1).
-        let Some(z) = solve(&a, &data.xs[i]) else {
-            continue;
-        };
+        let z = solve(&a, &data.xs[i])?;
         let s_ii: f64 = (0..p).map(|c| data.xs[i][c] * z[c]).sum();
 
         let yhat_i: f64 = (0..p).map(|c| data.xs[i][c] * beta[c]).sum();
@@ -340,7 +338,6 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
         residual[i] = data.ys[i] - yhat_i;
         coefs[i] = beta.clone();
         trace_s += s_ii;
-        solved += 1;
 
         // Local weighted R².
         if sw > 0.0 {
@@ -363,10 +360,6 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
         }
     }
 
-    if solved == 0 {
-        return None;
-    }
-
     // Global diagnostics.
     let ybar = data.ys.iter().sum::<f64>() / n as f64;
     let tss: f64 = data.ys.iter().map(|y| (y - ybar).powi(2)).sum();
@@ -375,9 +368,14 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
     let nf = n as f64;
     // GWR AICc (Fotheringham et al.): σ̂ = sqrt(RSS/n).
     let sigma = (rss / nf).sqrt().max(f64::MIN_POSITIVE);
-    let aicc = 2.0 * nf * sigma.ln()
-        + nf * (2.0 * std::f64::consts::PI).ln()
-        + nf * (nf + trace_s) / (nf - 2.0 - trace_s);
+    let denom = nf - 2.0 - trace_s;
+    let aicc = if denom > 0.0 {
+        2.0 * nf * sigma.ln()
+            + nf * (2.0 * std::f64::consts::PI).ln()
+            + nf * (nf + trace_s) / denom
+    } else {
+        f64::INFINITY
+    };
     let adj_r2 = if nf - trace_s - 1.0 > 0.0 {
         1.0 - (1.0 - r2) * (nf - 1.0) / (nf - trace_s - 1.0)
     } else {
@@ -424,7 +422,13 @@ fn optimize_bandwidth(data: &Data, kernel: Kernel, adaptive: bool) -> Result<f64
             maxy = maxy.max(y);
         }
         let diag = ((maxx - minx).powi(2) + (maxy - miny).powi(2)).sqrt();
-        let lo = diag / (n as f64).sqrt() * 0.5;
+        if !(diag.is_finite() && diag > 0.0) {
+            return Err(ToolError::Execution(
+                "cannot select fixed bandwidth when all observations share the same location"
+                    .to_string(),
+            ));
+        }
+        let lo = (diag / (n as f64).sqrt() * 0.5).max(f64::MIN_POSITIVE);
         let hi = diag;
         (0..=18).map(|s| lo + (hi - lo) * s as f64 / 18.0).collect()
     };
@@ -462,7 +466,7 @@ fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
                 piv = r;
             }
         }
-        if best < 1e-12 {
+        if !best.is_finite() || best < 1e-12 {
             return None;
         }
         a.swap(col, piv);
@@ -768,5 +772,75 @@ mod tests {
         .is_err());
         assert!(bad(json!({ "input": "p.geojson", "y_field": "yv", "x_fields": "x1", "bandwidth_type": "adaptive", "bandwidth": 5.5 })).is_err());
         assert!(bad(json!({ "input": "p.geojson", "y_field": "yv", "x_fields": "x1" })).is_ok());
+    }
+
+    /// A bandwidth that leaves even a single observation with a singular local
+    /// system must return `None` rather than silently leaving residual=0 and s_ii=0.
+    #[test]
+    fn gwr_fit_returns_none_when_any_local_system_is_singular() {
+        let mut locs = Vec::new();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for i in 0..10 {
+            let px = i as f64;
+            let x1 = (i as f64 * 0.7).sin() * 2.0;
+            locs.push((px, 0.0));
+            xs.push(vec![1.0, x1]);
+            ys.push(2.0 + 3.0 * x1);
+        }
+        // One isolated point far from the rest: with bisquare fixed bandwidth 3.0,
+        // it has only itself in support, so its 2x2 local matrix is rank 1.
+        locs.push((1000.0, 1000.0));
+        xs.push(vec![1.0, 1.0]);
+        ys.push(5.0);
+        let data = Data { locs, xs, ys, p: 2 };
+        assert!(
+            gwr_fit(&data, 3.0, Kernel::Bisquare, false).is_none(),
+            "gwr_fit must return None when any observation has a singular local fit"
+        );
+    }
+
+    /// When effective parameters trace_s >= n - 2 (e.g. tiny fixed bandwidth),
+    /// AICc denominator (n - 2 - trace_s) <= 0 must yield +infinity, not a huge
+    /// negative number that beats valid bandwidths.
+    #[test]
+    fn gwr_fit_guards_non_positive_aicc_denominator() {
+        let mut locs = Vec::new();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for i in 0..8 {
+            let px = (i % 4) as f64 * 10.0;
+            let py = (i / 4) as f64 * 10.0;
+            let x1 = (i as f64 * 1.1).sin() * 3.0 + px * 0.1;
+            locs.push((px, py));
+            xs.push(vec![1.0, x1]);
+            ys.push(1.0 + 2.0 * x1 + (i as f64 * 0.5).cos());
+        }
+        let data = Data { locs, xs, ys, p: 2 };
+        // Very small Gaussian bandwidth forces trace_s close to n (> n - 2).
+        if let Some(fit) = gwr_fit(&data, 2.0, Kernel::Gaussian, false) {
+            assert!(
+                fit.trace_s < data.ys.len() as f64 - 2.0 || fit.aicc.is_infinite(),
+                "when trace_s ({}) >= n - 2, aicc must be +inf, got {}",
+                fit.trace_s,
+                fit.aicc
+            );
+            assert!(
+                !fit.aicc.is_finite() || fit.aicc > -1e6,
+                "aicc blew up negatively: {}",
+                fit.aicc
+            );
+        }
+    }
+
+    /// Fixed-bandwidth selection on coincident points (diag == 0) returns an
+    /// execution error cleanly.
+    #[test]
+    fn optimize_bandwidth_rejects_zero_extent_for_fixed() {
+        let locs = vec![(5.0, 5.0); 10];
+        let xs: Vec<Vec<f64>> = (0..10).map(|i| vec![1.0, i as f64]).collect();
+        let ys: Vec<f64> = (0..10).map(|i| 1.0 + 2.0 * i as f64).collect();
+        let data = Data { locs, xs, ys, p: 2 };
+        assert!(optimize_bandwidth(&data, Kernel::Gaussian, false).is_err());
     }
 }

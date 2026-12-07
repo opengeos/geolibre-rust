@@ -275,6 +275,14 @@ impl Extractor {
             }
         }
 
+        let num_tile_contents = new_offsets.len() as u64;
+        // Release fetched ranges and temporary tables before `assemble`
+        // allocates the final output buffer, cutting peak memory.
+        self.data.clear();
+        self.data.shrink_to_fit();
+        drop(new_offsets);
+        drop(selected);
+
         let metadata_raw = self.metadata_raw.expect("done implies metadata");
         let metadata = if metadata_raw.is_empty() {
             b"{}".to_vec()
@@ -306,7 +314,7 @@ impl Extractor {
             center_lon: (bounds.min_lon + bounds.max_lon) / 2.0,
             center_lat: (bounds.min_lat + bounds.max_lat) / 2.0,
             num_addressed_tiles: entries.iter().map(|e| e.run_length as u64).sum(),
-            num_tile_contents: new_offsets.len() as u64,
+            num_tile_contents,
         };
         assemble(&entries, &out_data, &metadata, &params)
     }

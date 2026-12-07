@@ -167,14 +167,15 @@ impl Tool for ZonalGeometryTool {
                     max_dt: 0.0,
                 });
                 e.n += 1;
-                // Cell-center coordinates (raster y increases downward -> flip).
-                let cx = zr.x_min + (c as f64 + 0.5) * cell_x;
-                let cy = zr.y_min + (rows as f64 - 1.0 - r as f64 + 0.5) * cell_y;
-                e.sx += cx;
-                e.sy += cy;
-                e.sxx += cx * cx;
-                e.syy += cy * cy;
-                e.sxy += cx * cy;
+                // Shift cell-center coordinates by (x_min, y_min) before accumulating
+                // second moments to avoid catastrophic cancellation on projected CRS origins.
+                let dx = (c as f64 + 0.5) * cell_x;
+                let dy = (rows as f64 - 1.0 - r as f64 + 0.5) * cell_y;
+                e.sx += dx;
+                e.sy += dy;
+                e.sxx += dx * dx;
+                e.syy += dy * dy;
+                e.sxy += dx * dy;
                 let d = dt[r * cols + c];
                 if d.is_finite() && d > e.max_dt {
                     e.max_dt = d;
@@ -265,8 +266,8 @@ impl Tool for ZonalGeometryTool {
                 area,
                 perimeter,
                 thickness,
-                centroid_x: mx,
-                centroid_y: my,
+                centroid_x: zr.x_min + mx,
+                centroid_y: zr.y_min + my,
                 major_axis,
                 minor_axis,
                 orientation,
@@ -635,5 +636,87 @@ mod tests {
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({ "zones": "z.tif", "measure": "bogus" })).is_err());
         assert!(bad(json!({ "zones": "z.tif", "measure": "thickness" })).is_ok());
+    }
+
+    /// Projected UTM / Web Mercator origins (millions of meters) must not lose
+    /// ellipse precision to catastrophic cancellation in E[x^2] - E[x]^2.
+    #[test]
+    fn utm_origin_matches_zero_origin_ellipse_measures() {
+        let make_shifted = |x_min: f64, y_min: f64, cell: f64| -> String {
+            let (cols, rows) = (5, 3);
+            let mut data = vec![2.0; rows * cols];
+            for c in 0..cols {
+                data[cols + c] = 1.0; // 1x5 horizontal bar
+            }
+            let mut r = Raster::new(RasterConfig {
+                cols,
+                rows,
+                bands: 1,
+                x_min,
+                y_min,
+                cell_size: cell,
+                cell_size_y: Some(cell),
+                nodata: -9999.0,
+                data_type: DataType::F32,
+                crs: CrsInfo {
+                    epsg: Some(32610),
+                    wkt: None,
+                    proj4: None,
+                },
+                metadata: Vec::new(),
+            });
+            for row in 0..rows {
+                for col in 0..cols {
+                    r.set(0, row as isize, col as isize, data[row * cols + col])
+                        .unwrap();
+                }
+            }
+            let id = wbraster::memory_store::put_raster(r);
+            wbraster::memory_store::make_raster_memory_path(&id)
+        };
+
+        let cell = 0.05;
+        let x_off = 500_000.0;
+        let y_off = 4_500_000.0;
+        let base = run(json!({ "zones": make_shifted(0.0, 0.0, cell), "as_table": true }));
+        let shifted = run(json!({ "zones": make_shifted(x_off, y_off, cell), "as_table": true }));
+
+        let z_base = base.outputs["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|z| z["zone"] == json!(1))
+            .unwrap();
+        let z_shift = shifted.outputs["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|z| z["zone"] == json!(1))
+            .unwrap();
+
+        assert!(
+            (z_shift["centroid_x"].as_f64().unwrap() - (z_base["centroid_x"].as_f64().unwrap() + x_off)).abs() < 1e-6
+        );
+        assert!(
+            (z_shift["centroid_y"].as_f64().unwrap() - (z_base["centroid_y"].as_f64().unwrap() + y_off)).abs() < 1e-6
+        );
+        assert!(
+            (z_shift["major_axis"].as_f64().unwrap() - z_base["major_axis"].as_f64().unwrap()).abs() < 1e-9,
+            "major_axis mismatch: shifted={} base={}",
+            z_shift["major_axis"],
+            z_base["major_axis"]
+        );
+        assert!(
+            (z_shift["minor_axis"].as_f64().unwrap() - z_base["minor_axis"].as_f64().unwrap()).abs() < 1e-9,
+            "minor_axis mismatch: shifted={} base={}",
+            z_shift["minor_axis"],
+            z_base["minor_axis"]
+        );
+        assert!(
+            (z_shift["orientation"].as_f64().unwrap() - z_base["orientation"].as_f64().unwrap()).abs() < 1e-9,
+            "orientation mismatch: shifted={} base={}",
+            z_shift["orientation"],
+            z_base["orientation"]
+        );
     }
 }

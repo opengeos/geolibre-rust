@@ -12,6 +12,8 @@
 
 use std::collections::BTreeMap;
 
+use rstar::primitives::GeomWithData;
+use rstar::RTree;
 use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
 use wbvector::{Geometry, Layer};
@@ -154,22 +156,26 @@ pub fn aggregate(pts: &[Pt], mode: Aggregation, cell: f64) -> Vec<Pt> {
     match mode {
         Aggregation::Snap => {
             // Merge points sharing a snap cell; weighted point at their mean.
-            let mut acc: BTreeMap<(i64, i64), (f64, f64, f64)> = BTreeMap::new();
+            let mut acc: BTreeMap<(i64, i64), (f64, f64, f64, usize)> = BTreeMap::new();
             for p in pts {
                 let key = (
                     ((p.x - xmin) / cell).floor() as i64,
                     ((p.y - ymin) / cell).floor() as i64,
                 );
-                let e = acc.entry(key).or_insert((0.0, 0.0, 0.0));
+                let e = acc.entry(key).or_insert((0.0, 0.0, 0.0, 0));
                 e.0 += p.x;
                 e.1 += p.y;
                 e.2 += p.val;
+                e.3 += 1;
             }
             acc.values()
-                .map(|(sx, sy, w)| Pt {
-                    x: sx / w.max(1.0),
-                    y: sy / w.max(1.0),
-                    val: *w,
+                .map(|&(sx, sy, sum_val, count)| {
+                    let n = count as f64;
+                    Pt {
+                        x: sx / n,
+                        y: sy / n,
+                        val: sum_val,
+                    }
                 })
                 .collect()
         }
@@ -239,6 +245,18 @@ pub fn min_neighbor_distance(pts: &[Pt]) -> f64 {
     maxnn.sqrt()
 }
 
+type IndexedPt = GeomWithData<[f64; 2], usize>;
+
+fn build_pt_tree(pts: &[Pt]) -> RTree<IndexedPt> {
+    RTree::bulk_load(
+        pts.iter()
+            .enumerate()
+            .filter(|(_, p)| p.x.is_finite() && p.y.is_finite())
+            .map(|(i, p)| IndexedPt::new([p.x, p.y], i))
+            .collect(),
+    )
+}
+
 /// Automatic analysis distance band. Scans candidate bands from the
 /// one-neighbor-guarantee distance upward and returns the one maximizing the
 /// global Getis-Ord General G z-score (peak clustering intensity), falling back
@@ -248,11 +266,12 @@ pub fn auto_distance_band(pts: &[Pt]) -> f64 {
     if !(base.is_finite() && base > 0.0) {
         return 1.0;
     }
+    let tree = build_pt_tree(pts);
     let mut best_band = base;
     let mut best_z = f64::NEG_INFINITY;
     for k in 0..8 {
         let band = base * (1.0 + 0.35 * k as f64);
-        let z = global_g_z(pts, band);
+        let z = global_g_z(pts, &tree, band);
         if z.is_finite() && z > best_z {
             best_z = z;
             best_band = band;
@@ -262,36 +281,33 @@ pub fn auto_distance_band(pts: &[Pt]) -> f64 {
 }
 
 /// Global Getis-Ord General G z-score at a distance band (used for band scan).
-fn global_g_z(pts: &[Pt], band: f64) -> f64 {
+fn global_g_z(pts: &[Pt], tree: &RTree<IndexedPt>, band: f64) -> f64 {
     let n = pts.len();
-    if n < 3 {
+    if n < 3 || !band.is_finite() || band < 0.0 {
         return f64::NAN;
     }
     let b2 = band * band;
-    let mut w = vec![0.0f64; n * n];
     let mut wsum = 0.0f64;
-    for i in 0..n {
-        for j in 0..n {
-            if i != j && dist2(&pts[i], &pts[j]) <= b2 {
-                w[i * n + j] = 1.0;
+    let mut num = 0.0f64;
+    for (i, pi) in pts.iter().enumerate() {
+        if !(pi.x.is_finite() && pi.y.is_finite()) {
+            continue;
+        }
+        let xi = pi.val;
+        for nb in tree.locate_within_distance([pi.x, pi.y], b2) {
+            let j = nb.data;
+            if j != i && dist2(pi, &pts[j]) <= b2 {
                 wsum += 1.0;
+                num += xi * pts[j].val;
             }
         }
     }
     if wsum == 0.0 {
         return f64::NAN;
     }
-    let x: Vec<f64> = pts.iter().map(|p| p.val).collect();
-    let mut num = 0.0;
-    let mut denom = 0.0;
-    for i in 0..n {
-        for j in 0..n {
-            if i != j {
-                denom += x[i] * x[j];
-                num += w[i * n + j] * x[i] * x[j];
-            }
-        }
-    }
+    let s1: f64 = pts.iter().map(|p| p.val).sum();
+    let s2: f64 = pts.iter().map(|p| p.val * p.val).sum();
+    let denom: f64 = pts.iter().map(|p| p.val * (s1 - p.val)).sum();
     if denom == 0.0 {
         return f64::NAN;
     }
@@ -299,10 +315,6 @@ fn global_g_z(pts: &[Pt], band: f64) -> f64 {
     // Expectation and variance under randomization (Getis & Ord 1992).
     let nn = n as f64;
     let eg = wsum / (nn * (nn - 1.0));
-    let s1: f64 = x.iter().sum();
-    let s2: f64 = x.iter().map(|v| v * v).sum();
-    let s3: f64 = x.iter().map(|v| v * v * v).sum();
-    let s4 = s1 * s1 - s2;
     let d2 = s1 * s1 - s2; // Σ_{i≠j} xi xj denominator scale
     if d2 == 0.0 {
         return f64::NAN;
@@ -314,7 +326,6 @@ fn global_g_z(pts: &[Pt], band: f64) -> f64 {
     }
     // Standardized clustering: (G - EG) scaled by its sampling spread. Use the
     // second-moment based approximation adequate for band ranking.
-    let _ = (s3, s4);
     let var_g = eg * (1.0 - eg) / wsum.max(1.0);
     if var_g <= 0.0 {
         return f64::NAN;
@@ -495,4 +506,129 @@ pub fn fdr_bins(pvals: &[f64], zs: &[f64]) -> Vec<i32> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_aggregation_averages_coordinates_by_point_count_not_weight() {
+        let pts = vec![
+            Pt { x: 10.0, y: 20.0, val: 5.0 },
+            Pt { x: 10.4, y: 20.4, val: 15.0 },
+        ];
+        let out = aggregate(&pts, Aggregation::Snap, 1.0);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].x - 10.2).abs() < 1e-9, "expected x=10.2, got {}", out[0].x);
+        assert!((out[0].y - 20.2).abs() < 1e-9, "expected y=20.2, got {}", out[0].y);
+        assert!((out[0].val - 20.0).abs() < 1e-9, "expected val=20.0, got {}", out[0].val);
+    }
+
+    /// Dense O(n^2) reference implementation of global_g_z to verify exact
+    /// numerical agreement with the R-tree path.
+    fn dense_global_g_z_reference(pts: &[Pt], band: f64) -> f64 {
+        let n = pts.len();
+        if n < 3 {
+            return f64::NAN;
+        }
+        let b2 = band * band;
+        let mut w = vec![0.0f64; n * n];
+        let mut wsum = 0.0f64;
+        for i in 0..n {
+            for j in 0..n {
+                if i != j && dist2(&pts[i], &pts[j]) <= b2 {
+                    w[i * n + j] = 1.0;
+                    wsum += 1.0;
+                }
+            }
+        }
+        if wsum == 0.0 {
+            return f64::NAN;
+        }
+        let x: Vec<f64> = pts.iter().map(|p| p.val).collect();
+        let mut num = 0.0;
+        let mut denom = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    denom += x[i] * x[j];
+                    num += w[i * n + j] * x[i] * x[j];
+                }
+            }
+        }
+        if denom == 0.0 {
+            return f64::NAN;
+        }
+        let g = num / denom;
+        let nn = n as f64;
+        let eg = wsum / (nn * (nn - 1.0));
+        let s1: f64 = x.iter().sum();
+        let s2: f64 = x.iter().map(|v| v * v).sum();
+        let d2 = s1 * s1 - s2;
+        if d2 == 0.0 {
+            return f64::NAN;
+        }
+        let m2 = s2 / nn - (s1 / nn) * (s1 / nn);
+        if m2 <= 0.0 {
+            return f64::NAN;
+        }
+        let var_g = eg * (1.0 - eg) / wsum.max(1.0);
+        if var_g <= 0.0 {
+            return f64::NAN;
+        }
+        (g - eg) / var_g.sqrt()
+    }
+
+    #[test]
+    fn global_g_z_matches_dense_reference() {
+        // Grid with exact boundary ties (distances 1.0, sqrt(2), 2.0) and a hotspot corner.
+        let mut pts = Vec::new();
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let val = if ix < 3 && iy < 3 {
+                    50.0 + (ix + iy) as f64
+                } else {
+                    2.0 + ((ix * 7 + iy * 13) % 5) as f64
+                };
+                pts.push(Pt {
+                    x: ix as f64,
+                    y: iy as f64,
+                    val,
+                });
+            }
+        }
+        let tree = build_pt_tree(&pts);
+        for band in [0.5, 1.0, 2.0_f64.sqrt(), 2.0, 3.5, 12.0] {
+            let got = global_g_z(&pts, &tree, band);
+            let want = dense_global_g_z_reference(&pts, band);
+            if want.is_nan() {
+                assert!(got.is_nan(), "band {band}: expected NaN, got {got}");
+            } else {
+                assert!(
+                    (got - want).abs() < 1e-11,
+                    "band {band}: got {got}, want {want}"
+                );
+            }
+        }
+        // Negative/mixed values and constant values.
+        let mixed = vec![
+            Pt { x: 0.0, y: 0.0, val: -2.0 },
+            Pt { x: 1.0, y: 0.0, val: 2.0 },
+            Pt { x: 2.0, y: 0.0, val: 5.0 },
+            Pt { x: 3.0, y: 0.0, val: -1.0 },
+        ];
+        let mixed_tree = build_pt_tree(&mixed);
+        let got = global_g_z(&mixed, &mixed_tree, 1.5);
+        let want = dense_global_g_z_reference(&mixed, 1.5);
+        assert!((got - want).abs() < 1e-12, "got {got}, want {want}");
+
+        let constant = vec![
+            Pt { x: 0.0, y: 0.0, val: 3.0 },
+            Pt { x: 1.0, y: 0.0, val: 3.0 },
+            Pt { x: 2.0, y: 0.0, val: 3.0 },
+        ];
+        let const_tree = build_pt_tree(&constant);
+        assert!(global_g_z(&constant, &const_tree, 2.0).is_nan());
+    }
 }

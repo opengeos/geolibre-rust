@@ -396,19 +396,27 @@ fn fit_glm(xs: &[Vec<f64>], ys: &[f64], p: usize, family: Family) -> Option<GlmF
     }
 
     let residual: Vec<f64> = (0..n).map(|i| ys[i] - mu[i]).collect();
-    // Scale by the dispersion so the field is on a unit scale: σ̂² = RSS/(n−p)
-    // for gaussian (V(μ) = 1), and 1 for poisson and logistic, whose Pearson
-    // residual is already standardized.
-    let dispersion = match family {
+    // Standardize: for gaussian (V(μ) = 1) divide by σ̂ = √(RSS/(n−p)); for
+    // poisson and logistic the Pearson residual (y − μ)/√V(μ) is already on a
+    // unit scale (dispersion 1).
+    let pearson_resid: Vec<f64> = match family {
         Family::Gaussian => {
-            let rss: f64 = residual.iter().map(|r| r * r).sum();
-            rss / (n as f64 - p as f64).max(1.0)
+            // Sum squares of residuals scaled by the largest one, so tiny or
+            // huge residuals don't underflow or overflow the RSS.
+            let scale = residual.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+            if scale > 0.0 && scale.is_finite() {
+                let ss: f64 = residual.iter().map(|r| (r / scale).powi(2)).sum();
+                let unit_sigma = (ss / (n as f64 - p as f64).max(1.0)).sqrt();
+                residual.iter().map(|r| r / scale / unit_sigma).collect()
+            } else {
+                // All residuals zero (a perfect fit): nothing to standardize.
+                residual.clone()
+            }
         }
-        _ => 1.0,
+        _ => (0..n)
+            .map(|i| residual[i] / family.variance(mu[i]).sqrt())
+            .collect(),
     };
-    let pearson_resid: Vec<f64> = (0..n)
-        .map(|i| residual[i] / (family.variance(mu[i]) * dispersion).sqrt())
-        .collect();
 
     Some(GlmFit {
         beta,
@@ -1140,6 +1148,34 @@ mod tests {
         }
         let pop_sd = (std.iter().map(|s| s * s).sum::<f64>() / n).sqrt();
         assert!((pop_sd - ((n - p) / n).sqrt()).abs() < 1e-9, "sd {pop_sd}");
+    }
+
+    /// `glr_std_resid` doesn't depend on the residuals' magnitude: tiny or huge
+    /// residuals give the same standardized values instead of infinities or
+    /// zeros from an underflowed or overflowed RSS, and all-zero residuals give
+    /// zeros rather than NaN.
+    #[test]
+    fn gaussian_std_resid_survives_extreme_and_zero_residuals() {
+        let shape = [1.0, -2.0, 2.0, -2.0, 1.0];
+        let expected = [0.462910, -0.925820, 0.925820, -0.925820, 0.462910];
+        for a in [1e-170, 1.0, 1e155, 0.0] {
+            let rows: Vec<(f64, f64, f64)> = (0..5)
+                .map(|i| (i as f64 - 2.0, 0.0, a * shape[i]))
+                .collect();
+            let (_out, layer) = run(json!({
+                "input": layer_with(&rows), "dependent_field": "yv",
+                "explanatory_fields": "x1", "family": "gaussian",
+            }));
+            let si = layer.schema.field_index("glr_std_resid").unwrap();
+            for (f, e) in layer.features.iter().zip(expected) {
+                let s = f.attributes[si].as_f64().unwrap();
+                let want = if a == 0.0 { 0.0 } else { e };
+                assert!(
+                    (s - want).abs() < 1e-5,
+                    "a = {a}: std_resid {s}, want {want}"
+                );
+            }
+        }
     }
 
     /// Logistic recovers the sign/direction of a separating relationship and

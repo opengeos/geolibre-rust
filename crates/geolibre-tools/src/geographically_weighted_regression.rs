@@ -22,8 +22,9 @@
 //! Each output feature keeps its attributes and gains: `predicted`, `residual`,
 //! `local_r2`, and a `b_<name>` coefficient per term (intercept + each
 //! explanatory field). The tool report carries the global diagnostics —
-//! effective number of parameters (trace of the hat matrix), R², adjusted R²,
-//! AICc, and residual sum of squares.
+//! effective number of parameters (trace of the hat matrix), effective degrees
+//! of freedom (n − 2 tr(S) + tr(SᵀS)), R², adjusted R² (on those degrees of
+//! freedom, as ArcGIS Pro reports it), AICc, and residual sum of squares.
 //!
 //! The fit is O(n²) in the number of features (a dense per-feature neighbour
 //! sweep and a small p×p solve), so it suits moderate feature counts.
@@ -239,6 +240,7 @@ impl Tool for GeographicallyWeightedRegressionTool {
         );
         outputs.insert("bandwidth".to_string(), json!(bandwidth));
         outputs.insert("effective_params".to_string(), json!(fit.trace_s));
+        outputs.insert("effective_dof".to_string(), json!(fit.effective_dof));
         outputs.insert("r2".to_string(), json!(fit.r2));
         outputs.insert("adjusted_r2".to_string(), json!(fit.adj_r2));
         outputs.insert("aicc".to_string(), json!(fit.aicc));
@@ -262,6 +264,7 @@ struct Fit {
     residual: Vec<f64>,
     local_r2: Vec<f64>,
     trace_s: f64,
+    effective_dof: f64,
     rss: f64,
     r2: f64,
     adj_r2: f64,
@@ -284,6 +287,7 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
     let mut residual = vec![0.0; n];
     let mut local_r2 = vec![0.0; n];
     let mut trace_s = 0.0;
+    let mut trace_sts = 0.0;
 
     // Precompute distances lazily per point (O(n) each).
     for i in 0..n {
@@ -333,6 +337,17 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
         let z = solve(&a, &data.xs[i])?;
         let s_ii: f64 = (0..p).map(|c| data.xs[i][c] * z[c]).sum();
 
+        // Row i of S is S_ij = w_ij · x_iᵀ A⁻¹ x_j = w_ij · zᵀ x_j; keep Σⱼ S_ij²
+        // for tr(SᵀS), which the effective degrees of freedom need.
+        for j in 0..n {
+            let w = kernel.weight(d[j], b);
+            if w <= 0.0 {
+                continue;
+            }
+            let s_ij = w * (0..p).map(|c| z[c] * data.xs[j][c]).sum::<f64>();
+            trace_sts += s_ij * s_ij;
+        }
+
         let yhat_i: f64 = (0..p).map(|c| data.xs[i][c] * beta[c]).sum();
         predicted[i] = yhat_i;
         residual[i] = data.ys[i] - yhat_i;
@@ -370,14 +385,15 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
     let sigma = (rss / nf).sqrt().max(f64::MIN_POSITIVE);
     let denom = nf - 2.0 - trace_s;
     let aicc = if denom > 0.0 {
-        2.0 * nf * sigma.ln()
-            + nf * (2.0 * std::f64::consts::PI).ln()
-            + nf * (nf + trace_s) / denom
+        2.0 * nf * sigma.ln() + nf * (2.0 * std::f64::consts::PI).ln() + nf * (nf + trace_s) / denom
     } else {
         f64::INFINITY
     };
-    let adj_r2 = if nf - trace_s - 1.0 > 0.0 {
-        1.0 - (1.0 - r2) * (nf - 1.0) / (nf - trace_s - 1.0)
+    // Effective residual degrees of freedom (Fotheringham, Brunsdon and
+    // Charlton 2002), as ArcGIS Pro's GWR reports them.
+    let effective_dof = nf - 2.0 * trace_s + trace_sts;
+    let adj_r2 = if effective_dof - 1.0 > 0.0 {
+        1.0 - (1.0 - r2) * (nf - 1.0) / (effective_dof - 1.0)
     } else {
         r2
     };
@@ -388,6 +404,7 @@ fn gwr_fit(data: &Data, bandwidth: f64, kernel: Kernel, adaptive: bool) -> Optio
         residual,
         local_r2,
         trace_s,
+        effective_dof,
         rss,
         r2,
         adj_r2,
@@ -831,6 +848,70 @@ mod tests {
             "when trace_s ({}) >= n - 2, aicc must be +inf",
             fit.trace_s
         );
+    }
+
+    /// Adjusted R² uses the effective residual degrees of freedom
+    /// edf = n − 2 tr(S) + tr(SᵀS) (Fotheringham, Brunsdon and Charlton 2002,
+    /// as ArcGIS Pro reports), not n − tr(S) (#692). S is built here in full.
+    #[test]
+    fn adjusted_r2_uses_effective_degrees_of_freedom() {
+        let (mut locs, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..60 {
+            let px = (i % 10) as f64 * 10.0;
+            let py = (i / 10) as f64 * 10.0;
+            let x1 = (i as f64 * 0.7).sin() * 4.0 + 5.0;
+            let slope = 1.0 + px / 50.0; // varies across space
+            locs.push((px, py));
+            xs.push(vec![1.0, x1]);
+            ys.push(2.0 + slope * x1 + (i as f64 * 1.3).cos() * 0.5);
+        }
+        let data = Data { locs, xs, ys, p: 2 };
+        let (bw, kernel) = (25.0, Kernel::Gaussian);
+        let fit = gwr_fit(&data, bw, kernel, false).unwrap();
+
+        let n = data.ys.len();
+        let (mut tr_s, mut tr_sts) = (0.0, 0.0);
+        for i in 0..n {
+            let w: Vec<f64> = (0..n)
+                .map(|j| {
+                    let (dx, dy) = (
+                        data.locs[i].0 - data.locs[j].0,
+                        data.locs[i].1 - data.locs[j].1,
+                    );
+                    kernel.weight((dx * dx + dy * dy).sqrt(), bw)
+                })
+                .collect();
+            let mut a = vec![vec![0.0; 2]; 2];
+            for j in 0..n {
+                for r in 0..2 {
+                    for c in 0..2 {
+                        a[r][c] += w[j] * data.xs[j][r] * data.xs[j][c];
+                    }
+                }
+            }
+            let z = solve(&a, &data.xs[i]).unwrap();
+            for j in 0..n {
+                let s_ij = w[j] * (z[0] * data.xs[j][0] + z[1] * data.xs[j][1]);
+                tr_sts += s_ij * s_ij;
+                if i == j {
+                    tr_s += s_ij;
+                }
+            }
+        }
+        let nf = n as f64;
+        let edf = nf - 2.0 * tr_s + tr_sts;
+        let expected = 1.0 - (1.0 - fit.r2) * (nf - 1.0) / (edf - 1.0);
+        let old = 1.0 - (1.0 - fit.r2) * (nf - 1.0) / (nf - tr_s - 1.0);
+        assert!(
+            (old - expected).abs() > 1e-4,
+            "test data must separate the formulas"
+        );
+        assert!(
+            (fit.adj_r2 - expected).abs() < 1e-9,
+            "adjusted R2 {} should be {expected} (edf {edf}), not {old}",
+            fit.adj_r2
+        );
+        assert!((fit.effective_dof - edf).abs() < 1e-9);
     }
 
     /// Fixed-bandwidth selection on coincident points (diag == 0) returns an

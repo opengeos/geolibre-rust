@@ -20,8 +20,10 @@
 //! `geographically_weighted_regression`.
 //!
 //! Each output feature keeps its attributes and gains `glr_estimated` (the fitted
-//! value μ), `glr_residual` (raw `y − μ`) and `glr_std_resid` (the Pearson
-//! residual `(y − μ)/√Var(μ)`). Features missing a value get nulls.
+//! value μ), `glr_residual` (raw `y − μ`) and `glr_std_resid` (the residual
+//! divided by its estimated standard deviation: the Pearson residual
+//! `(y − μ)/√Var(μ)`, scaled by σ̂ = √(RSS/(n−p)) for gaussian). Features
+//! missing a value get nulls.
 //!
 //! Diagnostics (in the run outputs, and optionally a CSV `report`): per-term
 //! coefficient, standard error, t/z statistic, two-sided probability, and the
@@ -320,7 +322,7 @@ struct GlmFit {
     beta: Vec<f64>,
     mu: Vec<f64>,
     residual: Vec<f64>,      // raw y - μ
-    pearson_resid: Vec<f64>, // (y - μ)/√V(μ)
+    pearson_resid: Vec<f64>, // (y - μ)/√(φ·V(μ)), φ = σ̂² for gaussian, else 1
     xtwx_inv: Vec<Vec<f64>>, // (XᵀWX)⁻¹ at convergence
     iterations: usize,
 }
@@ -394,8 +396,18 @@ fn fit_glm(xs: &[Vec<f64>], ys: &[f64], p: usize, family: Family) -> Option<GlmF
     }
 
     let residual: Vec<f64> = (0..n).map(|i| ys[i] - mu[i]).collect();
+    // Scale by the dispersion so the field is on a unit scale: σ̂² = RSS/(n−p)
+    // for gaussian (V(μ) = 1), and 1 for poisson and logistic, whose Pearson
+    // residual is already standardized.
+    let dispersion = match family {
+        Family::Gaussian => {
+            let rss: f64 = residual.iter().map(|r| r * r).sum();
+            rss / (n as f64 - p as f64).max(1.0)
+        }
+        _ => 1.0,
+    };
     let pearson_resid: Vec<f64> = (0..n)
-        .map(|i| residual[i] / family.variance(mu[i]).sqrt())
+        .map(|i| residual[i] / (family.variance(mu[i]) * dispersion).sqrt())
         .collect();
 
     Some(GlmFit {
@@ -1086,6 +1098,48 @@ mod tests {
         for f in &layer.features {
             assert!(f.attributes[ri].as_f64().unwrap().abs() < 1e-6);
         }
+    }
+
+    /// For gaussian, `glr_std_resid` is the residual divided by σ̂ = √(RSS/(n−p)),
+    /// not the raw residual (#689). Its population standard deviation is then
+    /// √((n−p)/n).
+    #[test]
+    fn gaussian_std_resid_is_scaled_by_sigma() {
+        let mut rows = Vec::new();
+        for i in 0..50 {
+            let t = i as f64;
+            let x1 = (t * 0.37).sin() * 5.0 + t * 0.1;
+            let x2 = (t * 0.91).cos() * 3.0;
+            let noise = (t * 1.7).sin() * 3.0 + (t * 0.53).cos() * 1.5;
+            rows.push((x1, x2, 3.0 + 2.0 * x1 - 1.5 * x2 + noise));
+        }
+        let (_out, layer) = run(json!({
+            "input": layer_with(&rows), "dependent_field": "yv",
+            "explanatory_fields": "x1,x2", "family": "gaussian",
+        }));
+        let ri = layer.schema.field_index("glr_residual").unwrap();
+        let si = layer.schema.field_index("glr_std_resid").unwrap();
+        let resid: Vec<f64> = layer
+            .features
+            .iter()
+            .map(|f| f.attributes[ri].as_f64().unwrap())
+            .collect();
+        let std: Vec<f64> = layer
+            .features
+            .iter()
+            .map(|f| f.attributes[si].as_f64().unwrap())
+            .collect();
+        let (n, p) = (resid.len() as f64, 3.0);
+        let sigma = (resid.iter().map(|r| r * r).sum::<f64>() / (n - p)).sqrt();
+        assert!((sigma - 1.0).abs() > 0.1, "test data needs σ̂ away from 1");
+        for (r, s) in resid.iter().zip(&std) {
+            assert!(
+                (s - r / sigma).abs() < 1e-9,
+                "std_resid {s} != {r} / {sigma}"
+            );
+        }
+        let pop_sd = (std.iter().map(|s| s * s).sum::<f64>() / n).sqrt();
+        assert!((pop_sd - ((n - p) / n).sqrt()).abs() < 1e-9, "sd {pop_sd}");
     }
 
     /// Logistic recovers the sign/direction of a separating relationship and

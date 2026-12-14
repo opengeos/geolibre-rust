@@ -108,7 +108,7 @@ impl Tool for SolarRadiationTool {
                 },
                 ToolParamSpec {
                     name: "diffuse_proportion",
-                    description: "Fraction of extraterrestrial horizontal irradiance treated as diffuse sky radiation (0-1). Default 0.3.",
+                    description: "Share of the global radiation that is diffuse on an open flat surface, as in ArcGIS (0 to below 1). Default 0.3.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -220,8 +220,12 @@ impl Tool for SolarRadiationTool {
                     let sin_alt = alt.sin();
                     let m = (1.0 / sin_alt).min(38.0);
                     let dni = i_ext * prm.transmittivity.powf(m);
-                    let dhi = prm.diffuse_proportion * i_ext * sin_alt; // diffuse horizontal
-                                                                        // Nearest azimuth sector for the shadow test.
+                    // Diffuse horizontal flux from the attenuated beam, so that an
+                    // open flat surface gets `diffuse_proportion` of its total as
+                    // diffuse (ArcGIS's meaning) and diffuse follows τ and air mass.
+                    let dhi =
+                        prm.diffuse_proportion / (1.0 - prm.diffuse_proportion) * dni * sin_alt;
+                    // Nearest azimuth sector for the shadow test.
                     let sector =
                         (((az / (2.0 * PI)) * N_AZIMUTH as f64).round() as usize) % N_AZIMUTH;
                     for idx in 0..n {
@@ -494,9 +498,9 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         ));
     }
     let diffuse_proportion = opt_f64(args, "diffuse_proportion")?.unwrap_or(0.3);
-    if !(0.0..=1.0).contains(&diffuse_proportion) {
+    if !(0.0..1.0).contains(&diffuse_proportion) {
         return Err(ToolError::Validation(
-            "'diffuse_proportion' must be between 0 and 1".to_string(),
+            "'diffuse_proportion' must be at least 0 and below 1".to_string(),
         ));
     }
     let horizon_distance = opt_f64(args, "horizon_distance")?.unwrap_or(100.0).max(1.0) as usize;
@@ -723,7 +727,42 @@ mod tests {
         };
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({ "dem": "d.tif", "transmittivity": 2.0 })).is_err());
+        assert!(bad(json!({ "dem": "d.tif", "diffuse_proportion": 1.0 })).is_err());
+        assert!(bad(json!({ "dem": "d.tif", "diffuse_proportion": 0.0 })).is_ok());
         assert!(bad(json!({ "dem": "d.tif", "start_day": 300, "end_day": 100 })).is_err());
         assert!(bad(json!({ "dem": "d.tif", "latitude": 45.0 })).is_ok());
+    }
+
+    /// Runs a year on a flat DEM and returns (total, diffuse) means in Wh/m².
+    fn flat_year_total_and_diffuse(transmittivity: f64, tag: &str) -> (f64, f64) {
+        let flat = tilted_dem(10, 10, 0.0, 0.0);
+        let diffuse_path = std::env::temp_dir().join(format!("solar_691_{tag}.tif"));
+        let (out, total) = run(json!({
+            "dem": flat, "start_day": 1, "end_day": 365, "day_interval": 1,
+            "time_step": 1.0, "latitude": 38.9, "horizon_distance": 3,
+            "transmittivity": transmittivity,
+            "diffuse_output": diffuse_path.to_str().unwrap(),
+        }));
+        let diffuse = load_input_raster(out.outputs["diffuse_output"].as_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&diffuse_path);
+        (mean(&total), mean(&diffuse))
+    }
+
+    /// `diffuse_proportion` is the share of the global radiation that is
+    /// diffuse, as in ArcGIS (#691): 0.3 on an open flat surface gives 30%
+    /// diffuse, and the diffuse part follows the beam's attenuation.
+    #[test]
+    fn diffuse_proportion_is_the_diffuse_share_of_the_total() {
+        let (total, diffuse) = flat_year_total_and_diffuse(0.5, "t05");
+        let share = diffuse / total;
+        assert!(
+            (share - 0.3).abs() < 0.001,
+            "diffuse share {share} should be 0.3 (total {total}, diffuse {diffuse})"
+        );
+        let (_, diffuse_clearer) = flat_year_total_and_diffuse(0.6, "t06");
+        assert!(
+            diffuse_clearer > diffuse,
+            "diffuse at tau 0.6 ({diffuse_clearer}) should exceed tau 0.5 ({diffuse})"
+        );
     }
 }

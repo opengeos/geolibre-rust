@@ -6,20 +6,25 @@
 //!
 //! Weights are binary within the analysis distance band. Gi\* includes the focal
 //! feature in its own neighborhood (w_ii = 1); Local Moran excludes it
-//! (w_ii = 0). Everything is deterministic — the p-values come from closed-form
-//! variance formulas, not permutation — so results are stable in WASM without an
+//! (w_ii = 0). Everything is deterministic (the p-values come from closed-form
+//! variance formulas, not permutation), so results are stable in WASM without an
 //! RNG.
 
 use std::collections::BTreeMap;
 
 use rstar::primitives::GeomWithData;
-use rstar::RTree;
-use serde_json::Value;
+use rstar::{RTree, AABB};
 use wbcore::{ToolArgs, ToolError};
 use wbvector::{Coord, Geometry, Layer, Ring};
 
+use crate::vector_common::{
+    bbox_to_aabb, geometry_contains_point, parse_optional_str, IndexedFeature,
+};
+
+const MAX_GRID_CELLS: usize = 1_000_000;
+
 /// A working point: location plus the analysis value (incident count or field).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Pt {
     pub x: f64,
     pub y: f64,
@@ -27,30 +32,121 @@ pub struct Pt {
 }
 
 /// How raw incidents are aggregated before analysis.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aggregation {
-    /// Count incidents in a regular grid over the extent (empty cells kept as 0).
+    /// Count incidents in a regular square grid over the extent (empty cells kept as 0).
     Fishnet,
+    /// Count incidents in a flat-topped hexagonal grid over the extent (empty cells kept as 0).
+    Hexagon,
+    /// Count incidents inside user-supplied aggregation polygons.
+    Polygons,
     /// Merge coincident/near-coincident incidents into weighted points.
     Snap,
 }
 
+/// Geometry type written for aggregated incident output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputGeometry {
+    /// Write grid cells or aggregation polygons.
+    Polygons,
+    /// Write cell/polygon centroids or snapped points.
+    Points,
+}
+
+/// One aggregated spatial unit produced by [`aggregate_cells`].
+#[derive(Clone, Debug)]
+pub struct AggregatedCell {
+    pub pt: Pt,
+    pub polygon: Option<Geometry>,
+    pub source_idx: Option<usize>,
+}
+
 pub fn parse_aggregation(args: &ToolArgs) -> Result<Aggregation, ToolError> {
-    Ok(
-        match args
-            .get("aggregation")
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
-            None | Some("") | Some("fishnet") => Aggregation::Fishnet,
-            Some("snap") => Aggregation::Snap,
-            Some(o) => {
-                return Err(ToolError::Validation(format!(
-                    "'aggregation' must be 'fishnet' or 'snap', got '{o}'"
-                )))
+    let has_analysis_field = parse_optional_str(args, "analysis_field")?.is_some();
+    let has_agg_polys = parse_optional_str(args, "aggregation_polygons")?.is_some();
+    let has_bounding_polys = parse_optional_str(args, "bounding_polygons")?.is_some();
+
+    if has_analysis_field && has_agg_polys {
+        return Err(ToolError::Validation(
+            "'aggregation_polygons' cannot be used with 'analysis_field'".to_string(),
+        ));
+    }
+    if has_analysis_field && has_bounding_polys {
+        return Err(ToolError::Validation(
+            "'bounding_polygons' cannot be used with 'analysis_field'".to_string(),
+        ));
+    }
+
+    let mode = match parse_optional_str(args, "aggregation")?.map(str::trim) {
+        None => {
+            if has_agg_polys {
+                Aggregation::Polygons
+            } else {
+                Aggregation::Fishnet
             }
-        },
-    )
+        }
+        Some("fishnet") => Aggregation::Fishnet,
+        Some("hexagon") => Aggregation::Hexagon,
+        Some("polygons") => Aggregation::Polygons,
+        Some("snap") => Aggregation::Snap,
+        Some(o) => {
+            return Err(ToolError::Validation(format!(
+                "'aggregation' must be 'fishnet', 'hexagon', 'polygons', or 'snap', got '{o}'"
+            )));
+        }
+    };
+
+    if mode == Aggregation::Polygons && !has_agg_polys {
+        return Err(ToolError::Validation(
+            "'aggregation=polygons' requires 'aggregation_polygons'".to_string(),
+        ));
+    }
+    if has_agg_polys && mode != Aggregation::Polygons {
+        return Err(ToolError::Validation(
+            "'aggregation_polygons' can only be used with 'aggregation=polygons'".to_string(),
+        ));
+    }
+    if has_bounding_polys && !matches!(mode, Aggregation::Fishnet | Aggregation::Hexagon) {
+        return Err(ToolError::Validation(
+            "'bounding_polygons' can only be used with 'aggregation=fishnet' or 'aggregation=hexagon'"
+                .to_string(),
+        ));
+    }
+
+    Ok(mode)
+}
+
+pub fn parse_output_geometry(
+    args: &ToolArgs,
+    mode: Aggregation,
+    has_analysis_field: bool,
+) -> Result<OutputGeometry, ToolError> {
+    let parsed = match parse_optional_str(args, "output_geometry")?.map(str::trim) {
+        None => None,
+        Some("polygons") => Some(OutputGeometry::Polygons),
+        Some("points") => Some(OutputGeometry::Points),
+        Some(o) => {
+            return Err(ToolError::Validation(format!(
+                "'output_geometry' must be 'polygons' or 'points', got '{o}'"
+            )));
+        }
+    };
+
+    if let Some(geom) = parsed {
+        if !has_analysis_field && mode == Aggregation::Snap && geom == OutputGeometry::Polygons {
+            return Err(ToolError::Validation(
+                "'output_geometry=polygons' is not valid with 'aggregation=snap'".to_string(),
+            ));
+        }
+        Ok(geom)
+    } else {
+        Ok(match mode {
+            Aggregation::Fishnet | Aggregation::Hexagon | Aggregation::Polygons => {
+                OutputGeometry::Polygons
+            }
+            Aggregation::Snap => OutputGeometry::Points,
+        })
+    }
 }
 
 fn is_finite_coord(c: &Coord) -> bool {
@@ -327,10 +423,14 @@ pub fn geometry_centroid(geom: &Geometry) -> Option<(f64, f64)> {
         .map(|(x, y, _)| (x, y))
 }
 
-/// Extracts working points from a layer. With `field`, each feature becomes a
-/// weighted point at its centroid (no aggregation happens later); without it,
-/// every feature is a unit incident to be aggregated.
-pub fn extract_points(layer: &Layer, field: Option<&str>) -> Result<(Vec<Pt>, usize), ToolError> {
+/// Extracts working points along with their source feature indices in `layer`.
+/// With `field`, each feature becomes a weighted point at its centroid (no
+/// aggregation happens later); without it, every feature is a unit incident to
+/// be aggregated.
+pub fn extract_points_indexed(
+    layer: &Layer,
+    field: Option<&str>,
+) -> Result<(Vec<(usize, Pt)>, usize), ToolError> {
     let fidx = match field {
         Some(f) => Some(
             layer
@@ -342,7 +442,7 @@ pub fn extract_points(layer: &Layer, field: Option<&str>) -> Result<(Vec<Pt>, us
     };
     let mut pts = Vec::new();
     let mut skipped = 0usize;
-    for feat in layer.iter() {
+    for (fi, feat) in layer.iter().enumerate() {
         let Some((x, y)) = feat.geometry.as_ref().and_then(geometry_centroid) else {
             skipped += 1;
             continue;
@@ -357,33 +457,204 @@ pub fn extract_points(layer: &Layer, field: Option<&str>) -> Result<(Vec<Pt>, us
             },
             None => 1.0,
         };
-        pts.push(Pt { x, y, val });
+        pts.push((fi, Pt { x, y, val }));
     }
     Ok((pts, skipped))
 }
 
-/// Aggregates unit incidents into weighted points. `cell` is the grid/snap size.
-/// Fishnet keeps every cell in the extent (zeros included); snap keeps only
-/// occupied locations.
-pub fn aggregate(pts: &[Pt], mode: Aggregation, cell: f64) -> Vec<Pt> {
-    if pts.is_empty() {
-        return Vec::new();
+/// Extracts working points from a layer. With `field`, each feature becomes a
+/// weighted point at its centroid (no aggregation happens later); without it,
+/// every feature is a unit incident to be aggregated.
+#[cfg(test)]
+pub fn extract_points(layer: &Layer, field: Option<&str>) -> Result<(Vec<Pt>, usize), ToolError> {
+    let (indexed, skipped) = extract_points_indexed(layer, field)?;
+    Ok((indexed.into_iter().map(|(_, p)| p).collect(), skipped))
+}
+
+fn is_areal(geom: &Geometry) -> bool {
+    match geom {
+        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => true,
+        Geometry::GeometryCollection(gs) => gs.iter().any(is_areal),
+        _ => false,
     }
+}
+
+fn points_extent(pts: &[Pt]) -> Option<(f64, f64, f64, f64)> {
     let (mut xmin, mut ymin, mut xmax, mut ymax) = (
         f64::INFINITY,
         f64::INFINITY,
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     );
+    let mut any = false;
     for p in pts {
-        xmin = xmin.min(p.x);
-        xmax = xmax.max(p.x);
-        ymin = ymin.min(p.y);
-        ymax = ymax.max(p.y);
+        if p.x.is_finite() && p.y.is_finite() {
+            xmin = xmin.min(p.x);
+            xmax = xmax.max(p.x);
+            ymin = ymin.min(p.y);
+            ymax = ymax.max(p.y);
+            any = true;
+        }
     }
+    if any {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    }
+}
+
+fn areal_extent(layer: &Layer) -> Option<(f64, f64, f64, f64)> {
+    let (mut xmin, mut ymin, mut xmax, mut ymax) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    let mut any = false;
+    for feat in layer.iter() {
+        let Some(geom) = feat.geometry.as_ref() else {
+            continue;
+        };
+        if !is_areal(geom) {
+            continue;
+        }
+        let Some(bb) = geom.bbox() else {
+            continue;
+        };
+        if bb.min_x.is_finite()
+            && bb.min_y.is_finite()
+            && bb.max_x.is_finite()
+            && bb.max_y.is_finite()
+        {
+            xmin = xmin.min(bb.min_x);
+            ymin = ymin.min(bb.min_y);
+            xmax = xmax.max(bb.max_x);
+            ymax = ymax.max(bb.max_y);
+            any = true;
+        }
+    }
+    if any {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    }
+}
+
+struct PolygonIndex<'a> {
+    geoms: Vec<&'a Geometry>,
+    tree: RTree<IndexedFeature>,
+    extent: (f64, f64, f64, f64),
+}
+
+impl<'a> PolygonIndex<'a> {
+    fn build(layer: &'a Layer, param_name: &str) -> Result<Self, ToolError> {
+        let mut geoms = Vec::new();
+        let mut entries = Vec::new();
+        let (mut xmin, mut ymin, mut xmax, mut ymax) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for feat in layer.iter() {
+            let Some(geom) = feat.geometry.as_ref() else {
+                continue;
+            };
+            if !is_areal(geom) {
+                continue;
+            }
+            let Some(bb) = geom.bbox() else {
+                continue;
+            };
+            let (b_min_x, b_min_y, b_max_x, b_max_y) = (bb.min_x, bb.min_y, bb.max_x, bb.max_y);
+            let Some(envelope) = bbox_to_aabb(bb) else {
+                continue;
+            };
+            xmin = xmin.min(b_min_x);
+            ymin = ymin.min(b_min_y);
+            xmax = xmax.max(b_max_x);
+            ymax = ymax.max(b_max_y);
+            let index = geoms.len();
+            geoms.push(geom);
+            entries.push(IndexedFeature { index, envelope });
+        }
+        if geoms.is_empty() {
+            return Err(ToolError::Execution(format!(
+                "'{param_name}' contains no valid polygon features"
+            )));
+        }
+        Ok(Self {
+            geoms,
+            tree: RTree::bulk_load(entries),
+            extent: (xmin, ymin, xmax, ymax),
+        })
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        self.tree
+            .locate_in_envelope_intersecting(AABB::from_point([x, y]))
+            .any(|item| geometry_contains_point(self.geoms[item.index], x, y))
+    }
+}
+
+/// Flat-topped axial/cube rounding from world coordinates `(x, y)` to hex `(q, r_ax)`.
+fn point_to_hex(x: f64, y: f64, x0: f64, y0: f64, r: f64) -> (i64, i64) {
+    let h = r * 3.0_f64.sqrt();
+    let dx = x - x0;
+    let dy = y - y0;
+    let qf = (2.0 / 3.0) * dx / r;
+    let rf = dy / h - 0.5 * qf;
+    let sf = -qf - rf;
+
+    let mut rq = qf.round();
+    let mut rr = rf.round();
+    let rs = sf.round();
+
+    let q_diff = (rq - qf).abs();
+    let r_diff = (rr - rf).abs();
+    let s_diff = (rs - sf).abs();
+
+    if q_diff > r_diff && q_diff > s_diff {
+        rq = -rr - rs;
+    } else if r_diff > s_diff {
+        rr = -rq - rs;
+    }
+    (rq as i64, rr as i64)
+}
+
+fn hex_polygon(cx: f64, cy: f64, r: f64, h: f64) -> Geometry {
+    let half_r = 0.5 * r;
+    let half_h = 0.5 * h;
+    Geometry::polygon(
+        vec![
+            Coord::xy(cx + r, cy),
+            Coord::xy(cx + half_r, cy + half_h),
+            Coord::xy(cx - half_r, cy + half_h),
+            Coord::xy(cx - r, cy),
+            Coord::xy(cx - half_r, cy - half_h),
+            Coord::xy(cx + half_r, cy - half_h),
+        ],
+        vec![],
+    )
+}
+
+/// Aggregates unit incidents into spatial cells (fishnet squares, flat-topped
+/// hexagons, user-supplied polygons, or snapped points).
+///
+/// Returns `(cells, cells_outside_study_area)`.
+pub fn aggregate_cells(
+    pts: &[Pt],
+    mode: Aggregation,
+    cell: f64,
+    bounding_polys: Option<&Layer>,
+    agg_polys: Option<&Layer>,
+) -> Result<(Vec<AggregatedCell>, usize), ToolError> {
     let cell = cell.max(1e-9);
     match mode {
         Aggregation::Snap => {
+            let Some((xmin, ymin, _, _)) = points_extent(pts) else {
+                return Ok((Vec::new(), 0));
+            };
             // Merge points sharing a snap cell; weighted point at their mean.
             let mut acc: BTreeMap<(i64, i64), (f64, f64, f64, usize)> = BTreeMap::new();
             for p in pts {
@@ -397,56 +668,300 @@ pub fn aggregate(pts: &[Pt], mode: Aggregation, cell: f64) -> Vec<Pt> {
                 e.2 += p.val;
                 e.3 += 1;
             }
-            acc.values()
+            let cells = acc
+                .values()
                 .map(|&(sx, sy, sum_val, count)| {
                     let n = count as f64;
-                    Pt {
-                        x: sx / n,
-                        y: sy / n,
-                        val: sum_val,
+                    AggregatedCell {
+                        pt: Pt {
+                            x: sx / n,
+                            y: sy / n,
+                            val: sum_val,
+                        },
+                        polygon: None,
+                        source_idx: None,
                     }
                 })
-                .collect()
+                .collect();
+            Ok((cells, 0))
         }
         Aggregation::Fishnet => {
-            let cols = ((((xmax - xmin) / cell).ceil()) as usize).max(1);
-            let rows = ((((ymax - ymin) / cell).ceil()) as usize).max(1);
-            let mut counts = vec![0.0f64; rows * cols];
-            for p in pts {
-                let c = ((((p.x - xmin) / cell).floor()) as usize).min(cols - 1);
-                let r = ((((p.y - ymin) / cell).floor()) as usize).min(rows - 1);
-                counts[r * cols + c] += p.val;
+            let bounding_index = match bounding_polys {
+                Some(layer) => Some(PolygonIndex::build(layer, "bounding_polygons")?),
+                None => None,
+            };
+            let (xmin, ymin, xmax, ymax) = match &bounding_index {
+                Some(idx) => idx.extent,
+                None => match points_extent(pts) {
+                    Some(ext) => ext,
+                    None => return Ok((Vec::new(), 0)),
+                },
+            };
+
+            let cols_f = ((xmax - xmin) / cell).ceil().max(1.0);
+            let rows_f = ((ymax - ymin) / cell).ceil().max(1.0);
+            if !cols_f.is_finite() || !rows_f.is_finite() || cols_f * rows_f > MAX_GRID_CELLS as f64
+            {
+                return Err(ToolError::Validation(format!(
+                    "fishnet grid exceeds maximum allowed size ({MAX_GRID_CELLS} cells); provide a larger 'cell_size'"
+                )));
             }
-            let mut out = Vec::with_capacity(rows * cols);
+            let cols = cols_f as usize;
+            let rows = rows_f as usize;
+            let total = rows.saturating_mul(cols);
+            if total > MAX_GRID_CELLS {
+                return Err(ToolError::Validation(format!(
+                    "fishnet grid exceeds maximum allowed size ({MAX_GRID_CELLS} cells); provide a larger 'cell_size'"
+                )));
+            }
+
+            let mut kept = vec![true; total];
+            let mut cells_outside = 0usize;
+            if let Some(ref idx) = bounding_index {
+                for r in 0..rows {
+                    let cy = ymin + (r as f64 + 0.5) * cell;
+                    for c in 0..cols {
+                        let cx = xmin + (c as f64 + 0.5) * cell;
+                        if !idx.contains(cx, cy) {
+                            kept[r * cols + c] = false;
+                            cells_outside += 1;
+                        }
+                    }
+                }
+            }
+
+            let mut counts = vec![0.0f64; total];
+            for p in pts {
+                if p.x < xmin || p.x > xmax || p.y < ymin || p.y > ymax {
+                    continue;
+                }
+                let c = (((p.x - xmin) / cell).floor() as usize).min(cols - 1);
+                let r = (((p.y - ymin) / cell).floor() as usize).min(rows - 1);
+                let idx = r * cols + c;
+                if kept[idx] {
+                    counts[idx] += p.val;
+                }
+            }
+
+            let mut out = Vec::with_capacity(total - cells_outside);
             for r in 0..rows {
+                let y0 = ymin + (r as f64) * cell;
+                let y1 = y0 + cell;
+                let cy = ymin + (r as f64 + 0.5) * cell;
                 for c in 0..cols {
-                    out.push(Pt {
-                        x: xmin + (c as f64 + 0.5) * cell,
-                        y: ymin + (r as f64 + 0.5) * cell,
-                        val: counts[r * cols + c],
+                    let idx = r * cols + c;
+                    if !kept[idx] {
+                        continue;
+                    }
+                    let x0 = xmin + (c as f64) * cell;
+                    let x1 = x0 + cell;
+                    let cx = xmin + (c as f64 + 0.5) * cell;
+                    out.push(AggregatedCell {
+                        pt: Pt {
+                            x: cx,
+                            y: cy,
+                            val: counts[idx],
+                        },
+                        polygon: Some(Geometry::polygon(
+                            vec![
+                                Coord::xy(x0, y0),
+                                Coord::xy(x1, y0),
+                                Coord::xy(x1, y1),
+                                Coord::xy(x0, y1),
+                            ],
+                            vec![],
+                        )),
+                        source_idx: None,
                     });
                 }
             }
-            out
+            Ok((out, cells_outside))
+        }
+        Aggregation::Hexagon => {
+            let bounding_index = match bounding_polys {
+                Some(layer) => Some(PolygonIndex::build(layer, "bounding_polygons")?),
+                None => None,
+            };
+            let (xmin, ymin, xmax, ymax) = match &bounding_index {
+                Some(idx) => idx.extent,
+                None => match points_extent(pts) {
+                    Some(ext) => ext,
+                    None => return Ok((Vec::new(), 0)),
+                },
+            };
+
+            let h = cell;
+            let r = h / 3.0_f64.sqrt();
+            let width = xmax - xmin;
+            let height = ymax - ymin;
+
+            let q_span = width / (1.5 * r) + 3.0;
+            let r_span = height / h + 3.0;
+            if !q_span.is_finite()
+                || !r_span.is_finite()
+                || q_span * r_span > (MAX_GRID_CELLS as f64) * 2.0
+            {
+                return Err(ToolError::Validation(format!(
+                    "hexagon grid exceeds maximum allowed size ({MAX_GRID_CELLS} cells); provide a larger 'cell_size'"
+                )));
+            }
+
+            let q_min = ((-r) / (1.5 * r)).floor() as i64 - 1;
+            let q_max = ((width + r) / (1.5 * r)).ceil() as i64 + 1;
+            let half_h = 0.5 * h;
+
+            let mut cells_map: BTreeMap<(i64, i64), f64> = BTreeMap::new();
+            let mut cells_outside = 0usize;
+            let mut total_candidates = 0usize;
+
+            for q in q_min..=q_max {
+                let dx = r * 1.5 * (q as f64);
+                if dx + r < 0.0 || dx - r > width {
+                    continue;
+                }
+                let q_half = 0.5 * (q as f64);
+                let r_min = (-q_half - 0.5).floor() as i64 - 1;
+                let r_max = (height / h - q_half + 0.5).ceil() as i64 + 1;
+                for r_ax in r_min..=r_max {
+                    let dy = h * (r_ax as f64 + q_half);
+                    if dy + half_h < 0.0 || dy - half_h > height {
+                        continue;
+                    }
+                    total_candidates += 1;
+                    if total_candidates > MAX_GRID_CELLS {
+                        return Err(ToolError::Validation(format!(
+                            "hexagon grid exceeds maximum allowed size ({MAX_GRID_CELLS} cells); provide a larger 'cell_size'"
+                        )));
+                    }
+                    let cx = xmin + dx;
+                    let cy = ymin + dy;
+                    if let Some(ref idx) = bounding_index {
+                        if idx.contains(cx, cy) {
+                            cells_map.insert((q, r_ax), 0.0);
+                        } else {
+                            cells_outside += 1;
+                        }
+                    } else {
+                        cells_map.insert((q, r_ax), 0.0);
+                    }
+                }
+            }
+
+            for p in pts {
+                let key = point_to_hex(p.x, p.y, xmin, ymin, r);
+                if bounding_index.is_some() {
+                    if let Some(v) = cells_map.get_mut(&key) {
+                        *v += p.val;
+                    }
+                } else {
+                    *cells_map.entry(key).or_insert(0.0) += p.val;
+                }
+            }
+
+            let mut out = Vec::with_capacity(cells_map.len());
+            for ((q, r_ax), val) in cells_map {
+                let cx = xmin + r * 1.5 * (q as f64);
+                let cy = ymin + h * (r_ax as f64 + 0.5 * (q as f64));
+                out.push(AggregatedCell {
+                    pt: Pt { x: cx, y: cy, val },
+                    polygon: Some(hex_polygon(cx, cy, r, h)),
+                    source_idx: None,
+                });
+            }
+            Ok((out, cells_outside))
+        }
+        Aggregation::Polygons => {
+            let Some(poly_layer) = agg_polys else {
+                return Err(ToolError::Validation(
+                    "'aggregation=polygons' requires 'aggregation_polygons'".to_string(),
+                ));
+            };
+            let mut polys: Vec<(usize, &Geometry, f64, f64)> = Vec::new();
+            let mut entries = Vec::new();
+            for (fi, feat) in poly_layer.iter().enumerate() {
+                let Some(geom) = feat.geometry.as_ref() else {
+                    continue;
+                };
+                if !is_areal(geom) {
+                    continue;
+                }
+                let Some(bb) = geom.bbox() else {
+                    continue;
+                };
+                let Some(envelope) = bbox_to_aabb(bb) else {
+                    continue;
+                };
+                let Some((cx, cy)) = geometry_centroid(geom) else {
+                    continue;
+                };
+                let index = polys.len();
+                polys.push((fi, geom, cx, cy));
+                entries.push(IndexedFeature { index, envelope });
+            }
+            if polys.is_empty() {
+                return Err(ToolError::Execution(
+                    "'aggregation_polygons' contains no valid polygon features".to_string(),
+                ));
+            }
+            let tree = RTree::bulk_load(entries);
+            let mut counts = vec![0.0f64; polys.len()];
+            for p in pts {
+                let mut best: Option<usize> = None;
+                for item in tree.locate_in_envelope_intersecting(AABB::from_point([p.x, p.y])) {
+                    if best.is_some_and(|b| item.index >= b) {
+                        continue;
+                    }
+                    if geometry_contains_point(polys[item.index].1, p.x, p.y) {
+                        best = Some(item.index);
+                    }
+                }
+                if let Some(idx) = best {
+                    counts[idx] += p.val;
+                }
+            }
+            let out = polys
+                .into_iter()
+                .enumerate()
+                .map(|(i, (fi, geom, cx, cy))| AggregatedCell {
+                    pt: Pt {
+                        x: cx,
+                        y: cy,
+                        val: counts[i],
+                    },
+                    polygon: Some(geom.clone()),
+                    source_idx: Some(fi),
+                })
+                .collect();
+            Ok((out, 0))
         }
     }
 }
 
-/// Default aggregation cell size: the extent's longer side / 30 (≈900 cells).
-pub fn default_cell_size(pts: &[Pt]) -> f64 {
-    let (mut xmin, mut ymin, mut xmax, mut ymax) = (
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    );
-    for p in pts {
-        xmin = xmin.min(p.x);
-        xmax = xmax.max(p.x);
-        ymin = ymin.min(p.y);
-        ymax = ymax.max(p.y);
+/// Aggregates unit incidents into weighted points. `cell` is the grid/snap size.
+/// Fishnet/hexagon keep every cell in the extent (zeros included); snap keeps
+/// only occupied locations.
+#[cfg(test)]
+pub fn aggregate(pts: &[Pt], mode: Aggregation, cell: f64) -> Vec<Pt> {
+    aggregate_cells(pts, mode, cell, None, None)
+        .map(|(cells, _)| cells.into_iter().map(|c| c.pt).collect())
+        .unwrap_or_default()
+}
+
+/// Default aggregation cell size: the extent's longer side / 30 (~900 cells).
+/// Uses `bounding_polys` areal extent when supplied, falling back to `pts`.
+pub fn default_cell_size_for_extent(pts: &[Pt], bounding_polys: Option<&Layer>) -> f64 {
+    let ext = bounding_polys
+        .and_then(areal_extent)
+        .or_else(|| points_extent(pts));
+    match ext {
+        Some((xmin, ymin, xmax, ymax)) => ((xmax - xmin).max(ymax - ymin) / 30.0).max(1e-6),
+        None => 1e-6,
     }
-    ((xmax - xmin).max(ymax - ymin) / 30.0).max(1e-6)
+}
+
+/// Default aggregation cell size: the extent's longer side / 30 (~900 cells).
+pub fn default_cell_size(pts: &[Pt]) -> f64 {
+    default_cell_size_for_extent(pts, None)
 }
 
 fn dist2(a: &Pt, b: &Pt) -> f64 {
@@ -562,8 +1077,17 @@ fn global_g_z(pts: &[Pt], tree: &RTree<IndexedPt>, band: f64) -> f64 {
     (g - eg) / var_g.sqrt()
 }
 
-/// Getis-Ord Gi\* for every feature at `band`. Returns (z, two-sided p).
-pub fn getis_gi_star(pts: &[Pt], band: f64) -> Vec<(f64, f64)> {
+/// Local Getis-Ord Gi\* result: z-score, two-sided p-value, and neighbor count
+/// (self included, so always >= 1).
+#[derive(Clone, Copy, Debug)]
+pub struct GiStarResult {
+    pub z: f64,
+    pub p: f64,
+    pub n_neighbors: usize,
+}
+
+/// Getis-Ord Gi\* for every feature at `band`.
+pub fn getis_gi_star(pts: &[Pt], band: f64) -> Vec<GiStarResult> {
     let n = pts.len();
     let x: Vec<f64> = pts.iter().map(|p| p.val).collect();
     let nn = n as f64;
@@ -577,32 +1101,49 @@ pub fn getis_gi_star(pts: &[Pt], band: f64) -> Vec<(f64, f64)> {
         // Gi* includes the focal feature (w_ii = 1).
         let mut wsum = 1.0;
         let mut wx = x[i];
+        let mut n_neighbors = 1usize;
         for j in 0..n {
             if i != j && dist2(&pts[i], &pts[j]) <= b2 {
                 wsum += 1.0;
                 wx += x[j];
+                n_neighbors += 1;
             }
         }
         if s <= 0.0 {
-            out.push((0.0, 1.0));
+            out.push(GiStarResult {
+                z: 0.0,
+                p: 1.0,
+                n_neighbors,
+            });
             continue;
         }
         let denom = s * (((nn * wsum - wsum * wsum) / (nn - 1.0)).max(0.0)).sqrt();
         if denom <= 0.0 {
-            out.push((0.0, 1.0));
+            out.push(GiStarResult {
+                z: 0.0,
+                p: 1.0,
+                n_neighbors,
+            });
             continue;
         }
         let z = (wx - xbar * wsum) / denom;
-        out.push((z, two_sided_p(z)));
+        out.push(GiStarResult {
+            z,
+            p: two_sided_p(z),
+            n_neighbors,
+        });
     }
     out
 }
 
-/// Local result: Moran's I_i, z-score, two-sided p, and the sign of (x_i - mean).
+/// Local result: Moran's I_i, z-score, two-sided p, neighbor count (excluding
+/// self), and the sign of (x_i - mean).
+#[derive(Clone, Copy, Debug)]
 pub struct LocalMoran {
     pub i: f64,
     pub z: f64,
     pub p: f64,
+    pub n_neighbors: usize,
     pub high: bool,
 }
 
@@ -621,10 +1162,12 @@ pub fn local_moran(pts: &[Pt], band: f64) -> Vec<LocalMoran> {
     for i in 0..n {
         let mut wi = 0.0f64;
         let mut lag = 0.0f64;
+        let mut n_neighbors = 0usize;
         for j in 0..n {
             if i != j && dist2(&pts[i], &pts[j]) <= band2 {
                 wi += 1.0;
                 lag += z[j];
+                n_neighbors += 1;
             }
         }
         if m2 <= 0.0 || wi == 0.0 || !(b2.is_finite()) || n < 4 {
@@ -632,6 +1175,7 @@ pub fn local_moran(pts: &[Pt], band: f64) -> Vec<LocalMoran> {
                 i: 0.0,
                 z: 0.0,
                 p: 1.0,
+                n_neighbors,
                 high: z[i] >= 0.0,
             });
             continue;
@@ -647,6 +1191,7 @@ pub fn local_moran(pts: &[Pt], band: f64) -> Vec<LocalMoran> {
                 i: ii,
                 z: 0.0,
                 p: 1.0,
+                n_neighbors,
                 high: z[i] >= 0.0,
             });
             continue;
@@ -656,6 +1201,7 @@ pub fn local_moran(pts: &[Pt], band: f64) -> Vec<LocalMoran> {
             i: ii,
             z: zi,
             p: two_sided_p(zi),
+            n_neighbors,
             high: z[i] >= 0.0,
         });
     }
@@ -744,14 +1290,34 @@ mod tests {
     #[test]
     fn snap_aggregation_averages_coordinates_by_point_count_not_weight() {
         let pts = vec![
-            Pt { x: 10.0, y: 20.0, val: 5.0 },
-            Pt { x: 10.4, y: 20.4, val: 15.0 },
+            Pt {
+                x: 10.0,
+                y: 20.0,
+                val: 5.0,
+            },
+            Pt {
+                x: 10.4,
+                y: 20.4,
+                val: 15.0,
+            },
         ];
         let out = aggregate(&pts, Aggregation::Snap, 1.0);
         assert_eq!(out.len(), 1);
-        assert!((out[0].x - 10.2).abs() < 1e-9, "expected x=10.2, got {}", out[0].x);
-        assert!((out[0].y - 20.2).abs() < 1e-9, "expected y=20.2, got {}", out[0].y);
-        assert!((out[0].val - 20.0).abs() < 1e-9, "expected val=20.0, got {}", out[0].val);
+        assert!(
+            (out[0].x - 10.2).abs() < 1e-9,
+            "expected x=10.2, got {}",
+            out[0].x
+        );
+        assert!(
+            (out[0].y - 20.2).abs() < 1e-9,
+            "expected y=20.2, got {}",
+            out[0].y
+        );
+        assert!(
+            (out[0].val - 20.0).abs() < 1e-9,
+            "expected val=20.0, got {}",
+            out[0].val
+        );
     }
 
     /// Dense O(n^2) reference implementation of global_g_z to verify exact
@@ -842,10 +1408,26 @@ mod tests {
         }
         // Negative/mixed values and constant values.
         let mixed = vec![
-            Pt { x: 0.0, y: 0.0, val: -2.0 },
-            Pt { x: 1.0, y: 0.0, val: 2.0 },
-            Pt { x: 2.0, y: 0.0, val: 5.0 },
-            Pt { x: 3.0, y: 0.0, val: -1.0 },
+            Pt {
+                x: 0.0,
+                y: 0.0,
+                val: -2.0,
+            },
+            Pt {
+                x: 1.0,
+                y: 0.0,
+                val: 2.0,
+            },
+            Pt {
+                x: 2.0,
+                y: 0.0,
+                val: 5.0,
+            },
+            Pt {
+                x: 3.0,
+                y: 0.0,
+                val: -1.0,
+            },
         ];
         let mixed_tree = build_pt_tree(&mixed);
         let got = global_g_z(&mixed, &mixed_tree, 1.5);
@@ -853,9 +1435,21 @@ mod tests {
         assert!((got - want).abs() < 1e-12, "got {got}, want {want}");
 
         let constant = vec![
-            Pt { x: 0.0, y: 0.0, val: 3.0 },
-            Pt { x: 1.0, y: 0.0, val: 3.0 },
-            Pt { x: 2.0, y: 0.0, val: 3.0 },
+            Pt {
+                x: 0.0,
+                y: 0.0,
+                val: 3.0,
+            },
+            Pt {
+                x: 1.0,
+                y: 0.0,
+                val: 3.0,
+            },
+            Pt {
+                x: 2.0,
+                y: 0.0,
+                val: 3.0,
+            },
         ];
         let const_tree = build_pt_tree(&constant);
         assert!(global_g_z(&constant, &const_tree, 2.0).is_nan());
@@ -1098,5 +1692,82 @@ mod tests {
         assert!((ay - want_y).abs() < 1e-3, "from_a y={ay}, want {want_y}");
         assert!((bx - want_x).abs() < 1e-3, "from_b x={bx}, want {want_x}");
         assert!((by - want_y).abs() < 1e-3, "from_b y={by}, want {want_y}");
+    }
+
+    #[test]
+    fn extract_points_skips_null_nan_and_empty_geometry() {
+        use wbvector::{FieldDef, FieldType, FieldValue, GeometryType};
+
+        let mut layer = Layer::new("mixed").with_geom_type(GeometryType::Point);
+        layer.add_field(FieldDef::new("v", FieldType::Float));
+        layer
+            .add_feature(
+                Some(Geometry::point(1.0, 2.0)),
+                &[("v", FieldValue::Float(10.0))],
+            )
+            .unwrap();
+        layer
+            .add_feature(Some(Geometry::point(3.0, 4.0)), &[("v", FieldValue::Null)])
+            .unwrap();
+        layer
+            .add_feature(
+                Some(Geometry::point(5.0, 6.0)),
+                &[("v", FieldValue::Float(f64::NAN))],
+            )
+            .unwrap();
+        layer
+            .add_feature(None, &[("v", FieldValue::Float(20.0))])
+            .unwrap();
+        layer
+            .add_feature(
+                Some(Geometry::point(7.0, 8.0)),
+                &[("v", FieldValue::Float(30.0))],
+            )
+            .unwrap();
+
+        let (indexed, skipped) = extract_points_indexed(&layer, Some("v")).unwrap();
+        assert_eq!(skipped, 3);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[0].0, 0);
+        assert_eq!(indexed[1].0, 4);
+
+        let (pts, skipped2) = extract_points(&layer, Some("v")).unwrap();
+        assert_eq!(skipped2, 3);
+        assert_eq!(pts.len(), 2);
+    }
+
+    #[test]
+    fn point_to_hex_roundtrips_centers_and_rejects_runaway_grids() {
+        let h = 250.0;
+        let r = h / 3.0_f64.sqrt();
+        let (x0, y0) = (500_000.0, 7_000_000.0);
+        for q in -3..=5 {
+            for r_ax in -3..=5 {
+                let cx = x0 + r * 1.5 * (q as f64);
+                let cy = y0 + h * (r_ax as f64 + 0.5 * (q as f64));
+                assert_eq!(point_to_hex(cx, cy, x0, y0, r), (q, r_ax));
+            }
+        }
+
+        let wide = vec![
+            Pt {
+                x: 0.0,
+                y: 0.0,
+                val: 1.0,
+            },
+            Pt {
+                x: 100_000.0,
+                y: 100_000.0,
+                val: 1.0,
+            },
+        ];
+        assert!(matches!(
+            aggregate_cells(&wide, Aggregation::Fishnet, 1.0, None, None),
+            Err(ToolError::Validation(_))
+        ));
+        assert!(matches!(
+            aggregate_cells(&wide, Aggregation::Hexagon, 1.0, None, None),
+            Err(ToolError::Validation(_))
+        ));
     }
 }

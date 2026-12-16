@@ -4425,7 +4425,13 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("analysis_field", ToolParamSchema::string()),
             (
                 "aggregation",
-                ToolParamSchema::enum_values(&["fishnet", "snap"]),
+                ToolParamSchema::enum_values(&["fishnet", "hexagon", "polygons", "snap"]),
+            ),
+            ("aggregation_polygons", vector_in()),
+            ("bounding_polygons", vector_in()),
+            (
+                "output_geometry",
+                ToolParamSchema::enum_values(&["polygons", "points"]),
             ),
             ("cell_size", float()),
             ("distance_band", float()),
@@ -4436,7 +4442,13 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("analysis_field", ToolParamSchema::string()),
             (
                 "aggregation",
-                ToolParamSchema::enum_values(&["fishnet", "snap"]),
+                ToolParamSchema::enum_values(&["fishnet", "hexagon", "polygons", "snap"]),
+            ),
+            ("aggregation_polygons", vector_in()),
+            ("bounding_polygons", vector_in()),
+            (
+                "output_geometry",
+                ToolParamSchema::enum_values(&["polygons", "points"]),
             ),
             ("cell_size", float()),
             ("distance_band", float()),

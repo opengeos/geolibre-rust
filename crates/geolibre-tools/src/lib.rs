@@ -194,6 +194,7 @@ mod similarity_search;
 mod simplify_3d_line;
 mod simplify_by_circular_arcs;
 mod simplify_building;
+mod simplify_features;
 mod simplify_shared_edges;
 mod slice_raster;
 mod smooth_natural_features;
@@ -551,6 +552,7 @@ pub fn geolibre_tools() -> Vec<Box<dyn Tool>> {
         Box::new(simplify_3d_line::Simplify3dLineTool),
         Box::new(simplify_building::SimplifyBuildingTool),
         Box::new(simplify_by_circular_arcs::SimplifyByCircularArcsTool),
+        Box::new(simplify_features::SimplifyFeaturesTool),
         Box::new(simplify_shared_edges::SimplifySharedEdgesTool),
         Box::new(smooth_shared_edges::SmoothSharedEdgesTool),
         Box::new(emerging_hot_spot_analysis::EmergingHotSpotAnalysisTool),
@@ -2676,6 +2678,13 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("minimum_area", float()),
             ("keep_collapsed_points", ToolParamSchema::bool()),
             ("corner_tolerance", float()),
+        ]),
+        "simplify_features" => schemas(&[
+            ("input", vector_in()),
+            ("tolerance", float()),
+            ("preserve_topology", ToolParamSchema::bool()),
+            ("snap_tolerance", float()),
+            ("output", vector_out()),
         ]),
         "simplify_shared_edges" => schemas(&[
             ("input", vector_in()),

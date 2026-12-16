@@ -16,7 +16,7 @@ use rstar::primitives::GeomWithData;
 use rstar::RTree;
 use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
-use wbvector::{Geometry, Layer};
+use wbvector::{Coord, Geometry, Layer, Ring};
 
 /// A working point: location plus the analysis value (incident count or field).
 #[derive(Clone, Copy)]
@@ -53,49 +53,278 @@ pub fn parse_aggregation(args: &ToolArgs) -> Result<Aggregation, ToolError> {
     )
 }
 
-/// Representative coordinate of any geometry (the mean of its coordinates).
-pub fn geometry_centroid(geom: &Geometry) -> Option<(f64, f64)> {
-    let mut sx = 0.0;
-    let mut sy = 0.0;
-    let mut n = 0.0;
-    let mut acc = |x: f64, y: f64| {
-        sx += x;
-        sy += y;
-        n += 1.0;
-    };
-    match geom {
-        Geometry::Point(c) => acc(c.x, c.y),
-        Geometry::MultiPoint(cs) | Geometry::LineString(cs) => {
-            for c in cs {
-                acc(c.x, c.y);
-            }
+fn is_finite_coord(c: &Coord) -> bool {
+    c.x.is_finite() && c.y.is_finite()
+}
+
+/// Shifted weighted-average accumulator for numerical stability on large
+/// projected coordinates.
+#[derive(Default)]
+struct WeightedAcc {
+    origin: Option<(f64, f64)>,
+    wx: f64,
+    wy: f64,
+    total_w: f64,
+}
+
+impl WeightedAcc {
+    fn add(&mut self, x: f64, y: f64, w: f64) {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && w > 0.0) {
+            return;
         }
-        Geometry::MultiLineString(ls) => {
-            for l in ls {
-                for c in l {
-                    acc(c.x, c.y);
-                }
-            }
-        }
-        Geometry::Polygon { exterior, .. } => {
-            for c in exterior.coords() {
-                acc(c.x, c.y);
-            }
-        }
-        Geometry::MultiPolygon(parts) => {
-            for (ext, _) in parts {
-                for c in ext.coords() {
-                    acc(c.x, c.y);
-                }
-            }
-        }
-        _ => {}
+        let (x0, y0) = *self.origin.get_or_insert((x, y));
+        self.wx += w * (x - x0);
+        self.wy += w * (y - y0);
+        self.total_w += w;
     }
-    if n > 0.0 {
-        Some((sx / n, sy / n))
+
+    fn finish(&self) -> Option<(f64, f64, f64)> {
+        if self.total_w > 0.0 && self.total_w.is_finite() {
+            let (x0, y0) = self.origin?;
+            let cx = x0 + self.wx / self.total_w;
+            let cy = y0 + self.wy / self.total_w;
+            if cx.is_finite() && cy.is_finite() {
+                return Some((cx, cy, self.total_w));
+            }
+        }
+        None
+    }
+}
+
+fn coord_mean_iter<'a>(coords: impl IntoIterator<Item = &'a Coord>) -> Option<(f64, f64)> {
+    let mut acc = WeightedAcc::default();
+    for c in coords {
+        if is_finite_coord(c) {
+            acc.add(c.x, c.y, 1.0);
+        }
+    }
+    acc.finish().map(|(x, y, _)| (x, y))
+}
+
+fn accumulate_line_segments(acc: &mut WeightedAcc, coords: &[Coord], closed: bool) {
+    if coords.len() < 2 {
+        return;
+    }
+    let add_seg = |acc: &mut WeightedAcc, a: &Coord, b: &Coord| {
+        if !(is_finite_coord(a) && is_finite_coord(b)) {
+            return;
+        }
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len > 0.0 && len.is_finite() {
+            let mx = a.x + 0.5 * dx;
+            let my = a.y + 0.5 * dy;
+            acc.add(mx, my, len);
+        }
+    };
+    for pair in coords.windows(2) {
+        add_seg(acc, &pair[0], &pair[1]);
+    }
+    if closed {
+        add_seg(acc, &coords[coords.len() - 1], &coords[0]);
+    }
+}
+
+fn ring_area_centroid_indexed(
+    m: usize,
+    get: impl Fn(usize) -> (f64, f64),
+) -> Option<(f64, f64, f64)> {
+    if m < 3 {
+        return None;
+    }
+    let (x0, y0) = get(0);
+    let mut twice_area = 0.0;
+    let mut cx_acc = 0.0;
+    let mut cy_acc = 0.0;
+    let mut scale = 0.0;
+    for i in 0..m {
+        let (ax, ay) = get(i);
+        let (bx, by) = get((i + 1) % m);
+        let (xi, yi) = (ax - x0, ay - y0);
+        let (xj, yj) = (bx - x0, by - y0);
+        let cross = xi * yj - xj * yi;
+        twice_area += cross;
+        cx_acc += (xi + xj) * cross;
+        cy_acc += (yi + yj) * cross;
+        scale += xi.abs() * yj.abs() + xj.abs() * yi.abs();
+    }
+    if !twice_area.is_finite() || twice_area.abs() <= 1e-12 * scale {
+        return None;
+    }
+    let area = 0.5 * twice_area.abs();
+    let cx = x0 + cx_acc / (3.0 * twice_area);
+    let cy = y0 + cy_acc / (3.0 * twice_area);
+    if area.is_finite() && area > 0.0 && cx.is_finite() && cy.is_finite() {
+        Some((cx, cy, area))
     } else {
         None
     }
+}
+
+/// Area-weighted centroid and unsigned area `(cx, cy, area)` of a single ring
+/// (open or closed). Translates vertices relative to the first finite vertex
+/// before computing the shoelace sum to preserve precision on large projected
+/// coordinates.
+fn ring_area_centroid(coords: &[Coord]) -> Option<(f64, f64, f64)> {
+    if coords.len() < 3 {
+        return None;
+    }
+    if coords.iter().all(is_finite_coord) {
+        ring_area_centroid_indexed(coords.len(), |i| (coords[i].x, coords[i].y))
+    } else {
+        let finite: Vec<(f64, f64)> = coords
+            .iter()
+            .filter(|c| is_finite_coord(c))
+            .map(|c| (c.x, c.y))
+            .collect();
+        ring_area_centroid_indexed(finite.len(), |i| finite[i])
+    }
+}
+
+/// Area-weighted centroid and net area `(cx, cy, net_area)` of a polygon with
+/// interior holes subtracted regardless of ring winding order.
+fn polygon_area_centroid(exterior: &Ring, interiors: &[Ring]) -> Option<(f64, f64, f64)> {
+    let (ex, ey, ea) = ring_area_centroid(exterior.coords())?;
+    let mut net_area = ea;
+    let mut wx = 0.0;
+    let mut wy = 0.0;
+    for hole in interiors {
+        if let Some((hx, hy, ha)) = ring_area_centroid(hole.coords()) {
+            net_area -= ha;
+            wx -= ha * (hx - ex);
+            wy -= ha * (hy - ey);
+        }
+    }
+    if !net_area.is_finite() || net_area <= 1e-12 * ea {
+        return None;
+    }
+    let cx = ex + wx / net_area;
+    let cy = ey + wy / net_area;
+    if cx.is_finite() && cy.is_finite() {
+        Some((cx, cy, net_area))
+    } else {
+        None
+    }
+}
+
+fn accumulate_geometry(
+    geom: &Geometry,
+    areal: &mut WeightedAcc,
+    linear: &mut WeightedAcc,
+    puntal: &mut WeightedAcc,
+) {
+    match geom {
+        Geometry::Point(c) => {
+            if is_finite_coord(c) {
+                puntal.add(c.x, c.y, 1.0);
+            }
+        }
+        Geometry::MultiPoint(cs) => {
+            for c in cs {
+                if is_finite_coord(c) {
+                    puntal.add(c.x, c.y, 1.0);
+                }
+            }
+        }
+        Geometry::LineString(cs) => {
+            let mut seg = WeightedAcc::default();
+            accumulate_line_segments(&mut seg, cs, false);
+            if let Some((cx, cy, len)) = seg.finish() {
+                linear.add(cx, cy, len);
+            } else if let Some((cx, cy)) = coord_mean_iter(cs.iter()) {
+                puntal.add(cx, cy, 1.0);
+            }
+        }
+        Geometry::MultiLineString(ls) => {
+            let mut seg = WeightedAcc::default();
+            for l in ls {
+                accumulate_line_segments(&mut seg, l, false);
+            }
+            if let Some((cx, cy, len)) = seg.finish() {
+                linear.add(cx, cy, len);
+            } else if let Some((cx, cy)) = coord_mean_iter(ls.iter().flat_map(|l| l.iter())) {
+                puntal.add(cx, cy, 1.0);
+            }
+        }
+        Geometry::Polygon {
+            exterior,
+            interiors,
+        } => {
+            if let Some((cx, cy, area)) = polygon_area_centroid(exterior, interiors) {
+                areal.add(cx, cy, area);
+            } else {
+                let mut seg = WeightedAcc::default();
+                accumulate_line_segments(&mut seg, exterior.coords(), true);
+                if let Some((cx, cy, len)) = seg.finish() {
+                    linear.add(cx, cy, len);
+                } else if let Some((cx, cy)) = coord_mean_iter(exterior.coords().iter())
+                    .or_else(|| coord_mean_iter(interiors.iter().flat_map(|r| r.coords().iter())))
+                {
+                    puntal.add(cx, cy, 1.0);
+                }
+            }
+        }
+        Geometry::MultiPolygon(parts) => {
+            let mut area_acc = WeightedAcc::default();
+            for (ext, holes) in parts {
+                if let Some((cx, cy, area)) = polygon_area_centroid(ext, holes) {
+                    area_acc.add(cx, cy, area);
+                }
+            }
+            if let Some((cx, cy, area)) = area_acc.finish() {
+                areal.add(cx, cy, area);
+            } else {
+                let mut seg = WeightedAcc::default();
+                for (ext, _) in parts {
+                    accumulate_line_segments(&mut seg, ext.coords(), true);
+                }
+                if let Some((cx, cy, len)) = seg.finish() {
+                    linear.add(cx, cy, len);
+                } else if let Some((cx, cy)) = coord_mean_iter(
+                    parts.iter().flat_map(|(ext, _)| ext.coords().iter()),
+                )
+                .or_else(|| {
+                    coord_mean_iter(
+                        parts
+                            .iter()
+                            .flat_map(|(_, holes)| holes.iter())
+                            .flat_map(|r| r.coords().iter()),
+                    )
+                }) {
+                    puntal.add(cx, cy, 1.0);
+                }
+            }
+        }
+        Geometry::GeometryCollection(gs) => {
+            for g in gs {
+                accumulate_geometry(g, areal, linear, puntal);
+            }
+        }
+    }
+}
+
+/// Geometric centroid of any geometry:
+/// - `Point`: coordinates if finite.
+/// - `MultiPoint`: coordinate mean of finite vertices.
+/// - `LineString` / `MultiLineString`: length-weighted centroid across finite
+///   segments, falling back to coordinate mean when total length is zero.
+/// - `Polygon` / `MultiPolygon`: area-weighted centroid with interior holes
+///   subtracted regardless of winding order, falling back to exterior edge
+///   length-weighted centroid and then finite vertex mean for degenerate
+///   zero-area polygons.
+/// - `GeometryCollection`: OGC dimension precedence (areal, then linear, then
+///   puntal/fallback).
+pub fn geometry_centroid(geom: &Geometry) -> Option<(f64, f64)> {
+    let mut areal = WeightedAcc::default();
+    let mut linear = WeightedAcc::default();
+    let mut puntal = WeightedAcc::default();
+    accumulate_geometry(geom, &mut areal, &mut linear, &mut puntal);
+    areal
+        .finish()
+        .or_else(|| linear.finish())
+        .or_else(|| puntal.finish())
+        .map(|(x, y, _)| (x, y))
 }
 
 /// Extracts working points from a layer. With `field`, each feature becomes a
@@ -630,5 +859,221 @@ mod tests {
         ];
         let const_tree = build_pt_tree(&constant);
         assert!(global_g_z(&constant, &const_tree, 2.0).is_nan());
+    }
+
+    fn ring_of(pts: &[(f64, f64)]) -> Ring {
+        Ring::new(pts.iter().map(|&(x, y)| Coord::xy(x, y)).collect())
+    }
+
+    #[test]
+    fn geometry_centroid_l_shape_polygon() {
+        // 80x80 km square minus upper-right 40x40 km corner.
+        // Vertex mean of the 6 vertices is (40_000, 40_000); true area centroid is (100_000/3, 100_000/3).
+        let open = Geometry::Polygon {
+            exterior: ring_of(&[
+                (0.0, 0.0),
+                (80_000.0, 0.0),
+                (80_000.0, 40_000.0),
+                (40_000.0, 40_000.0),
+                (40_000.0, 80_000.0),
+                (0.0, 80_000.0),
+            ]),
+            interiors: vec![],
+        };
+        let (cx, cy) = geometry_centroid(&open).unwrap();
+        let expected = 100_000.0 / 3.0;
+        assert!((cx - expected).abs() < 1e-6, "got cx={cx}, want {expected}");
+        assert!((cy - expected).abs() < 1e-6, "got cy={cy}, want {expected}");
+
+        // Closed ring with CW winding should give the identical centroid.
+        let closed_cw = Geometry::Polygon {
+            exterior: ring_of(&[
+                (0.0, 0.0),
+                (0.0, 80_000.0),
+                (40_000.0, 80_000.0),
+                (40_000.0, 40_000.0),
+                (80_000.0, 40_000.0),
+                (80_000.0, 0.0),
+                (0.0, 0.0),
+            ]),
+            interiors: vec![],
+        };
+        let (cx2, cy2) = geometry_centroid(&closed_cw).unwrap();
+        assert!(
+            (cx2 - expected).abs() < 1e-6,
+            "got cx2={cx2}, want {expected}"
+        );
+        assert!(
+            (cy2 - expected).abs() < 1e-6,
+            "got cy2={cy2}, want {expected}"
+        );
+    }
+
+    #[test]
+    fn geometry_centroid_polygon_with_hole_winding_independent() {
+        // Exterior: 10x10 square [0, 10] x [0, 10], area 100, centroid (5, 5).
+        // Off-center hole: 4x4 square [6, 10] x [6, 10], area 16, centroid (8, 8).
+        // Net area = 84; centroid = ((100*5 - 16*8)/84, (100*5 - 16*8)/84) = (31/7, 31/7).
+        let ext = ring_of(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 0.0),
+        ]);
+        let hole_cw = ring_of(&[
+            (6.0, 6.0),
+            (6.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 6.0),
+            (6.0, 6.0),
+        ]);
+        let hole_ccw = ring_of(&[
+            (6.0, 6.0),
+            (10.0, 6.0),
+            (10.0, 10.0),
+            (6.0, 10.0),
+            (6.0, 6.0),
+        ]);
+
+        let expected = 31.0 / 7.0;
+        for hole in [hole_cw, hole_ccw] {
+            let poly = Geometry::Polygon {
+                exterior: ext.clone(),
+                interiors: vec![hole],
+            };
+            let (cx, cy) = geometry_centroid(&poly).unwrap();
+            assert!(
+                (cx - expected).abs() < 1e-12,
+                "got cx={cx}, want {expected}"
+            );
+            assert!(
+                (cy - expected).abs() < 1e-12,
+                "got cy={cy}, want {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_centroid_multipolygon_area_weighted() {
+        // 10x10 square at [0, 10] x [0, 10] (area 100, centroid (5, 5))
+        // plus 2x2 square at [20, 22] x [0, 2] (area 4, centroid (21, 1)).
+        // Combined: cx = (100*5 + 4*21)/104 = 584/104, cy = (100*5 + 4*1)/104 = 504/104.
+        let mp = Geometry::MultiPolygon(vec![
+            (
+                ring_of(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+                vec![],
+            ),
+            (
+                ring_of(&[(20.0, 0.0), (22.0, 0.0), (22.0, 2.0), (20.0, 2.0)]),
+                vec![],
+            ),
+        ]);
+        let (cx, cy) = geometry_centroid(&mp).unwrap();
+        let want_x = 584.0 / 104.0;
+        let want_y = 504.0 / 104.0;
+        assert!((cx - want_x).abs() < 1e-12, "got cx={cx}, want {want_x}");
+        assert!((cy - want_y).abs() < 1e-12, "got cy={cy}, want {want_y}");
+    }
+
+    #[test]
+    fn geometry_centroid_linestring_length_weighted() {
+        // Segment [0, 10] on x-axis with many dense vertices in [0, 2] and one long segment [2, 10].
+        // Vertex mean would be heavily pulled left (< 2.5); true length-weighted midpoint is (5.0, 0.0).
+        let line = Geometry::LineString(vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(0.2, 0.0),
+            Coord::xy(0.4, 0.0),
+            Coord::xy(0.6, 0.0),
+            Coord::xy(0.8, 0.0),
+            Coord::xy(1.0, 0.0),
+            Coord::xy(1.5, 0.0),
+            Coord::xy(2.0, 0.0),
+            Coord::xy(10.0, 0.0),
+        ]);
+        let (cx, cy) = geometry_centroid(&line).unwrap();
+        assert!((cx - 5.0).abs() < 1e-12, "got cx={cx}, want 5.0");
+        assert!(cy.abs() < 1e-12, "got cy={cy}, want 0.0");
+
+        // Zero-length linestring falls back to coordinate mean.
+        let deg = Geometry::LineString(vec![Coord::xy(3.0, 4.0), Coord::xy(3.0, 4.0)]);
+        assert_eq!(geometry_centroid(&deg), Some((3.0, 4.0)));
+    }
+
+    #[test]
+    fn geometry_centroid_large_projected_coordinates_precision() {
+        let ox = 500_000.0;
+        let oy = 7_000_000.0;
+        // 1x1 m L-shape offset by UTM-scale coordinates (500_000, 7_000_000).
+        // L-shape is [0, 2] x [0, 2] minus [1, 2] x [1, 2], centroid offset is (5/6, 5/6).
+        let poly = Geometry::Polygon {
+            exterior: ring_of(&[
+                (ox, oy),
+                (ox + 2.0, oy),
+                (ox + 2.0, oy + 1.0),
+                (ox + 1.0, oy + 1.0),
+                (ox + 1.0, oy + 2.0),
+                (ox, oy + 2.0),
+                (ox, oy),
+            ]),
+            interiors: vec![],
+        };
+        let (cx, cy) = geometry_centroid(&poly).unwrap();
+        let want_x = ox + 5.0 / 6.0;
+        let want_y = oy + 5.0 / 6.0;
+        assert!((cx - want_x).abs() < 1e-9, "got cx={cx}, want {want_x}");
+        assert!((cy - want_y).abs() < 1e-9, "got cy={cy}, want {want_y}");
+    }
+
+    #[test]
+    fn geometry_centroid_empty_degenerate_and_collection() {
+        assert_eq!(geometry_centroid(&Geometry::MultiPoint(vec![])), None);
+        assert_eq!(geometry_centroid(&Geometry::LineString(vec![])), None);
+        assert_eq!(geometry_centroid(&Geometry::MultiLineString(vec![])), None);
+        assert_eq!(
+            geometry_centroid(&Geometry::Polygon {
+                exterior: Ring::new(vec![]),
+                interiors: vec![],
+            }),
+            None
+        );
+        assert_eq!(geometry_centroid(&Geometry::MultiPolygon(vec![])), None);
+        assert_eq!(
+            geometry_centroid(&Geometry::GeometryCollection(vec![])),
+            None
+        );
+        assert_eq!(
+            geometry_centroid(&Geometry::Point(Coord::xy(f64::NAN, 1.0))),
+            None
+        );
+
+        // Degenerate collinear polygon falls back to exterior edge length-weighted centroid.
+        let collinear = Geometry::Polygon {
+            exterior: ring_of(&[(0.0, 0.0), (2.0, 0.0), (10.0, 0.0), (0.0, 0.0)]),
+            interiors: vec![],
+        };
+        let (cx, cy) = geometry_centroid(&collinear).unwrap();
+        assert!((cx - 5.0).abs() < 1e-12, "got cx={cx}, want 5.0");
+        assert!(cy.abs() < 1e-12, "got cy={cy}, want 0.0");
+
+        // GeometryCollection OGC precedence: polygon beats line and point.
+        let gc_areal = Geometry::GeometryCollection(vec![
+            Geometry::Point(Coord::xy(1000.0, 1000.0)),
+            Geometry::LineString(vec![Coord::xy(100.0, 0.0), Coord::xy(200.0, 0.0)]),
+            Geometry::Polygon {
+                exterior: ring_of(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+                interiors: vec![],
+            },
+        ]);
+        let (ax, ay) = geometry_centroid(&gc_areal).unwrap();
+        assert!((ax - 5.0).abs() < 1e-12 && (ay - 5.0).abs() < 1e-12);
+
+        // GeometryCollection OGC precedence: line beats point.
+        let gc_linear = Geometry::GeometryCollection(vec![
+            Geometry::Point(Coord::xy(1000.0, 1000.0)),
+            Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord::xy(10.0, 0.0)]),
+        ]);
+        let (lx, ly) = geometry_centroid(&gc_linear).unwrap();
+        assert!((lx - 5.0).abs() < 1e-12 && ly.abs() < 1e-12);
     }
 }

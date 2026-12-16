@@ -27,6 +27,7 @@ use wbcore::{
 use wbvector::Geometry;
 
 use crate::common::write_text_output;
+use crate::hotspot_common::geometry_centroid;
 use crate::vector_common::{load_input_layer, parse_optional_str};
 
 pub struct CalculateDistanceBandTool;
@@ -42,7 +43,7 @@ impl Tool for CalculateDistanceBandTool {
             params: vec![
                 ToolParamSpec {
                     name: "input",
-                    description: "Input point/feature vector layer (projected CRS; distances in its units).",
+                    description: "Input vector layer (points, lines, or polygons; projected CRS; non-point geometries are measured from their centroids).",
                     required: true,
                 },
                 ToolParamSpec {
@@ -94,38 +95,52 @@ impl Tool for CalculateDistanceBandTool {
         let layer = load_input_layer(input)?;
 
         // Representative point per feature; remember which feature it came from.
-        // Non-point/multipoint geometries have no representative location and are
-        // skipped; the count is surfaced so the band isn't silently computed over
-        // a subset (which would mislead threshold selection).
+        // Non-point geometries (polygons, lines, multipoints, collections) are
+        // measured from their geometric centroid; empty or non-finite geometries
+        // are skipped and counted in `skipped_no_location`.
         let mut pts: Vec<[f64; 2]> = Vec::new();
         let mut feat_of: Vec<usize> = Vec::new();
-        let mut skipped_non_point = 0usize;
+        let mut skipped_no_location = 0usize;
+        let mut centroid_features = 0usize;
         for (fi, feature) in layer.features.iter().enumerate() {
-            if let Some((x, y)) = feature.geometry.as_ref().and_then(point_xy) {
-                pts.push([x, y]);
-                feat_of.push(fi);
-            } else {
-                skipped_non_point += 1;
+            if let Some(geom) = feature.geometry.as_ref() {
+                if let Some((x, y)) = geometry_centroid(geom) {
+                    if !matches!(geom, Geometry::Point(_)) {
+                        centroid_features += 1;
+                    }
+                    pts.push([x, y]);
+                    feat_of.push(fi);
+                    continue;
+                }
             }
+            skipped_no_location += 1;
         }
-        if skipped_non_point > 0 {
+        if skipped_no_location > 0 {
             ctx.progress.info(&format!(
-                "skipped {skipped_non_point} non-point feature(s) with no representative location"
+                "skipped {skipped_no_location} feature(s) with empty or non-finite geometry"
             ));
         }
         let n = pts.len();
         if n <= prm.neighbors {
             return Err(ToolError::Execution(format!(
-                "need more than 'neighbors' ({}) point features, found {n}",
+                "need more than 'neighbors' ({}) features with a location, found {n}",
                 prm.neighbors
             )));
         }
 
-        ctx.progress.info(&format!(
-            "{n} point(s), {}-nearest, {} distance",
-            prm.neighbors,
-            prm.method.label()
-        ));
+        if centroid_features > 0 {
+            ctx.progress.info(&format!(
+                "{n} feature(s) ({centroid_features} measured from centroid), {}-nearest, {} distance",
+                prm.neighbors,
+                prm.method.label()
+            ));
+        } else {
+            ctx.progress.info(&format!(
+                "{n} feature(s), {}-nearest, {} distance",
+                prm.neighbors,
+                prm.method.label()
+            ));
+        }
 
         // kd-tree over the representative points.
         let mut tree: KdTree<f64, usize, [f64; 2]> = KdTree::new(2);
@@ -189,11 +204,15 @@ impl Tool for CalculateDistanceBandTool {
         let mut outputs = BTreeMap::new();
         outputs.insert("neighbors".to_string(), json!(prm.neighbors));
         outputs.insert("feature_count".to_string(), json!(n));
+        outputs.insert("centroid_features".to_string(), json!(centroid_features));
         outputs.insert("min_distance".to_string(), json!(mn));
         outputs.insert("avg_distance".to_string(), json!(avg));
         outputs.insert("max_distance".to_string(), json!(mx));
         outputs.insert("distance_method".to_string(), json!(prm.method.label()));
-        outputs.insert("skipped_non_point".to_string(), json!(skipped_non_point));
+        outputs.insert(
+            "skipped_no_location".to_string(),
+            json!(skipped_no_location),
+        );
         if let Some(p) = out_path {
             outputs.insert("output".to_string(), json!(p));
         }
@@ -204,20 +223,6 @@ impl Tool for CalculateDistanceBandTool {
 /// L1 (Manhattan) distance for the kd-tree query.
 fn manhattan(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum()
-}
-
-fn point_xy(geom: &Geometry) -> Option<(f64, f64)> {
-    match geom {
-        Geometry::Point(c) => Some((c.x, c.y)),
-        Geometry::MultiPoint(cs) if !cs.is_empty() => {
-            let n = cs.len() as f64;
-            Some((
-                cs.iter().map(|c| c.x).sum::<f64>() / n,
-                cs.iter().map(|c| c.y).sum::<f64>() / n,
-            ))
-        }
-        _ => None,
-    }
 }
 
 // ── Parameters ──────────────────────────────────────────────────────────────
@@ -295,7 +300,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
 mod tests {
     use super::*;
     use wbcore::{AllowAllCapabilities, ProgressSink};
-    use wbvector::{memory_store, GeometryType, Layer};
+    use wbvector::{memory_store, Coord, GeometryType, Layer, Ring};
 
     struct NullProgress;
     impl ProgressSink for NullProgress {}
@@ -332,6 +337,8 @@ mod tests {
         assert!((out.outputs["min_distance"].as_f64().unwrap() - 1.0).abs() < 1e-9);
         assert!((out.outputs["max_distance"].as_f64().unwrap() - 1.0).abs() < 1e-9);
         assert!((out.outputs["avg_distance"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(out.outputs["centroid_features"].as_u64().unwrap(), 0);
+        assert_eq!(out.outputs["skipped_no_location"].as_u64().unwrap(), 0);
     }
 
     /// 2nd-nearest neighbour on the same chain: interior points have their 2nd
@@ -382,5 +389,145 @@ mod tests {
         assert!(bad(json!({ "input": "a.geojson", "neighbors": 0 })).is_err());
         assert!(bad(json!({ "input": "a.geojson", "neighbors": -2 })).is_err());
         assert!(bad(json!({ "input": "a.geojson", "neighbors": 3.0 })).is_ok());
+    }
+
+    fn ring_of(pts: &[(f64, f64)]) -> Ring {
+        Ring::new(pts.iter().map(|&(x, y)| Coord::xy(x, y)).collect())
+    }
+
+    /// Issue #696: 12 polygons on a 4x3 grid spaced by 100 km, alternating
+    /// 80x40 km rectangles and 80x80 km L-shapes (40x40 km corner cut out).
+    /// True area-weighted centroids yield min = avg = max = 94280.904158 m
+    /// (vertex mean would yield 100000.0 m).
+    #[test]
+    fn polygon_layer_uses_area_centroids() {
+        let mut l = Layer::new("polys")
+            .with_geom_type(GeometryType::Polygon)
+            .with_crs_epsg(5070);
+        for i in 0..12 {
+            let x0 = (i % 4) as f64 * 100_000.0;
+            let y0 = (i / 4) as f64 * 100_000.0;
+            let exterior = if i % 2 == 0 {
+                ring_of(&[
+                    (x0, y0),
+                    (x0 + 80_000.0, y0),
+                    (x0 + 80_000.0, y0 + 40_000.0),
+                    (x0, y0 + 40_000.0),
+                    (x0, y0),
+                ])
+            } else {
+                ring_of(&[
+                    (x0, y0),
+                    (x0 + 80_000.0, y0),
+                    (x0 + 80_000.0, y0 + 40_000.0),
+                    (x0 + 40_000.0, y0 + 40_000.0),
+                    (x0 + 40_000.0, y0 + 80_000.0),
+                    (x0, y0 + 80_000.0),
+                    (x0, y0),
+                ])
+            };
+            l.add_feature(
+                Some(Geometry::Polygon {
+                    exterior,
+                    interiors: vec![],
+                }),
+                &[],
+            )
+            .unwrap();
+        }
+        let id = memory_store::put_vector(l);
+        let path = memory_store::make_vector_memory_path(&id);
+
+        let out = run(json!({ "input": path, "neighbors": 1 }));
+        let expected = 94_280.904_158;
+        assert!((out.outputs["min_distance"].as_f64().unwrap() - expected).abs() < 0.1);
+        assert!((out.outputs["avg_distance"].as_f64().unwrap() - expected).abs() < 0.1);
+        assert!((out.outputs["max_distance"].as_f64().unwrap() - expected).abs() < 0.1);
+        assert_eq!(out.outputs["feature_count"].as_u64().unwrap(), 12);
+        assert_eq!(out.outputs["centroid_features"].as_u64().unwrap(), 12);
+        assert_eq!(out.outputs["skipped_no_location"].as_u64().unwrap(), 0);
+    }
+
+    /// LineString features are measured from their length-weighted centroids,
+    /// not their vertex means.
+    #[test]
+    fn linestring_layer_uses_length_weighted_centroids() {
+        let mut l = Layer::new("lines")
+            .with_geom_type(GeometryType::LineString)
+            .with_crs_epsg(3857);
+        // Line 1: [0, 10] along x-axis with dense vertices near x=0; true centroid is (5, 0).
+        l.add_feature(
+            Some(Geometry::LineString(vec![
+                Coord::xy(0.0, 0.0),
+                Coord::xy(0.1, 0.0),
+                Coord::xy(0.2, 0.0),
+                Coord::xy(0.3, 0.0),
+                Coord::xy(0.4, 0.0),
+                Coord::xy(10.0, 0.0),
+            ])),
+            &[],
+        )
+        .unwrap();
+        // Line 2: [20, 30] along x-axis; true centroid is (25, 0). Distance to Line 1 is 20.0.
+        l.add_feature(
+            Some(Geometry::LineString(vec![
+                Coord::xy(20.0, 0.0),
+                Coord::xy(30.0, 0.0),
+            ])),
+            &[],
+        )
+        .unwrap();
+        let id = memory_store::put_vector(l);
+        let path = memory_store::make_vector_memory_path(&id);
+
+        let out = run(json!({ "input": path, "neighbors": 1 }));
+        assert!((out.outputs["min_distance"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert!((out.outputs["avg_distance"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert!((out.outputs["max_distance"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(out.outputs["feature_count"].as_u64().unwrap(), 2);
+        assert_eq!(out.outputs["centroid_features"].as_u64().unwrap(), 2);
+        assert_eq!(out.outputs["skipped_no_location"].as_u64().unwrap(), 0);
+    }
+
+    /// Empty and missing geometries are counted in `skipped_no_location` while
+    /// valid features still succeed.
+    #[test]
+    fn skips_empty_and_missing_geometries() {
+        let mut l = Layer::new("mixed")
+            .with_geom_type(GeometryType::Polygon)
+            .with_crs_epsg(3857);
+        l.add_feature(None, &[]).unwrap();
+        l.add_feature(
+            Some(Geometry::Polygon {
+                exterior: Ring::new(vec![]),
+                interiors: vec![],
+            }),
+            &[],
+        )
+        .unwrap();
+        l.add_feature(
+            Some(Geometry::Polygon {
+                exterior: ring_of(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+                interiors: vec![],
+            }),
+            &[],
+        )
+        .unwrap();
+        l.add_feature(
+            Some(Geometry::Polygon {
+                exterior: ring_of(&[(100.0, 0.0), (110.0, 0.0), (110.0, 10.0), (100.0, 10.0)]),
+                interiors: vec![],
+            }),
+            &[],
+        )
+        .unwrap();
+        let id = memory_store::put_vector(l);
+        let path = memory_store::make_vector_memory_path(&id);
+
+        let out = run(json!({ "input": path, "neighbors": 1 }));
+        assert_eq!(out.outputs["feature_count"].as_u64().unwrap(), 2);
+        assert_eq!(out.outputs["centroid_features"].as_u64().unwrap(), 2);
+        assert_eq!(out.outputs["skipped_no_location"].as_u64().unwrap(), 2);
+        assert!((out.outputs["max_distance"].as_f64().unwrap() - 100.0).abs() < 1e-9);
     }
 }

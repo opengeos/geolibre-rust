@@ -16,7 +16,8 @@
 //!    irradiance `I0·E0·τ^m` (air mass `m = 1/sin(alt)`) projected onto the slope
 //!    via the incidence angle and zeroed where the terrain horizon blocks the
 //!    sun, plus an isotropic diffuse term weighted by the sky-view factor.
-//! 4. Instantaneous irradiance × the time step (and × the day sampling interval)
+//! 4. Instantaneous irradiance × the time step (and × the days each sampled day
+//!    stands for)
 //!    accumulates to the period total; `direct_output` / `diffuse_output` split
 //!    the components.
 //!
@@ -88,7 +89,7 @@ impl Tool for SolarRadiationTool {
                 },
                 ToolParamSpec {
                     name: "day_interval",
-                    description: "Sample every this many days across the range (each sample represents that many days). Default: span/12 (about 12 samples).",
+                    description: "Sample every this many days across the range (each sample is the middle day of a block of that many days; the last block ends at end_day). Default: span/12 (about 12 samples).",
                     required: false,
                 },
                 ToolParamSpec {
@@ -190,12 +191,7 @@ impl Tool for SolarRadiationTool {
         let (d0, d1) = (prm.start_day, prm.end_day);
         let span = (d1 - d0 + 1).max(1);
         let day_interval = prm.day_interval.unwrap_or((span / 12).max(1));
-        let mut sample_days = Vec::new();
-        let mut d = d0;
-        while d <= d1 {
-            sample_days.push(d);
-            d += day_interval;
-        }
+        let sample_days = sample_schedule(d0, d1, day_interval);
 
         ctx.progress.info(&format!(
             "integrating {} sample day(s) x ~{:.0} step(s)/day",
@@ -208,7 +204,8 @@ impl Tool for SolarRadiationTool {
         let mut direct = vec![0.0f64; n];
         let mut diffuse = vec![0.0f64; n];
 
-        for &day in &sample_days {
+        for &(day, weight) in &sample_days {
+            let days = weight as f64;
             let decl = declination(day);
             let e0 = 1.0 + 0.033 * (2.0 * PI * day as f64 / 365.0).cos();
             let i_ext = SOLAR_CONSTANT * e0;
@@ -237,9 +234,9 @@ impl Tool for SolarRadiationTool {
                             dni * cos_i.max(0.0)
                         };
                         let dif = dhi * svf[idx];
-                        let e = (dir + dif) * prm.time_step * day_interval as f64;
-                        direct[idx] += dir * prm.time_step * day_interval as f64;
-                        diffuse[idx] += dif * prm.time_step * day_interval as f64;
+                        let e = (dir + dif) * prm.time_step * days;
+                        direct[idx] += dir * prm.time_step * days;
+                        diffuse[idx] += dif * prm.time_step * days;
                         total[idx] += e;
                     }
                 }
@@ -440,6 +437,22 @@ fn resolve_latitude(dem: &Raster, param: Option<f64>) -> Result<f64, ToolError> 
             "cannot derive latitude from this CRS; pass 'latitude' in degrees".to_string(),
         )),
     }
+}
+
+/// Splits days `d0..=d1` into blocks of `interval` days and returns, for each
+/// block, the day that samples it (the block's middle day) and the number of
+/// days it stands for. The last block is cut at `d1`, so the weights always add
+/// up to the span and no day is counted twice.
+fn sample_schedule(d0: i64, d1: i64, interval: i64) -> Vec<(i64, i64)> {
+    let interval = interval.max(1);
+    let mut samples = Vec::new();
+    let mut start = d0;
+    while start <= d1 {
+        let weight = interval.min(d1 - start + 1);
+        samples.push((start + (weight - 1) / 2, weight));
+        start += interval;
+    }
+    samples
 }
 
 // ── Parameters ────────────────────────────────────────────────────────────────
@@ -702,6 +715,48 @@ mod tests {
             (2000.0..12000.0).contains(&e),
             "flat summer daily total {e} Wh/m² is outside the plausible 2-12 kWh range"
         );
+    }
+
+    /// The default day sampling counts each day of the range once, so a yearly
+    /// total matches the daily-sampled one within sampling error (#690). Before
+    /// the fix, 13 samples of 30 days counted 390 days in a 365-day year.
+    #[test]
+    fn default_day_sampling_matches_daily_total() {
+        let flat = tilted_dem(10, 10, 0.0, 0.0);
+        let common = json!({
+            "dem": flat, "start_day": 1, "end_day": 365, "time_step": 1.0,
+            "latitude": -22.6, "horizon_distance": 3,
+        });
+        let (_o1, r_default) = run(common.clone());
+        let (_o2, r_daily) = run({
+            let mut m = common.clone();
+            m["day_interval"] = json!(1);
+            m
+        });
+        let (e_default, e_daily) = (mean(&r_default), mean(&r_daily));
+        let rel = (e_default - e_daily).abs() / e_daily;
+        assert!(
+            rel < 0.005,
+            "default sampling total {e_default} differs from daily total {e_daily} by {:.2}%",
+            rel * 100.0
+        );
+    }
+
+    /// Every day of the range is counted exactly once, whatever the interval.
+    #[test]
+    fn sample_schedule_weights_add_up_to_the_span() {
+        for interval in [1, 7, 30, 73, 400] {
+            let s = sample_schedule(1, 365, interval);
+            let days: i64 = s.iter().map(|&(_, w)| w).sum();
+            assert_eq!(days, 365, "interval {interval} counts {days} days");
+        }
+        // 1..=365 by 30: twelve full blocks, then days 361..=365 sampled at 363.
+        let s = sample_schedule(1, 365, 30);
+        assert_eq!(s.len(), 13);
+        assert_eq!(s[0], (15, 30));
+        assert_eq!(*s.last().unwrap(), (363, 5));
+        // A single day is sampled on that day.
+        assert_eq!(sample_schedule(172, 172, 1), vec![(172, 1)]);
     }
 
     #[test]

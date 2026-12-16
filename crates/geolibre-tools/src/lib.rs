@@ -166,6 +166,7 @@ mod pivot_table;
 mod pmtiles_extract;
 mod point_statistics;
 mod points_to_line;
+mod polygon_adjacency;
 mod polygon_neighbors;
 mod polygonize;
 mod raster_normalize;
@@ -3197,6 +3198,10 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
                 ToolParamSchema::enum_values(&["edge", "edge_or_corner"]),
             ),
             ("snap_tolerance", float()),
+            (
+                "balance",
+                ToolParamSchema::enum_values(&["count", "area", "distance", "none"]),
+            ),
         ]),
         "dice" => schemas(&[
             ("input", vector_in()),

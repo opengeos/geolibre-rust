@@ -6,26 +6,28 @@
 //! region-merge heuristics — and the shared-edge machinery already exists inside
 //! `eliminate_polygons` / `simplify_shared_edges`; this exposes it as a table.
 //!
-//! Every polygon boundary is decomposed into undirected edges (endpoint-keyed,
-//! optionally snapped to a grid so near-coincident borders match). For each edge
-//! shared by two features their pair accumulates that edge's length; every
-//! vertex shared by two features contributes to their node count. The result is
-//! one row per neighbouring pair — `src_id, nbr_id, length, node_count` — where
-//! `length > 0` marks edge (rook) neighbours and `length == 0, node_count > 0`
-//! marks node-only (corner) neighbours. `both_sides` emits each pair once or in
-//! both directions (ArcGIS-compatible). Output is a geometry-less attribute
-//! table (or a CSV when the path ends in `.csv`).
+//! Every polygon boundary is decomposed into segments indexed in an R-tree.
+//! Collinear overlapping segments between two features accumulate shared border
+//! length (including T-junctions where one side carries an extra intermediate
+//! vertex), and boundary touch points contribute to their distinct node count.
+//! The result is one row per neighbouring pair (`src_id, nbr_id, length,
+//! node_count`) where `length > 0` marks edge (rook) neighbours and
+//! `length == 0, node_count > 0` marks node-only (corner) neighbours.
+//! `both_sides` emits each pair once or in both directions (ArcGIS-compatible).
+//! Output is a geometry-less attribute table (or a CSV when the path ends in
+//! `.csv`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
+use wbvector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 
 use crate::common::write_text_output;
+use crate::polygon_adjacency::compute_polygon_neighbors;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 pub struct PolygonNeighborsTool;
@@ -61,7 +63,7 @@ impl Tool for PolygonNeighborsTool {
                 },
                 ToolParamSpec {
                     name: "snap_tolerance",
-                    description: "Quantize vertices onto a grid of this size (CRS units) before matching borders. Default 0 (exact coordinates).",
+                    description: "Distance tolerance (CRS units) for matching near-coincident borders and vertices. Default 0 (automatic scale-aware epsilon).",
                     required: false,
                 },
             ],
@@ -106,77 +108,24 @@ impl Tool for PolygonNeighborsTool {
             None => None,
         };
 
-        // ── Build edge → features and vertex → features maps ──────────────────
-        let mut edge_feats: HashMap<(Key, Key), HashSet<usize>> = HashMap::new();
-        let mut edge_len: HashMap<(Key, Key), f64> = HashMap::new();
-        let mut vert_feats: HashMap<Key, HashSet<usize>> = HashMap::new();
-        let mut ids: Vec<String> = Vec::new();
-        let mut poly_count = 0usize;
-
-        for (fidx, feature) in layer.features.iter().enumerate() {
-            let id = match id_idx {
+        let ids: Vec<String> = layer
+            .features
+            .iter()
+            .enumerate()
+            .map(|(fidx, feature)| match id_idx {
                 Some(i) => field_key(&feature.attributes[i]),
                 None => fidx.to_string(),
-            };
-            ids.push(id);
-            let Some(geom) = feature.geometry.as_ref() else {
-                continue;
-            };
-            let rings = polygon_rings(geom, prm.snap_tolerance);
-            if rings.is_empty() {
-                continue;
-            }
-            poly_count += 1;
-            for ring in &rings {
-                let n = ring.len();
-                for i in 0..n {
-                    let a = ring[i];
-                    let b = ring[(i + 1) % n];
-                    vert_feats.entry(key(a)).or_default().insert(fidx);
-                    if key(a) == key(b) {
-                        continue;
-                    }
-                    let e = edge_key(a, b);
-                    edge_feats.entry(e).or_default().insert(fidx);
-                    edge_len.entry(e).or_insert_with(|| dist(a, b));
-                }
-            }
-        }
+            })
+            .collect();
 
-        // ── Accumulate per-pair shared length and shared nodes ────────────────
-        let mut pairs: BTreeMap<(usize, usize), (f64, HashSet<Key>)> = BTreeMap::new();
-        for (e, feats) in &edge_feats {
-            if feats.len() < 2 {
-                continue;
-            }
-            let len = edge_len[e];
-            let list: Vec<usize> = feats.iter().copied().collect();
-            for i in 0..list.len() {
-                for j in (i + 1)..list.len() {
-                    let (a, b) = order(list[i], list[j]);
-                    pairs.entry((a, b)).or_default().0 += len;
-                }
-            }
-        }
-        for (v, feats) in &vert_feats {
-            if feats.len() < 2 {
-                continue;
-            }
-            let list: Vec<usize> = feats.iter().copied().collect();
-            for i in 0..list.len() {
-                for j in (i + 1)..list.len() {
-                    let (a, b) = order(list[i], list[j]);
-                    pairs.entry((a, b)).or_default().1.insert(*v);
-                }
-            }
-        }
+        let (poly_count, pairs) = compute_polygon_neighbors(&layer.features, prm.snap_tolerance);
 
         ctx.progress.info(&format!(
             "{poly_count} polygon(s); {} neighbour pair(s)",
             pairs.len()
         ));
 
-        // ── Emit the adjacency table ──────────────────────────────────────────
+        // Emit the adjacency table.
         let mut table = Layer::new("polygon_neighbors");
         table.add_field(FieldDef::new("src_id", FieldType::Text));
         table.add_field(FieldDef::new("nbr_id", FieldType::Text));
@@ -201,15 +150,29 @@ impl Tool for PolygonNeighborsTool {
                 csv.push_str(&format!("{src},{nbr},{len},{nodes}\n"));
             };
 
-        for ((a, b), (len, nodeset)) in &pairs {
-            let nodes = nodeset.len() as i64;
-            if *len > 0.0 {
+        for ((a, b), stats) in &pairs {
+            let nodes = stats.node_count as i64;
+            if stats.length > 0.0 {
                 edge_neighbors += 1;
             }
-            push_row(&ids[*a], &ids[*b], *len, nodes, &mut table, &mut csv);
+            push_row(
+                &ids[*a],
+                &ids[*b],
+                stats.length,
+                nodes,
+                &mut table,
+                &mut csv,
+            );
             rows += 1;
             if prm.both_sides {
-                push_row(&ids[*b], &ids[*a], *len, nodes, &mut table, &mut csv);
+                push_row(
+                    &ids[*b],
+                    &ids[*a],
+                    stats.length,
+                    nodes,
+                    &mut table,
+                    &mut csv,
+                );
                 rows += 1;
             }
         }
@@ -231,89 +194,6 @@ impl Tool for PolygonNeighborsTool {
         outputs.insert("row_count".to_string(), json!(rows));
         Ok(ToolRunResult { outputs })
     }
-}
-
-// ── Keys and geometry ────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy)]
-struct P {
-    x: f64,
-    y: f64,
-}
-
-type Key = (u64, u64);
-
-fn key(p: P) -> Key {
-    (p.x.to_bits(), p.y.to_bits())
-}
-
-fn edge_key(a: P, b: P) -> (Key, Key) {
-    let (ka, kb) = (key(a), key(b));
-    if ka <= kb {
-        (ka, kb)
-    } else {
-        (kb, ka)
-    }
-}
-
-fn order(a: usize, b: usize) -> (usize, usize) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-fn dist(a: P, b: P) -> f64 {
-    (a.x - b.x).hypot(a.y - b.y)
-}
-
-fn canonical(x: f64, y: f64, snap: f64) -> P {
-    if snap > 0.0 {
-        P {
-            x: (x / snap).round() * snap,
-            y: (y / snap).round() * snap,
-        }
-    } else {
-        P { x, y }
-    }
-}
-
-/// All rings (exterior + interiors) of a polygon geometry as canonical vertex
-/// chains without the closing duplicate.
-fn polygon_rings(geom: &Geometry, snap: f64) -> Vec<Vec<P>> {
-    let ring_pts = |ring: &Ring| -> Vec<P> {
-        let mut pts: Vec<P> = Vec::with_capacity(ring.len());
-        for c in ring.coords() {
-            let p = canonical(c.x, c.y, snap);
-            if pts.last().is_none_or(|l| key(*l) != key(p)) {
-                pts.push(p);
-            }
-        }
-        while pts.len() >= 2 && key(pts[0]) == key(*pts.last().unwrap()) {
-            pts.pop();
-        }
-        pts
-    };
-    let mut out = Vec::new();
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => {
-            out.push(ring_pts(exterior));
-            out.extend(interiors.iter().map(&ring_pts));
-        }
-        Geometry::MultiPolygon(parts) => {
-            for (ext, holes) in parts {
-                out.push(ring_pts(ext));
-                out.extend(holes.iter().map(&ring_pts));
-            }
-        }
-        _ => {}
-    }
-    out.retain(|r| r.len() >= 3);
-    out
 }
 
 fn field_key(fv: &FieldValue) -> String {
@@ -385,7 +265,7 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
 mod tests {
     use super::*;
     use wbcore::{AllowAllCapabilities, ProgressSink};
-    use wbvector::{memory_store, Coord, GeometryType};
+    use wbvector::{memory_store, Coord, Geometry, GeometryType};
 
     struct NullProgress;
     impl ProgressSink for NullProgress {}
@@ -515,5 +395,61 @@ mod tests {
     fn rejects_missing_input() {
         let args: ToolArgs = serde_json::from_value(json!({})).unwrap();
         assert!(PolygonNeighborsTool.validate(&args).is_err());
+    }
+
+    /// T-junction pair from issue #682: B has an extra vertex along the shared
+    /// vertical border, so endpoint-keyed matching previously missed it.
+    #[test]
+    fn t_junction_neighbors_measure_exact_shared_length() {
+        let poly_a = Geometry::polygon(
+            vec![
+                Coord::xy(-50.0, -10.0),
+                Coord::xy(-49.9708333, -10.0),
+                Coord::xy(-49.9708333, -9.9708333),
+                Coord::xy(-50.0, -9.9708333),
+            ],
+            vec![],
+        );
+        let poly_b = Geometry::polygon(
+            vec![
+                Coord::xy(-49.9708333, -10.0),
+                Coord::xy(-49.9416667, -10.0),
+                Coord::xy(-49.9416667, -9.9708333),
+                Coord::xy(-49.9708333, -9.9708333),
+                Coord::xy(-49.9708333, -9.9875),
+            ],
+            vec![],
+        );
+        let input = layer_of(&[("A", poly_a), ("B", poly_b)]);
+        let (out, table) = run(json!({ "input": input, "id_field": "name" }));
+        assert_eq!(out.outputs["pair_count"], json!(1));
+        assert_eq!(out.outputs["edge_neighbor_pairs"], json!(1));
+        let r = rows(&table);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].0.as_str(), r[0].1.as_str()), ("A", "B"));
+        let expected_len = -9.9708333 - (-10.0);
+        assert!(
+            (r[0].2 - expected_len).abs() < 1e-9,
+            "shared length {} != {}",
+            r[0].2,
+            expected_len
+        );
+        assert_eq!(r[0].3, 3, "three distinct shared vertices along T-junction");
+    }
+
+    /// Staggered bricks sharing only half an edge still accumulate the exact
+    /// partial overlap length.
+    #[test]
+    fn staggered_partial_overlap_measures_shared_length() {
+        let input = layer_of(&[
+            ("A", square(0.0, 0.0, 10.0)),
+            ("B", square(5.0, 10.0, 10.0)),
+        ]);
+        let (out, table) = run(json!({ "input": input, "id_field": "name" }));
+        assert_eq!(out.outputs["pair_count"], json!(1));
+        assert_eq!(out.outputs["edge_neighbor_pairs"], json!(1));
+        let r = rows(&table);
+        assert!((r[0].2 - 5.0).abs() < 1e-9, "overlap {} != 5.0", r[0].2);
+        assert_eq!(r[0].3, 2);
     }
 }

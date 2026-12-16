@@ -271,13 +271,16 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # By default the action aborts ("Actor does not have write permissions
-          # to the repository") when the PR author lacks write access, which
-          # skips every fork/external-contributor PR. Allow all authors so Claude
-          # can review fork PRs (the job's `if:` above already decides *whether* a
-          # given PR is eligible). Safe here because the job only reads the diff
-          # and posts comments with the minimal-scope GITHUB_TOKEN, never runs the
-          # PR's code, and restricts tools via claude_args below.
+          # to the repository") when the PR author lacks write access, and skips
+          # fork PRs unless allow_fork_prs is "true" (exiting with success and
+          # no execution_file, which causes the Post review summary step to be
+          # skipped). Allow fork PRs and non-write authors here because the job's
+          # `if:` gate above already controls eligibility, the job only reads the
+          # diff and posts comments with a minimal-scope GITHUB_TOKEN, never runs
+          # the PR's code, and restricts Claude to Read/Grep/Glob + inline
+          # comments via claude_args below.
           allowed_non_write_users: "*"
+          allow_fork_prs: "true"
           prompt: |
             Perform a thorough code review of pull request ${{ github.repository }}/pull/${{ steps.pr.outputs.number }}.
 

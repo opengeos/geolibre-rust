@@ -209,10 +209,15 @@ pub(crate) struct CoverageSimplifyReport {
     pub refined_spans: usize,
 }
 
-/// Optional per-ring or per-line Z/M lookup keyed by canonical XY so each
-/// retained vertex preserves its own feature's Z and M ordinates without
-/// allocating for 2D layers or borrowing ordinates from neighboring features.
-type ZmMap = Option<HashMap<Key, (Option<f64>, Option<f64>)>>;
+/// Optional per-ring Z/M lookup keyed by canonical XY, storing one entry per
+/// occurrence in ring traversal order so repeated XY vertices (e.g., pinch
+/// points) keep distinct ordinates without allocating for 2D layers.
+type ZmMap = Option<HashMap<Key, Vec<(Option<f64>, Option<f64>)>>>;
+
+/// Optional per-vertex `(z, m)` slice aligned 1:1 with a line's vertex indices
+/// so repeated XY vertices (such as measured closed LineStrings) retain exact
+/// per-occurrence ordinates through simplification and rebuild.
+type LineZm = Option<Vec<(Option<f64>, Option<f64>)>>;
 
 /// Simplifies all polygon rings (Polygon, MultiPolygon, and arbitrarily nested
 /// GeometryCollections) in `layer` in-place using topology-safe Douglas-Peucker.
@@ -262,8 +267,9 @@ pub(crate) fn simplify_polygon_coverage(
         };
     }
 
-    // Node T-junctions so non-conformal shared boundaries share exact edges.
-    node_t_junctions(&mut rings, opts.snap_tolerance);
+    // Node T-junctions so non-conformal shared boundaries share exact edges,
+    // interpolating Z/M from each ring's own split edge endpoints.
+    node_t_junctions(&mut rings, &mut ring_zms, &origins, opts.snap_tolerance);
 
     // Record each ring's original signed area (2x) before simplification so we
     // can reject any arc change that flips orientation or collapses a ring.
@@ -413,8 +419,10 @@ pub(crate) fn simplify_line_network(
     snap_tolerance: f64,
 ) -> LineSimplifyReport {
     let mut lines: Vec<Vec<P>> = Vec::new();
+    let mut raw_lines: Vec<Vec<P>> = Vec::new();
     let mut origins: Vec<LineOrigin> = Vec::new();
-    let mut line_zms: Vec<ZmMap> = Vec::new();
+    let mut line_zms: Vec<LineZm> = Vec::new();
+    let mut raw_line_zms: Vec<LineZm> = Vec::new();
     let mut static_barrier_lines: Vec<Vec<P>> = Vec::new();
     let mut barrier_rings: Vec<Vec<P>> = Vec::new();
 
@@ -428,8 +436,10 @@ pub(crate) fn simplify_line_network(
             &mut Vec::new(),
             snap_tolerance,
             &mut lines,
+            &mut raw_lines,
             &mut origins,
             &mut line_zms,
+            &mut raw_line_zms,
             &mut static_barrier_lines,
         );
         // Use exact (already-emitted) polygon coordinates as barriers so
@@ -442,11 +452,40 @@ pub(crate) fn simplify_line_network(
         return LineSimplifyReport { refined_spans: 0 };
     }
 
+    // If snapping moved a line so that it now crosses or touches a polygon
+    // barrier that the original unsnapped line did not, revert that line to
+    // its unsnapped coordinates so snapping never introduces invalid crossings.
+    if snap_tolerance > 0.0 && !barrier_rings.is_empty() {
+        let mut barrier_segs: Vec<SegEntry> = Vec::new();
+        for (bi, ring) in barrier_rings.iter().enumerate() {
+            if ring.len() >= 3 {
+                append_arc_seg_entries(bi, ring, true, &mut barrier_segs);
+            } else if ring.len() == 2 {
+                append_arc_seg_entries(bi, ring, false, &mut barrier_segs);
+            }
+        }
+        let barrier_tree = RTree::bulk_load(barrier_segs);
+        for lid in 0..lines.len() {
+            let moved = lines[lid].len() != raw_lines[lid].len()
+                || lines[lid]
+                    .iter()
+                    .zip(&raw_lines[lid])
+                    .any(|(a, b)| key(*a) != key(*b));
+            if moved
+                && line_conflicts_with_tree(&lines[lid], &barrier_tree)
+                && !line_conflicts_with_tree(&raw_lines[lid], &barrier_tree)
+            {
+                lines[lid] = raw_lines[lid].clone();
+                line_zms[lid] = raw_line_zms[lid].clone();
+            }
+        }
+    }
+
     // Count how many line chains touch each vertex so junction points shared
     // between two or more lines (or interior self-touch vertices) stay pinned.
     let mut vertex_degree: HashMap<Key, usize> = HashMap::new();
     for line in &lines {
-        let closed = line.len() >= 4 && key(line[0]) == key(*line.last().unwrap());
+        let closed = line.len() >= 3 && key(line[0]) == key(*line.last().unwrap());
         let unique_len = if closed { line.len() - 1 } else { line.len() };
         for i in 0..unique_len {
             let k = key(line[i]);
@@ -500,6 +539,8 @@ pub(crate) fn simplify_line_network(
     let mut vert_tree = RTree::bulk_load(vert_entries);
 
     let mut current_lines: Vec<Vec<P>> = lines.clone();
+    let mut current_indices: Vec<Vec<usize>> =
+        lines.iter().map(|l| (0..l.len()).collect()).collect();
     let mut refined_spans = 0usize;
 
     for lid in 0..lines.len() {
@@ -507,7 +548,7 @@ pub(crate) fn simplify_line_network(
         if pts.len() < 3 {
             continue;
         }
-        let is_closed_line = pts.len() >= 4 && key(pts[0]) == key(*pts.last().unwrap());
+        let is_closed_line = pts.len() >= 3 && key(pts[0]) == key(*pts.last().unwrap());
         let mut pinned = vec![false; pts.len()];
         pinned[0] = true;
         pinned[pts.len() - 1] = true;
@@ -517,7 +558,7 @@ pub(crate) fn simplify_line_network(
             }
         }
 
-        let (simplified, refinements) = simplify_polyline_topo_safe(
+        let (kept_indices, refinements) = simplify_polyline_topo_safe(
             lid,
             pts,
             is_closed_line,
@@ -527,6 +568,7 @@ pub(crate) fn simplify_line_network(
             &vert_tree,
         );
         refined_spans += refinements;
+        let simplified: Vec<P> = kept_indices.iter().map(|&idx| pts[idx]).collect();
 
         if simplified.len() != current_lines[lid].len()
             || simplified
@@ -543,12 +585,14 @@ pub(crate) fn simplify_line_network(
                 &mut vert_tree,
             );
             current_lines[lid] = simplified;
+            current_indices[lid] = kept_indices;
         }
     }
 
     let mut by_feature: HashMap<usize, Vec<(LineSlot, Vec<Coord>)>> = HashMap::new();
     for (lid, origin) in origins.into_iter().enumerate() {
-        let rebuilt = pts_to_coords(&current_lines[lid], line_zms[lid].as_ref());
+        let rebuilt =
+            line_indices_to_coords(&lines[lid], &current_indices[lid], line_zms[lid].as_deref());
         by_feature
             .entry(origin.feature)
             .or_default()
@@ -1047,14 +1091,32 @@ impl RTreeObject for NodePoint {
 /// (`orient2d(a, b, p) == Collinear`) are split so no non-collinear input edge
 /// is ever bent or altered. When `snap_tolerance > 0.0`, vertices within
 /// `snap_tolerance * 0.5` of the edge interior are snapped in as T-junctions.
-fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
+fn node_t_junctions(
+    rings: &mut [Vec<P>],
+    ring_zms: &mut [ZmMap],
+    origins: &[RingOrigin],
+    snap_tolerance: f64,
+) {
     if rings.len() < 2 {
         return;
     }
     let mut unique: HashMap<Key, P> = HashMap::new();
-    for ring in rings.iter() {
+    let mut poly_part_keys: HashMap<(usize, Vec<usize>, usize), HashSet<Key>> = HashMap::new();
+    let fuzzy_snap = snap_tolerance > 0.0;
+    for (ri, ring) in rings.iter().enumerate() {
         for &p in ring {
             unique.entry(key(p)).or_insert(p);
+        }
+        if fuzzy_snap {
+            let part_id = (
+                origins[ri].feature,
+                origins[ri].slot.collection_path.clone(),
+                origins[ri].slot.part,
+            );
+            poly_part_keys
+                .entry(part_id)
+                .or_default()
+                .extend(ring.iter().map(|&p| key(p)));
         }
     }
     let tree = RTree::bulk_load(
@@ -1064,14 +1126,22 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
             .collect::<Vec<_>>(),
     );
 
-    let fuzzy_snap = snap_tolerance > 0.0;
-
-    for ring in rings.iter_mut() {
+    for (ri, ring) in rings.iter_mut().enumerate() {
         let n = ring.len();
         if n < 3 {
             continue;
         }
         let own_keys: HashSet<Key> = ring.iter().map(|&p| key(p)).collect();
+        let same_part_keys = fuzzy_snap
+            .then(|| {
+                let part_id = (
+                    origins[ri].feature,
+                    origins[ri].slot.collection_path.clone(),
+                    origins[ri].slot.part,
+                );
+                poly_part_keys.get(&part_id)
+            })
+            .flatten();
         let mut rebuilt: Vec<P> = Vec::with_capacity(n);
         let mut changed = false;
 
@@ -1101,6 +1171,9 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
             let mut hits: Vec<(f64, P)> = Vec::new();
             for np in tree.locate_in_envelope_intersecting(env) {
                 if own_keys.contains(&np.k) {
+                    continue;
+                }
+                if fuzzy_snap && same_part_keys.is_some_and(|s| s.contains(&np.k)) {
                     continue;
                 }
                 if !fuzzy_snap {
@@ -1133,9 +1206,29 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
             if !hits.is_empty() {
                 changed = true;
                 hits.sort_by(|u, v| u.0.total_cmp(&v.0));
-                for (_, p) in hits {
+                let ep_zm = ring_zms[ri].as_ref().map(|map| {
+                    let za = map.get(&key(a)).and_then(|v| v.first().copied());
+                    let zb = map.get(&key(b)).and_then(|v| v.first().copied());
+                    (za, zb)
+                });
+                for (t, p) in hits {
                     if rebuilt.last().is_none_or(|last| key(*last) != key(p)) {
                         rebuilt.push(p);
+                        if let (Some(map), Some((Some((za, ma)), Some((zb, mb))))) =
+                            (ring_zms[ri].as_mut(), ep_zm)
+                        {
+                            let interp_z = match (za, zb) {
+                                (Some(z0), Some(z1)) => Some(z0 + t * (z1 - z0)),
+                                _ => None,
+                            };
+                            let interp_m = match (ma, mb) {
+                                (Some(m0), Some(m1)) => Some(m0 + t * (m1 - m0)),
+                                _ => None,
+                            };
+                            if interp_z.is_some() || interp_m.is_some() {
+                                map.entry(key(p)).or_default().push((interp_z, interp_m));
+                            }
+                        }
                     }
                 }
             }
@@ -1166,6 +1259,92 @@ struct RingSlot {
     hole: Option<usize>,
 }
 
+/// Returns true if any segment of open `line` conflicts with any segment in `tree`.
+fn line_conflicts_with_tree(line: &[P], tree: &RTree<SegEntry>) -> bool {
+    for pair in line.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let env = AABB::from_corners([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)]);
+        for seg in tree.locate_in_envelope_intersecting(env) {
+            if segments_conflict(a, b, seg.a, seg.b, true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if two closed rings touch or intersect along any segment or vertex.
+fn rings_touch_or_cross(r1: &[P], r2: &[P]) -> bool {
+    if r1.len() < 2 || r2.len() < 2 {
+        return false;
+    }
+    let e1 = slice_aabb(r1);
+    let e2 = slice_aabb(r2);
+    if e1.upper()[0] < e2.lower()[0]
+        || e2.upper()[0] < e1.lower()[0]
+        || e1.upper()[1] < e2.lower()[1]
+        || e2.upper()[1] < e1.lower()[1]
+    {
+        return false;
+    }
+    for i in 0..r1.len() {
+        let a1 = r1[i];
+        let a2 = r1[(i + 1) % r1.len()];
+        for j in 0..r2.len() {
+            let b1 = r2[j];
+            let b2 = r2[(j + 1) % r2.len()];
+            if segments_conflict(a1, a2, b1, b2, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns the effective snap tolerance for a polygon part: falls back to `0.0`
+/// if snapping causes any hole to touch/cross its exterior ring (or another
+/// hole) when the unsnapped rings were disjoint.
+fn safe_polygon_part_snap(exterior: &Ring, interiors: &[Ring], snap: f64) -> f64 {
+    if snap <= 0.0 || interiors.is_empty() {
+        return snap;
+    }
+    let (ext_snap, _) = ring_points_with_zm(exterior, snap);
+    if ext_snap.len() < 3 {
+        return snap;
+    }
+    let (ext_raw, _) = ring_points_with_zm(exterior, 0.0);
+    let mut holes_snap: Vec<Vec<P>> = Vec::with_capacity(interiors.len());
+    let mut holes_raw: Vec<Vec<P>> = Vec::with_capacity(interiors.len());
+    for h in interiors {
+        let (hs, _) = ring_points_with_zm(h, snap);
+        let (hr, _) = ring_points_with_zm(h, 0.0);
+        if hs.len() >= 3
+            && rings_touch_or_cross(&ext_snap, &hs)
+            && !rings_touch_or_cross(&ext_raw, &hr)
+        {
+            return 0.0;
+        }
+        holes_snap.push(hs);
+        holes_raw.push(hr);
+    }
+    for i in 0..holes_snap.len() {
+        if holes_snap[i].len() < 3 {
+            continue;
+        }
+        for j in (i + 1)..holes_snap.len() {
+            if holes_snap[j].len() < 3 {
+                continue;
+            }
+            if rings_touch_or_cross(&holes_snap[i], &holes_snap[j])
+                && !rings_touch_or_cross(&holes_raw[i], &holes_raw[j])
+            {
+                return 0.0;
+            }
+        }
+    }
+    snap
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_rings_rec(
     geom: &Geometry,
@@ -1177,17 +1356,13 @@ fn collect_rings_rec(
     zms: &mut Vec<ZmMap>,
     static_barriers: &mut Vec<Vec<P>>,
 ) {
-    let mut push_ring = |ring: &Ring, slot: RingSlot| {
-        let (pts, zm) = ring_points_with_zm(ring, snap);
+    let mut push_ring = |ring: &Ring, slot: RingSlot, eff_snap: f64| {
+        let (pts, zm) = ring_points_with_zm(ring, eff_snap);
         if pts.len() >= 3 {
             rings.push(pts);
             origins.push(RingOrigin { feature, slot });
             zms.push(zm);
         } else {
-            // Snapping collapsed this ring (or it was already <3 vertices), so
-            // rebuild will emit the original ring verbatim. Keep its unsnapped
-            // coordinates as a static barrier so enclosing exteriors cannot
-            // cross or jump over it.
             let (raw, _) = ring_points_with_zm(ring, 0.0);
             if !raw.is_empty() {
                 static_barriers.push(raw);
@@ -1200,6 +1375,7 @@ fn collect_rings_rec(
             exterior,
             interiors,
         } => {
+            let eff_snap = safe_polygon_part_snap(exterior, interiors, snap);
             push_ring(
                 exterior,
                 RingSlot {
@@ -1207,6 +1383,7 @@ fn collect_rings_rec(
                     part: 0,
                     hole: None,
                 },
+                eff_snap,
             );
             for (h, hole) in interiors.iter().enumerate() {
                 push_ring(
@@ -1216,11 +1393,13 @@ fn collect_rings_rec(
                         part: 0,
                         hole: Some(h),
                     },
+                    eff_snap,
                 );
             }
         }
         Geometry::MultiPolygon(parts) => {
             for (p, (exterior, interiors)) in parts.iter().enumerate() {
+                let eff_snap = safe_polygon_part_snap(exterior, interiors, snap);
                 push_ring(
                     exterior,
                     RingSlot {
@@ -1228,6 +1407,7 @@ fn collect_rings_rec(
                         part: p,
                         hole: None,
                     },
+                    eff_snap,
                 );
                 for (h, hole) in interiors.iter().enumerate() {
                     push_ring(
@@ -1237,6 +1417,7 @@ fn collect_rings_rec(
                             part: p,
                             hole: Some(h),
                         },
+                        eff_snap,
                     );
                 }
             }
@@ -1339,23 +1520,40 @@ fn collect_barrier_lines_rec(geom: &Geometry, snap: f64, out: &mut Vec<Vec<P>>) 
 /// any coordinate is non-finite.
 fn ring_points_with_zm(ring: &Ring, snap: f64) -> (Vec<P>, ZmMap) {
     let has_zm = ring.coords().iter().any(|c| c.z.is_some() || c.m.is_some());
-    let mut zm_map: ZmMap = has_zm.then(|| HashMap::with_capacity(ring.len()));
     let mut pts: Vec<P> = Vec::with_capacity(ring.len());
+    let mut zms: Vec<(Option<f64>, Option<f64>)> = if has_zm {
+        Vec::with_capacity(ring.len())
+    } else {
+        Vec::new()
+    };
     for c in ring.coords() {
         if !c.x.is_finite() || !c.y.is_finite() {
             return (Vec::new(), None);
         }
         let p = canonical(c.x, c.y, snap);
-        if let Some(map) = zm_map.as_mut() {
-            map.entry(key(p)).or_insert((c.z, c.m));
-        }
         if pts.last().is_none_or(|last| key(*last) != key(p)) {
             pts.push(p);
+            if has_zm {
+                zms.push((c.z, c.m));
+            }
         }
     }
     while pts.len() >= 2 && key(pts[0]) == key(*pts.last().unwrap()) {
         pts.pop();
+        if has_zm {
+            zms.pop();
+        }
     }
+    let zm_map = if has_zm {
+        let mut map: HashMap<Key, Vec<(Option<f64>, Option<f64>)>> =
+            HashMap::with_capacity(pts.len());
+        for (&p, &zm) in pts.iter().zip(&zms) {
+            map.entry(key(p)).or_default().push(zm);
+        }
+        Some(map)
+    } else {
+        None
+    };
     (pts, zm_map)
 }
 
@@ -1371,23 +1569,27 @@ struct LineSlot {
     part: Option<usize>,
 }
 
-fn line_points_with_zm(coords: &[Coord], snap: f64) -> (Vec<P>, ZmMap) {
+fn line_points_with_zm(coords: &[Coord], snap: f64) -> (Vec<P>, LineZm) {
     let has_zm = coords.iter().any(|c| c.z.is_some() || c.m.is_some());
-    let mut zm_map: ZmMap = has_zm.then(|| HashMap::with_capacity(coords.len()));
     let mut pts: Vec<P> = Vec::with_capacity(coords.len());
+    let mut zms: Vec<(Option<f64>, Option<f64>)> = if has_zm {
+        Vec::with_capacity(coords.len())
+    } else {
+        Vec::new()
+    };
     for c in coords {
         if !c.x.is_finite() || !c.y.is_finite() {
             return (Vec::new(), None);
         }
         let p = canonical(c.x, c.y, snap);
-        if let Some(map) = zm_map.as_mut() {
-            map.entry(key(p)).or_insert((c.z, c.m));
-        }
         if pts.last().is_none_or(|last| key(*last) != key(p)) {
             pts.push(p);
+            if has_zm {
+                zms.push((c.z, c.m));
+            }
         }
     }
-    (pts, zm_map)
+    (pts, has_zm.then_some(zms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1397,20 +1599,33 @@ fn collect_lines_rec(
     path: &mut Vec<usize>,
     snap: f64,
     lines: &mut Vec<Vec<P>>,
+    raw_lines: &mut Vec<Vec<P>>,
     origins: &mut Vec<LineOrigin>,
-    zms: &mut Vec<ZmMap>,
+    zms: &mut Vec<LineZm>,
+    raw_zms: &mut Vec<LineZm>,
     static_barriers: &mut Vec<Vec<P>>,
 ) {
     let mut push_line = |coords: &[Coord], slot: LineSlot| {
         let (pts, zm) = line_points_with_zm(coords, snap);
+        let (raw, rzm) = if snap > 0.0 {
+            line_points_with_zm(coords, 0.0)
+        } else {
+            (Vec::new(), None)
+        };
         if pts.len() >= 2 {
             lines.push(pts);
+            raw_lines.push(raw);
             origins.push(LineOrigin { feature, slot });
             zms.push(zm);
+            raw_zms.push(rzm);
         } else {
-            let (raw, _) = line_points_with_zm(coords, 0.0);
-            if !raw.is_empty() {
-                static_barriers.push(raw);
+            let fallback = if snap > 0.0 {
+                raw
+            } else {
+                line_points_with_zm(coords, 0.0).0
+            };
+            if !fallback.is_empty() {
+                static_barriers.push(fallback);
             }
         }
     };
@@ -1445,8 +1660,10 @@ fn collect_lines_rec(
                     path,
                     snap,
                     lines,
+                    raw_lines,
                     origins,
                     zms,
+                    raw_zms,
                     static_barriers,
                 );
                 path.pop();
@@ -2096,6 +2313,8 @@ fn simplify_arc_topo_safe(
 }
 
 /// Topology-safe Douglas-Peucker for one polyline in a line network.
+/// Returns `(kept_indices, refined_span_count)` so rebuild preserves exact
+/// per-occurrence Z/M ordinates even when endpoints or vertices repeat XY.
 fn simplify_polyline_topo_safe(
     lid: usize,
     orig: &[P],
@@ -2104,10 +2323,10 @@ fn simplify_polyline_topo_safe(
     tol: f64,
     seg_tree: &RTree<SegEntry>,
     vert_tree: &RTree<VertEntry>,
-) -> (Vec<P>, usize) {
+) -> (Vec<usize>, usize) {
     let m = orig.len();
     if (!is_closed_line && m < 3) || (is_closed_line && m < 5) {
-        return (orig.to_vec(), 0);
+        return ((0..m).collect(), 0);
     }
 
     let mut keep = initial_dp_keep_mask(orig, is_closed_line, Some(pinned), tol);
@@ -2155,8 +2374,7 @@ fn simplify_polyline_topo_safe(
             continue;
         }
 
-        let candidate: Vec<P> = kept.iter().map(|&idx| orig[idx]).collect();
-        return (candidate, refinements);
+        return (kept, refinements);
     }
 }
 
@@ -2446,11 +2664,22 @@ fn point_seg_dist(p: P, a: P, b: P) -> f64 {
 
 // ── Recursive geometry rebuild (with Z/M preservation) ───────────────────────
 
-fn pts_to_coords(pts: &[P], zm: Option<&HashMap<Key, (Option<f64>, Option<f64>)>>) -> Vec<Coord> {
+fn pts_to_coords(
+    pts: &[P],
+    zm: Option<&HashMap<Key, Vec<(Option<f64>, Option<f64>)>>>,
+) -> Vec<Coord> {
+    let mut seen: HashMap<Key, usize> = HashMap::new();
     pts.iter()
         .map(|&p| {
             let (z, m) = zm
-                .and_then(|map| map.get(&key(p)).copied())
+                .and_then(|map| {
+                    let k = key(p);
+                    let list = map.get(&k)?;
+                    let occ = seen.entry(k).or_insert(0);
+                    let val = list[*occ.min(&mut (list.len() - 1))];
+                    *occ += 1;
+                    Some(val)
+                })
                 .unwrap_or((None, None));
             Coord {
                 x: p.x,
@@ -2462,7 +2691,29 @@ fn pts_to_coords(pts: &[P], zm: Option<&HashMap<Key, (Option<f64>, Option<f64>)>
         .collect()
 }
 
-fn pts_to_ring(pts: &[P], zm: Option<&HashMap<Key, (Option<f64>, Option<f64>)>>) -> Ring {
+fn line_indices_to_coords(
+    orig: &[P],
+    kept_indices: &[usize],
+    zm: Option<&[(Option<f64>, Option<f64>)]>,
+) -> Vec<Coord> {
+    kept_indices
+        .iter()
+        .map(|&idx| {
+            let p = orig[idx];
+            let (z, m) = zm
+                .and_then(|arr| arr.get(idx).copied())
+                .unwrap_or((None, None));
+            Coord {
+                x: p.x,
+                y: p.y,
+                z,
+                m,
+            }
+        })
+        .collect()
+}
+
+fn pts_to_ring(pts: &[P], zm: Option<&HashMap<Key, Vec<(Option<f64>, Option<f64>)>>>) -> Ring {
     Ring::new(pts_to_coords(pts, zm))
 }
 
@@ -3028,13 +3279,14 @@ mod tests {
     fn refined_child_spans_never_exceed_tolerance() {
         // Line A=(0,0), B=(1,1), C=(2,-1), D=(3,0) with tolerance=1.0:
         // initially B and C are <= 1.0 from A-D, so A-D skips both.
-        // A vertical barrier at x=1.5, y=-0.2..0.2 crosses A-D and restores B;
-        // C is 3/sqrt(5) ≈ 1.34 > 1.0 from B-D, so child span B-D MUST restore C!
+        // A vertical barrier at x=0.5, y=-0.2..0.2 crosses A-D (restoring B)
+        // while sitting outside the B-C-D swept triangle, so ONLY child-span
+        // Douglas-Peucker on B-D can restore C (deviation 3/sqrt(5) ≈ 1.34 > 1.0).
         let main_line: Vec<Coord> = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, 0.0)]
             .into_iter()
             .map(|(x, y)| Coord::xy(x, y))
             .collect();
-        let barrier: Vec<Coord> = [(1.5, -0.2), (1.5, 0.2)]
+        let barrier: Vec<Coord> = [(0.5, -0.2), (0.5, 0.2)]
             .into_iter()
             .map(|(x, y)| Coord::xy(x, y))
             .collect();

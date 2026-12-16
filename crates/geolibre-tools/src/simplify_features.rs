@@ -57,7 +57,7 @@ impl Tool for SimplifyFeaturesTool {
                 },
                 ToolParamSpec {
                     name: "tolerance",
-                    description: "Douglas-Peucker simplification tolerance in CRS units (>= 0).",
+                    description: "Douglas-Peucker simplification tolerance in CRS units (>= 0; 0 passes input through unchanged without snapping).",
                     required: true,
                 },
                 ToolParamSpec {
@@ -67,7 +67,7 @@ impl Tool for SimplifyFeaturesTool {
                 },
                 ToolParamSpec {
                     name: "snap_tolerance",
-                    description: "Quantize vertices onto a grid of this size (CRS units) before building topology when preserve_topology is true, so nearly-coincident shared vertices are treated as one (note: moves polygon and line vertices onto the snap grid). Default 0.",
+                    description: "Quantize vertices onto a grid of this size (CRS units) before building topology when preserve_topology is true and tolerance > 0, so nearly-coincident shared vertices are treated as one (note: moves polygon and line vertices onto the snap grid unless doing so would introduce a crossing or invalid hole contact). Default 0.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -677,6 +677,179 @@ mod tests {
             panic!("expected linestring");
         };
         assert_eq!(out_river.len(), n + 1);
+    }
+
+    /// 3-vertex closed return-trip line (0,0)->(1,0)->(0,0) must not collapse
+    /// to a zero-length line.
+    #[test]
+    fn three_vertex_return_trip_line_does_not_collapse() {
+        let trip = vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(1.0, 0.0),
+            Coord::xy(0.0, 0.0),
+        ];
+        let mut layer = Layer::new("trip");
+        layer
+            .add_feature(Some(Geometry::LineString(trip)), &[])
+            .unwrap();
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (_out, result) = run_tool(json!({ "input": input, "tolerance": 1.0 }));
+        let Geometry::LineString(out) = result.features[0].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        assert_eq!(out.len(), 3);
+        assert!((out[1].x - 1.0).abs() < 1e-9);
+    }
+
+    /// Measured closed LineString with distinct M values at coincident start
+    /// and end vertices must preserve both endpoint measures independently.
+    #[test]
+    fn measured_closed_linestring_keeps_distinct_endpoint_measures() {
+        let closed_m = vec![
+            Coord {
+                x: 0.0,
+                y: 0.0,
+                z: None,
+                m: Some(0.0),
+            },
+            Coord {
+                x: 1.0,
+                y: 0.0,
+                z: None,
+                m: Some(1.0),
+            },
+            Coord {
+                x: 0.0,
+                y: 1.0,
+                z: None,
+                m: Some(2.0),
+            },
+            Coord {
+                x: 0.0,
+                y: 0.0,
+                z: None,
+                m: Some(3.0),
+            },
+        ];
+        let mut layer = Layer::new("measured_closed");
+        layer
+            .add_feature(Some(Geometry::LineString(closed_m)), &[])
+            .unwrap();
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (_out, result) = run_tool(json!({ "input": input, "tolerance": 0.01 }));
+        let Geometry::LineString(out) = result.features[0].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].m, Some(0.0));
+        assert_eq!(out[1].m, Some(1.0));
+        assert_eq!(out[2].m, Some(2.0));
+        assert_eq!(out[3].m, Some(3.0));
+    }
+
+    /// 3D T-junction noding interpolates Z from the split ring's own endpoints
+    /// rather than leaving Z=None or copying the neighbor's Z.
+    #[test]
+    fn t_junction_noding_interpolates_ring_z() {
+        let a = vec![
+            Coord::xyz(0.0, 0.0, 100.0),
+            Coord::xyz(10.0, 0.0, 100.0),
+            Coord::xyz(10.0, 10.0, 110.0),
+            Coord::xyz(0.0, 10.0, 110.0),
+        ];
+        let b = vec![
+            Coord::xyz(10.0, 0.0, 500.0),
+            Coord::xyz(20.0, 0.0, 500.0),
+            Coord::xyz(20.0, 5.0, 500.0),
+            Coord::xyz(10.0, 5.0, 500.0),
+        ];
+        let c = vec![
+            Coord::xyz(10.0, 5.0, 500.0),
+            Coord::xyz(20.0, 5.0, 500.0),
+            Coord::xyz(20.0, 10.0, 500.0),
+            Coord::xyz(10.0, 10.0, 500.0),
+        ];
+        let mut layer = Layer::new("tj3d");
+        for r in [a, b, c] {
+            layer
+                .add_feature(Some(Geometry::polygon(r, vec![])), &[])
+                .unwrap();
+        }
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (_out, result) = run_tool(json!({ "input": input, "tolerance": 1.0 }));
+        let Geometry::Polygon {
+            exterior: ext_a, ..
+        } = result.features[0].geometry.as_ref().unwrap()
+        else {
+            panic!("expected polygon");
+        };
+        let junction = ext_a
+            .coords()
+            .iter()
+            .find(|c| (c.x - 10.0).abs() < 1e-9 && (c.y - 5.0).abs() < 1e-9)
+            .expect("left polygon should carry T-junction (10, 5)");
+        assert!(
+            (junction.z.unwrap() - 105.0).abs() < 1e-9,
+            "expected interpolated Z=105.0 on left ring, got {:?}",
+            junction.z
+        );
+    }
+
+    /// Snapping must not move a disjoint line across a retained polygon or
+    /// collapse a hole onto its exterior edge.
+    #[test]
+    fn snap_tolerance_does_not_introduce_crossings_or_invalid_holes() {
+        // Case A: tiny square that collapses under snap_tolerance=1 plus a
+        // disjoint line at y=0.3 that would snap onto y=0 through the square.
+        let tiny_sq = ring(&[(0.2, -0.2), (0.4, -0.2), (0.4, 0.2), (0.2, 0.2)]);
+        let line = vec![Coord::xy(-1.0, 0.3), Coord::xy(1.0, 0.3)];
+        let mut layer_a = Layer::new("snap_line");
+        layer_a
+            .add_feature(Some(Geometry::polygon(tiny_sq, vec![])), &[])
+            .unwrap();
+        layer_a
+            .add_feature(Some(Geometry::LineString(line)), &[])
+            .unwrap();
+        let input_a = memory_store::make_vector_memory_path(&memory_store::put_vector(layer_a));
+
+        let (_out_a, res_a) = run_tool(json!({
+            "input": input_a,
+            "tolerance": 0.01,
+            "snap_tolerance": 1.0
+        }));
+        let poly_a = to_geo_polygon(res_a.features[0].geometry.as_ref().unwrap());
+        let Geometry::LineString(la) = res_a.features[1].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        let gl_a = GeoLineString::new(la.iter().map(|c| GeoCoord { x: c.x, y: c.y }).collect());
+        assert!(
+            !poly_a.intersects(&gl_a),
+            "snapping caused disjoint line to cross retained polygon: {gl_a:?}"
+        );
+
+        // Case B: [0,10]^2 exterior with hole at x=[0.2,2], y=[2,4]; snapping
+        // with snap_tolerance=1 would pull the hole's left edge onto x=0.
+        let ext = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let hole = ring(&[(0.2, 2.0), (2.0, 2.0), (2.0, 4.0), (0.2, 4.0)]);
+        let mut layer_b = Layer::new("snap_hole");
+        layer_b
+            .add_feature(Some(Geometry::polygon(ext, vec![hole])), &[])
+            .unwrap();
+        let input_b = memory_store::make_vector_memory_path(&memory_store::put_vector(layer_b));
+
+        let (_out_b, res_b) = run_tool(json!({
+            "input": input_b,
+            "tolerance": 0.1,
+            "snap_tolerance": 1.0
+        }));
+        let poly_b = to_geo_polygon(res_b.features[0].geometry.as_ref().unwrap());
+        assert!(
+            poly_b.is_valid(),
+            "snapping collapsed hole onto exterior edge: {poly_b:?}"
+        );
     }
 
     #[test]

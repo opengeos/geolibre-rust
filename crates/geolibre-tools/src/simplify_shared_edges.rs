@@ -12,33 +12,37 @@
 //! This implementation guarantees topology safety across the entire coverage:
 //!
 //! 1. **Canonicalize & node T-junctions**: optionally quantize coordinates onto
-//!    a `snap_tolerance` grid and split any edge whose interior passes through a
-//!    vertex of another ring, so non-conformal shared boundaries share exact
-//!    edges.
+//!    a `snap_tolerance` grid and split edges whose interior passes through a
+//!    vertex of another ring (using exact `orient2d` collinearity when
+//!    `snap_tolerance == 0` so non-collinear input edges are never altered).
 //! 2. **Build a deterministic planar arc-node topology**: every vertex with
 //!    undirected-edge degree != 2 is a pinned *node*. Maximal degree-2 chains
 //!    between nodes become *arcs* (plus closed-loop arcs for node-free islands
 //!    and holes, and node-anchored self-loops for single-vertex pinch points).
-//! 3. **Topology-safe Douglas-Peucker per arc**: each eligible arc is simplified
-//!    once with Douglas-Peucker, then every simplified span `(i, j)` is verified
-//!    against an `rstar` spatial index of all current coverage segments and
-//!    vertices using exact `RobustKernel::orient2d` predicates:
+//!    Rings that collapse under `snap_tolerance` remain verbatim in the output
+//!    and are indexed as static barriers so enclosing exteriors cannot cross
+//!    them.
+//! 3. **Incremental topology-safe Douglas-Peucker per arc**: each eligible arc
+//!    is simplified once with Douglas-Peucker, then simplified spans `(i, j)`
+//!    are verified incrementally against an `rstar` spatial index of all
+//!    current coverage segments and vertices using exact
+//!    `RobustKernel::orient2d` predicates:
+//!    - no intersection, overlap, or duplicate chord against any other arc or
+//!      static barrier;
+//!    - no other vertex (from another arc, barrier, hole, island, or another
+//!      kept part of the same arc) enclosed inside the swept region between
+//!      `orig[i..=j]` and chord `(orig[i], orig[j])`;
 //!    - no self-intersection or collinear foldback within the arc;
-//!    - no intersection, overlap, or duplicate chord against any other arc;
-//!    - no other vertex (from another arc, hole, island, or another part of the
-//!      same arc) enclosed inside the swept region between the original chain
-//!      `orig[i..=j]` and its replacement chord `(orig[i], orig[j])`;
 //!    - every incident ring keeps at least 3 vertices, non-zero area, and its
 //!      original orientation (no inverted polygons or holes).
-//!    Whenever a span violates any invariant, it is locally refined by restoring
-//!    its farthest Douglas-Peucker split vertex (and re-checked) until clean.
-//!    Because offending spans are refined on the shared arc itself rather than
-//!    reverting a single polygon ring, shared boundaries stay byte-identical on
-//!    both sides with zero slivers and zero gaps.
+//!    Whenever a span violates any invariant, it restores its farthest
+//!    Douglas-Peucker split vertex and re-runs Douglas-Peucker on both child
+//!    spans so every omitted vertex stays within `tolerance`, processing only
+//!    the newly created child spans rather than rescanning the full arc.
 //!
 //! This module also exposes `pub(crate)` helpers reused by `simplify_features`
-//! when `preserve_topology = true` (including topology-safe line-network
-//! simplification).
+//! when `preserve_topology = true` (including mixed polygon+line barrier
+//! handling, recursive `GeometryCollection` traversal, and Z/M preservation).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -87,7 +91,7 @@ impl Tool for SimplifySharedEdgesTool {
                 },
                 ToolParamSpec {
                     name: "snap_tolerance",
-                    description: "Quantize vertices onto a grid of this size (CRS units) before building the topology, so nearly-coincident shared vertices are treated as one. Default 0 (use coordinates exactly).",
+                    description: "Quantize vertices onto a grid of this size (CRS units) before building the topology, so nearly-coincident shared vertices are treated as one (note: moves vertices onto the snap grid). Default 0 (use coordinates exactly).",
                     required: false,
                 },
             ],
@@ -142,6 +146,7 @@ impl Tool for SimplifySharedEdgesTool {
                 tolerance: prm.tolerance,
                 simplify_boundary: prm.simplify_boundary,
                 snap_tolerance: prm.snap_tolerance,
+                respect_lines_as_barriers: false,
             },
         );
 
@@ -188,6 +193,10 @@ pub(crate) struct CoverageSimplifyOptions {
     pub tolerance: f64,
     pub simplify_boundary: bool,
     pub snap_tolerance: f64,
+    /// When `true`, also index existing LineString/MultiLineString geometries
+    /// (including nested GeometryCollections) as static barriers so simplified
+    /// polygon chords cannot cross or jump over lines in mixed layers.
+    pub respect_lines_as_barriers: bool,
 }
 
 pub(crate) struct CoverageSimplifyReport {
@@ -200,7 +209,12 @@ pub(crate) struct CoverageSimplifyReport {
     pub refined_spans: usize,
 }
 
-/// Simplifies all polygon rings (Polygon, MultiPolygon, and polygons inside
+/// Optional per-ring or per-line Z/M lookup keyed by canonical XY so each
+/// retained vertex preserves its own feature's Z and M ordinates without
+/// allocating for 2D layers or borrowing ordinates from neighboring features.
+type ZmMap = Option<HashMap<Key, (Option<f64>, Option<f64>)>>;
+
+/// Simplifies all polygon rings (Polygon, MultiPolygon, and arbitrarily nested
 /// GeometryCollections) in `layer` in-place using topology-safe Douglas-Peucker.
 pub(crate) fn simplify_polygon_coverage(
     layer: &mut Layer,
@@ -208,11 +222,30 @@ pub(crate) fn simplify_polygon_coverage(
 ) -> CoverageSimplifyReport {
     let mut rings: Vec<Vec<P>> = Vec::new();
     let mut origins: Vec<RingOrigin> = Vec::new();
+    let mut ring_zms: Vec<ZmMap> = Vec::new();
+    // Rings whose snapped representation collapsed below 3 vertices will be
+    // kept verbatim at their original coordinates during rebuild; index them as
+    // static barriers so enclosing exteriors cannot cross or escape them.
+    let mut static_barrier_rings: Vec<Vec<P>> = Vec::new();
+    let mut static_barrier_lines: Vec<Vec<P>> = Vec::new();
+
     for (fidx, feature) in layer.features.iter().enumerate() {
         let Some(geom) = feature.geometry.as_ref() else {
             continue;
         };
-        collect_rings(geom, fidx, opts.snap_tolerance, &mut rings, &mut origins);
+        collect_rings_rec(
+            geom,
+            fidx,
+            &mut Vec::new(),
+            opts.snap_tolerance,
+            &mut rings,
+            &mut origins,
+            &mut ring_zms,
+            &mut static_barrier_rings,
+        );
+        if opts.respect_lines_as_barriers {
+            collect_barrier_lines_rec(geom, opts.snap_tolerance, &mut static_barrier_lines);
+        }
     }
 
     let vertices_before: usize = rings.iter().map(Vec::len).sum();
@@ -242,13 +275,34 @@ pub(crate) fn simplify_polygon_coverage(
     // Current coordinates per arc (mutated incrementally as each arc commits).
     let mut current_arcs: Vec<Vec<P>> = topo.arcs.iter().map(|a| a.pts.clone()).collect();
 
-    // Spatial indices over all current arc segments and vertices.
+    // Spatial indices over all current arc segments/vertices plus static
+    // barriers (retained snapped-away holes and, for mixed layers, lines).
     let mut seg_entries: Vec<SegEntry> = Vec::new();
     let mut vert_entries: Vec<VertEntry> = Vec::new();
     for (aid, arc) in topo.arcs.iter().enumerate() {
         append_arc_seg_entries(aid, &arc.pts, arc.closed, &mut seg_entries);
         append_arc_vert_entries(aid, &arc.pts, &mut vert_entries);
     }
+    let mut next_barrier_id = topo.arcs.len();
+    for br in &static_barrier_rings {
+        let bid = next_barrier_id;
+        next_barrier_id += 1;
+        if br.len() >= 3 {
+            append_arc_seg_entries(bid, br, true, &mut seg_entries);
+        } else if br.len() == 2 {
+            append_arc_seg_entries(bid, br, false, &mut seg_entries);
+        }
+        append_arc_vert_entries(bid, br, &mut vert_entries);
+    }
+    for bl in &static_barrier_lines {
+        let bid = next_barrier_id;
+        next_barrier_id += 1;
+        if bl.len() >= 2 {
+            append_arc_seg_entries(bid, bl, false, &mut seg_entries);
+        }
+        append_arc_vert_entries(bid, bl, &mut vert_entries);
+    }
+
     let mut seg_tree = RTree::bulk_load(seg_entries);
     let mut vert_tree = RTree::bulk_load(vert_entries);
 
@@ -290,30 +344,29 @@ pub(crate) fn simplify_polygon_coverage(
         }
     }
 
-    // Reassemble every ring from its (shared) simplified arcs.
+    // Reassemble every ring from its (shared) simplified arcs, preserving each
+    // ring's own Z/M ordinates on retained vertices.
     let new_rings: Vec<Vec<P>> = (0..rings.len())
         .map(|ri| topo.reassemble_ring(ri, &current_arcs))
         .collect();
 
-    let mut by_feature: HashMap<usize, Vec<(RingSlot, Vec<P>)>> = HashMap::new();
+    let mut by_feature: HashMap<usize, Vec<(RingSlot, Ring)>> = HashMap::new();
     let mut collapsed = 0usize;
     let mut vertices_after = 0usize;
-    for (ri, origin) in origins.iter().enumerate() {
+    for (ri, origin) in origins.into_iter().enumerate() {
         let simplified = &new_rings[ri];
-        let ring = if simplified.len() >= 3 {
-            simplified.clone()
+        let pts = if simplified.len() >= 3 {
+            simplified.as_slice()
         } else {
-            // Unreachable for valid coverages because Check 3 rejects any arc
-            // simplification that collapses an incident ring; kept as a guard
-            // for degenerate input rings.
             collapsed += 1;
-            rings[ri].clone()
+            rings[ri].as_slice()
         };
-        vertices_after += ring.len();
+        vertices_after += pts.len();
+        let rebuilt = pts_to_ring(pts, ring_zms[ri].as_ref());
         by_feature
             .entry(origin.feature)
             .or_default()
-            .push((origin.slot, ring));
+            .push((origin.slot, rebuilt));
     }
 
     let mut simplified_features = 0usize;
@@ -321,7 +374,7 @@ pub(crate) fn simplify_polygon_coverage(
         let Some(geom) = layer.features[fidx].geometry.as_ref() else {
             continue;
         };
-        if let Some(new_geom) = rebuild_geometry(geom, &parts) {
+        if let Some(new_geom) = rebuild_geometry_rec(geom, &mut Vec::new(), &parts) {
             layer.features[fidx].geometry = Some(new_geom);
             simplified_features += 1;
         }
@@ -346,16 +399,14 @@ pub(crate) fn simplify_polygon_coverage(
 
 /// Report from topology-safe line simplification.
 pub(crate) struct LineSimplifyReport {
-    pub vertices_before: usize,
-    pub vertices_after: usize,
     pub refined_spans: usize,
 }
 
-/// Simplifies all LineString/MultiLineString geometries (including those inside
-/// GeometryCollections) in `layer` in-place using topology-safe Douglas-Peucker:
-/// preserves shared line junctions (degree != 2 vertices and endpoints), avoids
-/// self-intersections, line-to-line crossings, and crossings with any polygon
-/// boundaries already present in the layer.
+/// Simplifies all LineString/MultiLineString geometries (including arbitrarily
+/// nested GeometryCollections) in `layer` in-place using topology-safe
+/// Douglas-Peucker: preserves shared line junctions (degree != 2 vertices and
+/// endpoints), avoids self-intersections, line-to-line crossings, and crossings
+/// with any polygon boundaries already present in the layer.
 pub(crate) fn simplify_line_network(
     layer: &mut Layer,
     tolerance: f64,
@@ -363,30 +414,32 @@ pub(crate) fn simplify_line_network(
 ) -> LineSimplifyReport {
     let mut lines: Vec<Vec<P>> = Vec::new();
     let mut origins: Vec<LineOrigin> = Vec::new();
+    let mut line_zms: Vec<ZmMap> = Vec::new();
+    let mut static_barrier_lines: Vec<Vec<P>> = Vec::new();
     let mut barrier_rings: Vec<Vec<P>> = Vec::new();
-    let mut dummy_origins: Vec<RingOrigin> = Vec::new();
 
     for (fidx, feature) in layer.features.iter().enumerate() {
         let Some(geom) = feature.geometry.as_ref() else {
             continue;
         };
-        collect_lines(geom, fidx, snap_tolerance, &mut lines, &mut origins);
-        collect_rings(
+        collect_lines_rec(
             geom,
             fidx,
+            &mut Vec::new(),
             snap_tolerance,
-            &mut barrier_rings,
-            &mut dummy_origins,
+            &mut lines,
+            &mut origins,
+            &mut line_zms,
+            &mut static_barrier_lines,
         );
+        // Use exact (already-emitted) polygon coordinates as barriers so
+        // previously simplified polygons and unsnapped retained holes match
+        // the output verbatim.
+        collect_barrier_rings_rec(geom, &mut barrier_rings);
     }
 
-    let vertices_before: usize = lines.iter().map(Vec::len).sum();
     if lines.is_empty() || tolerance <= 0.0 {
-        return LineSimplifyReport {
-            vertices_before,
-            vertices_after: vertices_before,
-            refined_spans: 0,
-        };
+        return LineSimplifyReport { refined_spans: 0 };
     }
 
     // Count how many line chains touch each vertex so junction points shared
@@ -405,25 +458,43 @@ pub(crate) fn simplify_line_network(
             *vertex_degree.entry(k).or_default() += inc;
         }
     }
-    // Any vertex also used by a polygon boundary is pinned.
     for ring in &barrier_rings {
         for &p in ring {
             *vertex_degree.entry(key(p)).or_default() += 2;
         }
     }
+    for bl in &static_barrier_lines {
+        for &p in bl {
+            *vertex_degree.entry(key(p)).or_default() += 2;
+        }
+    }
 
     // Build spatial indices containing all line segments/vertices AND any
-    // polygon rings as static barriers (with arc_id >= lines.len()).
+    // polygon rings / collapsed lines as static barriers.
     let mut seg_entries: Vec<SegEntry> = Vec::new();
     let mut vert_entries: Vec<VertEntry> = Vec::new();
     for (lid, pts) in lines.iter().enumerate() {
         append_arc_seg_entries(lid, pts, false, &mut seg_entries);
         append_arc_vert_entries(lid, pts, &mut vert_entries);
     }
-    for (ri, ring) in barrier_rings.iter().enumerate() {
-        let bid = lines.len() + ri;
-        append_arc_seg_entries(bid, ring, true, &mut seg_entries);
+    let mut next_barrier_id = lines.len();
+    for ring in &barrier_rings {
+        let bid = next_barrier_id;
+        next_barrier_id += 1;
+        if ring.len() >= 3 {
+            append_arc_seg_entries(bid, ring, true, &mut seg_entries);
+        } else if ring.len() == 2 {
+            append_arc_seg_entries(bid, ring, false, &mut seg_entries);
+        }
         append_arc_vert_entries(bid, ring, &mut vert_entries);
+    }
+    for bl in &static_barrier_lines {
+        let bid = next_barrier_id;
+        next_barrier_id += 1;
+        if bl.len() >= 2 {
+            append_arc_seg_entries(bid, bl, false, &mut seg_entries);
+        }
+        append_arc_vert_entries(bid, bl, &mut vert_entries);
     }
     let mut seg_tree = RTree::bulk_load(seg_entries);
     let mut vert_tree = RTree::bulk_load(vert_entries);
@@ -475,13 +546,13 @@ pub(crate) fn simplify_line_network(
         }
     }
 
-    let vertices_after: usize = current_lines.iter().map(Vec::len).sum();
-    let mut by_feature: HashMap<usize, Vec<(LineSlot, Vec<P>)>> = HashMap::new();
-    for (lid, origin) in origins.iter().enumerate() {
+    let mut by_feature: HashMap<usize, Vec<(LineSlot, Vec<Coord>)>> = HashMap::new();
+    for (lid, origin) in origins.into_iter().enumerate() {
+        let rebuilt = pts_to_coords(&current_lines[lid], line_zms[lid].as_ref());
         by_feature
             .entry(origin.feature)
             .or_default()
-            .push((origin.slot, current_lines[lid].clone()));
+            .push((origin.slot, rebuilt));
     }
 
     let mut simplified_features = 0usize;
@@ -489,7 +560,7 @@ pub(crate) fn simplify_line_network(
         let Some(geom) = layer.features[fidx].geometry.as_ref() else {
             continue;
         };
-        if let Some(new_geom) = rebuild_line_geometry(geom, &parts) {
+        if let Some(new_geom) = rebuild_line_geometry_rec(geom, &mut Vec::new(), &parts) {
             layer.features[fidx].geometry = Some(new_geom);
             simplified_features += 1;
         }
@@ -498,15 +569,12 @@ pub(crate) fn simplify_line_network(
         layer.extent = None;
     }
 
-    LineSimplifyReport {
-        vertices_before,
-        vertices_after,
-        refined_spans,
-    }
+    LineSimplifyReport { refined_spans }
 }
 
 /// Plain (non-topology-preserving) Douglas-Peucker for a single geometry,
-/// used by `simplify_features` when `preserve_topology = false`.
+/// preserving Z and M ordinates on every retained coordinate. Used by
+/// `simplify_features` when `preserve_topology = false`.
 pub(crate) fn simplify_geometry_unconstrained(geom: &Geometry, tol: f64) -> Geometry {
     if tol <= 0.0 {
         return geom.clone();
@@ -557,12 +625,16 @@ fn simplify_linestring_coords_raw(coords: &[Coord], tol: f64) -> Vec<Coord> {
         return coords.to_vec();
     }
     let pts: Vec<P> = coords.iter().map(|c| canonical(c.x, c.y, 0.0)).collect();
-    let simp = rdp(&pts, tol);
-    simp.into_iter().map(|p| Coord::xy(p.x, p.y)).collect()
+    let keep = rdp_keep_mask(&pts, tol);
+    coords
+        .iter()
+        .zip(&keep)
+        .filter_map(|(c, &k)| k.then(|| c.clone()))
+        .collect()
 }
 
 fn simplify_ring_raw(ring: &Ring, tol: f64) -> Ring {
-    let pts = ring_points(ring, 0.0);
+    let (pts, zm) = ring_points_with_zm(ring, 0.0);
     if pts.len() < 4 {
         return ring.clone();
     }
@@ -570,7 +642,7 @@ fn simplify_ring_raw(ring: &Ring, tol: f64) -> Ring {
     if simp.len() < 3 {
         ring.clone()
     } else {
-        pts_to_ring(&simp)
+        pts_to_ring(&simp, zm.as_ref())
     }
 }
 
@@ -718,7 +790,6 @@ fn point_on_segment(p: P, a: P, b: P) -> bool {
 /// do not fold back collinearly in the same direction. Sharing BOTH endpoints
 /// (coincident segments) is ALWAYS a conflict.
 fn segments_conflict(a1: P, a2: P, b1: P, b2: P, allow_shared_endpoint: bool) -> bool {
-    // Fast AABB rejection.
     if a1.x.max(a2.x) < b1.x.min(b2.x)
         || b1.x.max(b2.x) < a1.x.min(a2.x)
         || a1.y.max(a2.y) < b1.y.min(b2.y)
@@ -729,13 +800,10 @@ fn segments_conflict(a1: P, a2: P, b1: P, b2: P, allow_shared_endpoint: bool) ->
 
     let (ka1, ka2, kb1, kb2) = (key(a1), key(a2), key(b1), key(b2));
 
-    // Coincident (same or reversed) segment: always a conflict (prevents
-    // parallel arcs collapsing onto the same chord or zero-area spikes).
     if (ka1 == kb1 && ka2 == kb2) || (ka1 == kb2 && ka2 == kb1) {
         return true;
     }
 
-    // Check if they share a single endpoint.
     let shared_case = if ka1 == kb1 {
         Some((a1, a2, b2))
     } else if ka1 == kb2 {
@@ -752,8 +820,6 @@ fn segments_conflict(a1: P, a2: P, b1: P, b2: P, allow_shared_endpoint: bool) ->
         if !allow_shared_endpoint {
             return true;
         }
-        // Legal to meet at the shared endpoint ONLY if they do not overlap
-        // collinearly in the same direction.
         if orient2d(shared, other_a, other_b) == Orientation::Collinear {
             let dot = (other_a.x - shared.x) * (other_b.x - shared.x)
                 + (other_a.y - shared.y) * (other_b.y - shared.y);
@@ -764,8 +830,6 @@ fn segments_conflict(a1: P, a2: P, b1: P, b2: P, allow_shared_endpoint: bool) ->
         return false;
     }
 
-    // Disjoint endpoints: any intersection (proper crossing, T-touch, or
-    // collinear overlap) is a conflict.
     let o1 = orient2d(a1, a2, b1);
     let o2 = orient2d(a1, a2, b2);
     let o3 = orient2d(b1, b2, a1);
@@ -790,8 +854,7 @@ fn segments_conflict(a1: P, a2: P, b1: P, b2: P, allow_shared_endpoint: bool) ->
 }
 
 /// Exact winding number of `q` with respect to closed polygon `ring` (unclosed
-/// slice; edge `(ring.last(), ring[0])` closes the loop). Non-zero means `q`
-/// lies strictly inside the loop.
+/// slice; edge `(ring.last(), ring[0])` closes the loop).
 fn winding_number(q: P, ring: &[P]) -> i32 {
     let n = ring.len();
     if n < 3 {
@@ -814,13 +877,11 @@ fn winding_number(q: P, ring: &[P]) -> i32 {
 
 /// Returns `true` if `q` lies strictly inside or on the boundary of the swept
 /// loop formed by `sub = [p_0, ..., p_k]` closed by chord `(p_k, p_0)`.
-/// Callers skip `q` when `q` equals `sub[0]` or `sub[k]`.
 fn point_in_or_on_swept_loop(q: P, sub: &[P]) -> bool {
     let n = sub.len();
     if n < 3 {
         return false;
     }
-    // Check replacement chord (sub[0], sub[n-1]) and original chain edges.
     if point_on_segment(q, sub[0], sub[n - 1]) {
         return true;
     }
@@ -981,6 +1042,11 @@ impl RTreeObject for NodePoint {
 
 /// Inserts vertices of other rings that lie on the interior of an edge `(a, b)`,
 /// so non-conformal T-junction boundaries share identical edges in the topology.
+///
+/// When `snap_tolerance == 0.0`, only **exact** collinear T-junctions
+/// (`orient2d(a, b, p) == Collinear`) are split so no non-collinear input edge
+/// is ever bent or altered. When `snap_tolerance > 0.0`, vertices within
+/// `snap_tolerance * 0.5` of the edge interior are snapped in as T-junctions.
 fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
     if rings.len() < 2 {
         return;
@@ -997,6 +1063,8 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
             .map(|(k, p)| NodePoint { p, k })
             .collect::<Vec<_>>(),
     );
+
+    let fuzzy_snap = snap_tolerance > 0.0;
 
     for ring in rings.iter_mut() {
         let n = ring.len();
@@ -1016,19 +1084,10 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
             if seg_len <= 0.0 {
                 continue;
             }
-            let coord_scale =
-                a.x.abs()
-                    .max(a.y.abs())
-                    .max(b.x.abs())
-                    .max(b.y.abs())
-                    .max(1.0);
-            let base_eps = (1e-10 * seg_len)
-                .max(1e-12 * coord_scale)
-                .min(1e-4 * seg_len);
-            let eps = if snap_tolerance > 0.0 {
-                (snap_tolerance * 0.5).max(base_eps)
+            let eps = if fuzzy_snap {
+                snap_tolerance * 0.5
             } else {
-                base_eps
+                0.0
             };
             let env = AABB::from_corners(
                 [a.x.min(b.x) - eps, a.y.min(b.y) - eps],
@@ -1044,19 +1103,30 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
                 if own_keys.contains(&np.k) {
                     continue;
                 }
-                let t = ((np.p.x - a.x) * dx + (np.p.y - a.y) * dy) / len2;
-                if t <= 1e-12 || t >= 1.0 - 1e-12 {
-                    continue;
-                }
-                if dist(np.p, a) <= eps || dist(np.p, b) <= eps {
-                    continue;
-                }
-                let proj = P {
-                    x: a.x + t * dx,
-                    y: a.y + t * dy,
-                };
-                if dist(np.p, proj) <= eps {
-                    hits.push((t, np.p));
+                if !fuzzy_snap {
+                    // Exact collinearity test: zero edge bending when snapping is off.
+                    if !point_on_segment(np.p, a, b) {
+                        continue;
+                    }
+                    let t = ((np.p.x - a.x) * dx + (np.p.y - a.y) * dy) / len2;
+                    if t > 0.0 && t < 1.0 {
+                        hits.push((t, np.p));
+                    }
+                } else {
+                    let t = ((np.p.x - a.x) * dx + (np.p.y - a.y) * dy) / len2;
+                    if t <= 1e-12 || t >= 1.0 - 1e-12 {
+                        continue;
+                    }
+                    if dist(np.p, a) <= eps || dist(np.p, b) <= eps {
+                        continue;
+                    }
+                    let proj = P {
+                        x: a.x + t * dx,
+                        y: a.y + t * dy,
+                    };
+                    if dist(np.p, proj) <= eps {
+                        hits.push((t, np.p));
+                    }
                 }
             }
 
@@ -1080,149 +1150,205 @@ fn node_t_junctions(rings: &mut [Vec<P>], snap_tolerance: f64) {
     }
 }
 
-// ── Ring & line collection ────────────────────────────────────────────────────
+// ── Recursive ring & line collection ─────────────────────────────────────────
 
-#[derive(Clone, Copy)]
 struct RingOrigin {
     feature: usize,
     slot: RingSlot,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RingSlot {
-    Exterior {
-        part: usize,
-    },
-    Interior {
-        part: usize,
-        hole: usize,
-    },
-    CollectionExterior {
-        item: usize,
-        part: usize,
-    },
-    CollectionInterior {
-        item: usize,
-        part: usize,
-        hole: usize,
-    },
+#[derive(Clone, PartialEq, Eq)]
+struct RingSlot {
+    /// Nested GeometryCollection child indices (empty for top-level geometries).
+    collection_path: Vec<usize>,
+    part: usize,
+    /// `None` for exterior ring, `Some(h)` for interior hole `h`.
+    hole: Option<usize>,
 }
 
-fn collect_rings(
+#[allow(clippy::too_many_arguments)]
+fn collect_rings_rec(
     geom: &Geometry,
     feature: usize,
+    path: &mut Vec<usize>,
     snap: f64,
     rings: &mut Vec<Vec<P>>,
     origins: &mut Vec<RingOrigin>,
+    zms: &mut Vec<ZmMap>,
+    static_barriers: &mut Vec<Vec<P>>,
 ) {
-    let push =
-        |ring: &Ring, slot: RingSlot, rings: &mut Vec<Vec<P>>, origins: &mut Vec<RingOrigin>| {
-            let pts = ring_points(ring, snap);
-            if pts.len() >= 3 {
-                rings.push(pts);
-                origins.push(RingOrigin { feature, slot });
+    let mut push_ring = |ring: &Ring, slot: RingSlot| {
+        let (pts, zm) = ring_points_with_zm(ring, snap);
+        if pts.len() >= 3 {
+            rings.push(pts);
+            origins.push(RingOrigin { feature, slot });
+            zms.push(zm);
+        } else {
+            // Snapping collapsed this ring (or it was already <3 vertices), so
+            // rebuild will emit the original ring verbatim. Keep its unsnapped
+            // coordinates as a static barrier so enclosing exteriors cannot
+            // cross or jump over it.
+            let (raw, _) = ring_points_with_zm(ring, 0.0);
+            if !raw.is_empty() {
+                static_barriers.push(raw);
             }
-        };
+        }
+    };
+
     match geom {
         Geometry::Polygon {
             exterior,
             interiors,
         } => {
-            push(exterior, RingSlot::Exterior { part: 0 }, rings, origins);
+            push_ring(
+                exterior,
+                RingSlot {
+                    collection_path: path.clone(),
+                    part: 0,
+                    hole: None,
+                },
+            );
             for (h, hole) in interiors.iter().enumerate() {
-                push(
+                push_ring(
                     hole,
-                    RingSlot::Interior { part: 0, hole: h },
-                    rings,
-                    origins,
+                    RingSlot {
+                        collection_path: path.clone(),
+                        part: 0,
+                        hole: Some(h),
+                    },
                 );
             }
         }
         Geometry::MultiPolygon(parts) => {
             for (p, (exterior, interiors)) in parts.iter().enumerate() {
-                push(exterior, RingSlot::Exterior { part: p }, rings, origins);
+                push_ring(
+                    exterior,
+                    RingSlot {
+                        collection_path: path.clone(),
+                        part: p,
+                        hole: None,
+                    },
+                );
                 for (h, hole) in interiors.iter().enumerate() {
-                    push(
+                    push_ring(
                         hole,
-                        RingSlot::Interior { part: p, hole: h },
-                        rings,
-                        origins,
+                        RingSlot {
+                            collection_path: path.clone(),
+                            part: p,
+                            hole: Some(h),
+                        },
                     );
                 }
             }
         }
         Geometry::GeometryCollection(items) => {
             for (item_idx, item) in items.iter().enumerate() {
-                match item {
-                    Geometry::Polygon {
-                        exterior,
-                        interiors,
-                    } => {
-                        push(
-                            exterior,
-                            RingSlot::CollectionExterior {
-                                item: item_idx,
-                                part: 0,
-                            },
-                            rings,
-                            origins,
-                        );
-                        for (h, hole) in interiors.iter().enumerate() {
-                            push(
-                                hole,
-                                RingSlot::CollectionInterior {
-                                    item: item_idx,
-                                    part: 0,
-                                    hole: h,
-                                },
-                                rings,
-                                origins,
-                            );
-                        }
-                    }
-                    Geometry::MultiPolygon(parts) => {
-                        for (p, (exterior, interiors)) in parts.iter().enumerate() {
-                            push(
-                                exterior,
-                                RingSlot::CollectionExterior {
-                                    item: item_idx,
-                                    part: p,
-                                },
-                                rings,
-                                origins,
-                            );
-                            for (h, hole) in interiors.iter().enumerate() {
-                                push(
-                                    hole,
-                                    RingSlot::CollectionInterior {
-                                        item: item_idx,
-                                        part: p,
-                                        hole: h,
-                                    },
-                                    rings,
-                                    origins,
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                path.push(item_idx);
+                collect_rings_rec(
+                    item,
+                    feature,
+                    path,
+                    snap,
+                    rings,
+                    origins,
+                    zms,
+                    static_barriers,
+                );
+                path.pop();
             }
         }
         _ => {}
     }
 }
 
-/// Extracts a ring's vertices (canonicalized), dropping consecutive duplicates
-/// and the closing duplicate, so the ring is an open cyclic chain. Returns an
-/// empty vec if any coordinate is non-finite.
-fn ring_points(ring: &Ring, snap: f64) -> Vec<P> {
+/// Collects all polygon rings (including nested GeometryCollections) at their
+/// exact current coordinates for use as static barriers during line
+/// simplification.
+fn collect_barrier_rings_rec(geom: &Geometry, out: &mut Vec<Vec<P>>) {
+    match geom {
+        Geometry::Polygon {
+            exterior,
+            interiors,
+        } => {
+            let (ext, _) = ring_points_with_zm(exterior, 0.0);
+            if !ext.is_empty() {
+                out.push(ext);
+            }
+            for h in interiors {
+                let (hp, _) = ring_points_with_zm(h, 0.0);
+                if !hp.is_empty() {
+                    out.push(hp);
+                }
+            }
+        }
+        Geometry::MultiPolygon(parts) => {
+            for (exterior, interiors) in parts {
+                let (ext, _) = ring_points_with_zm(exterior, 0.0);
+                if !ext.is_empty() {
+                    out.push(ext);
+                }
+                for h in interiors {
+                    let (hp, _) = ring_points_with_zm(h, 0.0);
+                    if !hp.is_empty() {
+                        out.push(hp);
+                    }
+                }
+            }
+        }
+        Geometry::GeometryCollection(items) => {
+            for item in items {
+                collect_barrier_rings_rec(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects all line chains (including nested GeometryCollections) as static
+/// barriers during polygon simplification in mixed polygon+line layers.
+fn collect_barrier_lines_rec(geom: &Geometry, snap: f64, out: &mut Vec<Vec<P>>) {
+    let mut push = |coords: &[Coord]| {
+        let (pts, _) = line_points_with_zm(coords, snap);
+        if pts.len() >= 2 {
+            out.push(pts);
+        } else {
+            let (raw, _) = line_points_with_zm(coords, 0.0);
+            if !raw.is_empty() {
+                out.push(raw);
+            }
+        }
+    };
+    match geom {
+        Geometry::LineString(coords) => push(coords),
+        Geometry::MultiLineString(parts) => {
+            for coords in parts {
+                push(coords);
+            }
+        }
+        Geometry::GeometryCollection(items) => {
+            for item in items {
+                collect_barrier_lines_rec(item, snap, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts a ring's canonical vertices and optional per-vertex `(z, m)` map,
+/// dropping consecutive duplicates and the closing duplicate. Returns empty if
+/// any coordinate is non-finite.
+fn ring_points_with_zm(ring: &Ring, snap: f64) -> (Vec<P>, ZmMap) {
+    let has_zm = ring.coords().iter().any(|c| c.z.is_some() || c.m.is_some());
+    let mut zm_map: ZmMap = has_zm.then(|| HashMap::with_capacity(ring.len()));
     let mut pts: Vec<P> = Vec::with_capacity(ring.len());
     for c in ring.coords() {
         if !c.x.is_finite() || !c.y.is_finite() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let p = canonical(c.x, c.y, snap);
+        if let Some(map) = zm_map.as_mut() {
+            map.entry(key(p)).or_insert((c.z, c.m));
+        }
         if pts.last().is_none_or(|last| key(*last) != key(p)) {
             pts.push(p);
         }
@@ -1230,87 +1356,100 @@ fn ring_points(ring: &Ring, snap: f64) -> Vec<P> {
     while pts.len() >= 2 && key(pts[0]) == key(*pts.last().unwrap()) {
         pts.pop();
     }
-    pts
+    (pts, zm_map)
 }
 
-#[derive(Clone, Copy)]
 struct LineOrigin {
     feature: usize,
     slot: LineSlot,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LineSlot {
-    Single,
-    Multi { part: usize },
-    CollectionSingle { item: usize },
-    CollectionMulti { item: usize, part: usize },
+#[derive(Clone, PartialEq, Eq)]
+struct LineSlot {
+    collection_path: Vec<usize>,
+    /// `None` for LineString, `Some(p)` for MultiLineString part `p`.
+    part: Option<usize>,
 }
 
-fn line_points(coords: &[Coord], snap: f64) -> Vec<P> {
+fn line_points_with_zm(coords: &[Coord], snap: f64) -> (Vec<P>, ZmMap) {
+    let has_zm = coords.iter().any(|c| c.z.is_some() || c.m.is_some());
+    let mut zm_map: ZmMap = has_zm.then(|| HashMap::with_capacity(coords.len()));
     let mut pts: Vec<P> = Vec::with_capacity(coords.len());
     for c in coords {
         if !c.x.is_finite() || !c.y.is_finite() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let p = canonical(c.x, c.y, snap);
+        if let Some(map) = zm_map.as_mut() {
+            map.entry(key(p)).or_insert((c.z, c.m));
+        }
         if pts.last().is_none_or(|last| key(*last) != key(p)) {
             pts.push(p);
         }
     }
-    pts
+    (pts, zm_map)
 }
 
-fn collect_lines(
+#[allow(clippy::too_many_arguments)]
+fn collect_lines_rec(
     geom: &Geometry,
     feature: usize,
+    path: &mut Vec<usize>,
     snap: f64,
     lines: &mut Vec<Vec<P>>,
     origins: &mut Vec<LineOrigin>,
+    zms: &mut Vec<ZmMap>,
+    static_barriers: &mut Vec<Vec<P>>,
 ) {
-    let push = |coords: &[Coord],
-                slot: LineSlot,
-                lines: &mut Vec<Vec<P>>,
-                origins: &mut Vec<LineOrigin>| {
-        let pts = line_points(coords, snap);
+    let mut push_line = |coords: &[Coord], slot: LineSlot| {
+        let (pts, zm) = line_points_with_zm(coords, snap);
         if pts.len() >= 2 {
             lines.push(pts);
             origins.push(LineOrigin { feature, slot });
+            zms.push(zm);
+        } else {
+            let (raw, _) = line_points_with_zm(coords, 0.0);
+            if !raw.is_empty() {
+                static_barriers.push(raw);
+            }
         }
     };
+
     match geom {
-        Geometry::LineString(coords) => push(coords, LineSlot::Single, lines, origins),
+        Geometry::LineString(coords) => {
+            push_line(
+                coords,
+                LineSlot {
+                    collection_path: path.clone(),
+                    part: None,
+                },
+            );
+        }
         Geometry::MultiLineString(parts) => {
             for (p, coords) in parts.iter().enumerate() {
-                push(coords, LineSlot::Multi { part: p }, lines, origins);
+                push_line(
+                    coords,
+                    LineSlot {
+                        collection_path: path.clone(),
+                        part: Some(p),
+                    },
+                );
             }
         }
         Geometry::GeometryCollection(items) => {
             for (item_idx, item) in items.iter().enumerate() {
-                match item {
-                    Geometry::LineString(coords) => {
-                        push(
-                            coords,
-                            LineSlot::CollectionSingle { item: item_idx },
-                            lines,
-                            origins,
-                        );
-                    }
-                    Geometry::MultiLineString(parts) => {
-                        for (p, coords) in parts.iter().enumerate() {
-                            push(
-                                coords,
-                                LineSlot::CollectionMulti {
-                                    item: item_idx,
-                                    part: p,
-                                },
-                                lines,
-                                origins,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
+                path.push(item_idx);
+                collect_lines_rec(
+                    item,
+                    feature,
+                    path,
+                    snap,
+                    lines,
+                    origins,
+                    zms,
+                    static_barriers,
+                );
+                path.pop();
             }
         }
         _ => {}
@@ -1320,24 +1459,18 @@ fn collect_lines(
 // ── Arc-node topology ────────────────────────────────────────────────────────
 
 struct Arc {
-    /// Vertex chain node->node (inclusive of both endpoints); for a closed
-    /// node-free loop (`closed == true`) the chain is stored unclosed.
     pts: Vec<P>,
     closed: bool,
-    /// True when the arc is referenced by more than one ring (an interior,
-    /// shared boundary) as opposed to a coverage-outer-boundary arc.
     shared: bool,
 }
 
-/// A ring expressed as an ordered list of arc references (arc id + direction).
 struct RingArcs {
-    refs: Vec<(usize, bool)>, // (arc index, forward)
+    refs: Vec<(usize, bool)>,
 }
 
 struct Topology {
     arcs: Vec<Arc>,
     ring_arcs: Vec<RingArcs>,
-    /// Reverse index: for each arc id, the sorted unique ring indices that use it.
     arc_rings: Vec<Vec<usize>>,
 }
 
@@ -1362,10 +1495,8 @@ impl Topology {
             }
         }
 
-        // A vertex is a node (junction) when its undirected-edge degree != 2.
         let is_node = |k: &Key| neighbors.get(k).map(|s| s.len()).unwrap_or(0) != 2;
 
-        // How many distinct rings reference each undirected edge.
         let mut edge_ring_count: HashMap<(Key, Key), usize> = HashMap::new();
         for ring in rings {
             let n = ring.len();
@@ -1382,7 +1513,6 @@ impl Topology {
         let mut edge_arc: HashMap<(Key, Key), usize> = HashMap::new();
         let mut used: HashSet<(Key, Key)> = HashSet::new();
 
-        // Deterministic node order.
         let mut node_keys: Vec<Key> = coord.keys().copied().filter(|k| is_node(k)).collect();
         node_keys.sort_unstable();
 
@@ -1402,7 +1532,6 @@ impl Topology {
             }
         }
 
-        // Closed node-free loops (iterated in deterministic sorted edge order).
         for e in &edges {
             if used.contains(e) {
                 continue;
@@ -1410,12 +1539,9 @@ impl Topology {
             let a = coord[&e.0];
             let b = coord[&e.1];
             let mut arc = walk_arc(a, b, &is_node, &neighbors, &coord, &mut used);
-            // Drop closing duplicate if walk_arc stopped back at `a`.
             while arc.len() >= 2 && key(arc[0]) == key(*arc.last().unwrap()) {
                 arc.pop();
             }
-            // Rotate closed loop canonically so index 0 is the lexicographically
-            // smallest vertex (independent of input ring starting position).
             canonicalize_closed_loop(&mut arc);
             record_arc(arc, true, &edge_ring_count, &mut arcs, &mut edge_arc);
         }
@@ -1576,8 +1702,6 @@ fn decompose_ring(
         let e = edge_key(ring[i], ring[(i + 1) % n]);
         let Some(&aid) = edge_arc.get(&e) else { break };
         let arc = &arcs[aid];
-        // Handle node-anchored self-loops where arc.pts[0] == arc.pts[last]:
-        // both directions start at the same node, so compare the next vertex.
         let is_self_loop =
             !arc.closed && arc.pts.len() >= 3 && key(arc.pts[0]) == key(*arc.pts.last().unwrap());
         let forward = if is_self_loop {
@@ -1607,7 +1731,251 @@ fn closed_forward(ring: &[P], arc: &Arc) -> bool {
     true
 }
 
-// ── Topology-safe Douglas-Peucker ────────────────────────────────────────────
+// ── Incremental topology-safe Douglas-Peucker ────────────────────────────────
+
+/// Marks `split_idx` as kept inside span `(i, j)`, re-runs Douglas-Peucker on
+/// both child spans `(i, split_idx)` and `(split_idx, j)` so every omitted
+/// vertex stays within `tol`, and returns all newly kept indices strictly
+/// inside `(i, j)` in ascending order.
+fn split_and_recheck_rdp(
+    chain: &[P],
+    i: usize,
+    j: usize,
+    split_idx: usize,
+    tol: f64,
+    keep: &mut [bool],
+) -> Vec<usize> {
+    let mut added = Vec::new();
+    if !keep[split_idx] {
+        keep[split_idx] = true;
+        added.push(split_idx);
+    }
+    rdp_mark_collect(chain, i, split_idx, tol, keep, &mut added);
+    rdp_mark_collect(chain, split_idx, j, tol, keep, &mut added);
+    added.sort_unstable();
+    added
+}
+
+/// Checks whether span `(i, j)` (`j > i + 1`) conflicts with any **other**
+/// arc's segments or vertices in `seg_tree`/`vert_tree`. Because other arcs do
+/// not move while `aid` is being simplified, a span that passes this check
+/// never needs to be re-tested against other arcs.
+fn span_conflicts_other_arcs(
+    aid: usize,
+    chain: &[P],
+    i: usize,
+    j: usize,
+    seg_tree: &RTree<SegEntry>,
+    vert_tree: &RTree<VertEntry>,
+) -> bool {
+    let a = chain[i];
+    let b = chain[j];
+    let ka = key(a);
+    let kb = key(b);
+
+    let chord_env = AABB::from_corners([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)]);
+    for seg in seg_tree.locate_in_envelope_intersecting(chord_env) {
+        if seg.arc_id == aid {
+            continue;
+        }
+        if segments_conflict(a, b, seg.a, seg.b, true) {
+            return true;
+        }
+    }
+
+    let sub = &chain[i..=j];
+    let sweep_env = slice_aabb(sub);
+    for v in vert_tree.locate_in_envelope_intersecting(sweep_env) {
+        if v.arc_id == aid {
+            continue;
+        }
+        let kv = key(v.p);
+        if kv == ka || kv == kb {
+            continue;
+        }
+        if point_in_or_on_swept_loop(v.p, sub) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves all external-arc conflicts for the spans in `initial_spans` in a
+/// single incremental stack pass, without rescanning `keep[0..m]` or re-testing
+/// unchanged spans. Appends every newly kept vertex index to `all_added`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_external_spans(
+    aid: usize,
+    chain: &[P],
+    tol: f64,
+    keep: &mut [bool],
+    mut stack: Vec<(usize, usize)>,
+    seg_tree: &RTree<SegEntry>,
+    vert_tree: &RTree<VertEntry>,
+    all_added: &mut Vec<usize>,
+) -> usize {
+    let mut refinements = 0usize;
+    while let Some((i, j)) = stack.pop() {
+        if j <= i + 1 {
+            continue;
+        }
+        if span_conflicts_other_arcs(aid, chain, i, j, seg_tree, vert_tree) {
+            let split_idx = best_split(chain, i, j);
+            let added = split_and_recheck_rdp(chain, i, j, split_idx, tol, keep);
+            refinements += 1;
+            let mut prev = i;
+            for &idx in &added {
+                all_added.push(idx);
+                if idx > prev + 1 {
+                    stack.push((prev, idx));
+                }
+                prev = idx;
+            }
+            if j > prev + 1 {
+                stack.push((prev, j));
+            }
+        }
+    }
+    refinements
+}
+
+/// Splits span `kept[span_pos]..kept[span_pos + 1]` at `split_idx`, re-runs
+/// Douglas-Peucker on both children, resolves any external-arc conflicts on
+/// the newly formed child spans only, and splices all newly kept indices into
+/// `kept` in place. Returns `(refinements_added, newly_added_indices)`.
+#[allow(clippy::too_many_arguments)]
+fn refine_span_in_place(
+    aid: usize,
+    chain: &[P],
+    tol: f64,
+    keep: &mut [bool],
+    kept: &mut Vec<usize>,
+    span_pos: usize,
+    split_idx: usize,
+    seg_tree: &RTree<SegEntry>,
+    vert_tree: &RTree<VertEntry>,
+) -> (usize, Vec<usize>) {
+    let i = kept[span_pos];
+    let j = kept[span_pos + 1];
+    let mut added = split_and_recheck_rdp(chain, i, j, split_idx, tol, keep);
+
+    let mut sub_stack = Vec::new();
+    let mut prev = i;
+    for &idx in &added {
+        if idx > prev + 1 {
+            sub_stack.push((prev, idx));
+        }
+        prev = idx;
+    }
+    if j > prev + 1 {
+        sub_stack.push((prev, j));
+    }
+
+    let ext_refs = resolve_external_spans(
+        aid, chain, tol, keep, sub_stack, seg_tree, vert_tree, &mut added,
+    );
+    added.sort_unstable();
+    added.dedup();
+    kept.splice((span_pos + 1)..(span_pos + 1), added.iter().copied());
+    (1 + ext_refs, added)
+}
+
+#[inline]
+fn slice_aabb(pts: &[P]) -> AABB<[f64; 2]> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    AABB::from_corners([min_x, min_y], [max_x, max_y])
+}
+
+/// Checks simplified spans of `aid` against kept vertices of `aid` itself
+/// (outside each span `i..=j`). Uses `clean_same_arc` to skip spans already
+/// verified unless a newly added vertex fell inside their AABB.
+fn find_same_arc_swept_split(
+    aid: usize,
+    chain: &[P],
+    keep: &[bool],
+    kept: &[usize],
+    vert_tree: &RTree<VertEntry>,
+    clean_same_arc: &mut HashSet<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    for (s_pos, pair) in kept.windows(2).enumerate() {
+        let (i, j) = (pair[0], pair[1]);
+        if j <= i + 1 || clean_same_arc.contains(&(i, j)) {
+            continue;
+        }
+        let ka = key(chain[i]);
+        let kb = key(chain[j]);
+        let sub = &chain[i..=j];
+        let sweep_env = slice_aabb(sub);
+        let mut conflict = false;
+        for v in vert_tree.locate_in_envelope_intersecting(sweep_env) {
+            if v.arc_id != aid {
+                continue;
+            }
+            if (v.vert_idx >= i && v.vert_idx <= j) || v.vert_idx >= keep.len() || !keep[v.vert_idx]
+            {
+                continue;
+            }
+            let kv = key(v.p);
+            if kv == ka || kv == kb {
+                continue;
+            }
+            if point_in_or_on_swept_loop(v.p, sub) {
+                conflict = true;
+                break;
+            }
+        }
+        if conflict {
+            return Some((s_pos, best_split(chain, i, j)));
+        }
+        clean_same_arc.insert((i, j));
+    }
+    None
+}
+
+/// Invalidates cached same-arc swept checks only for spans whose bounding box
+/// could contain any of the newly restored vertices.
+fn invalidate_same_arc_cache(
+    chain: &[P],
+    kept: &[usize],
+    added: &[usize],
+    clean_same_arc: &mut HashSet<(usize, usize)>,
+) {
+    if added.is_empty() || clean_same_arc.is_empty() {
+        return;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &idx in added {
+        let p = chain[idx];
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    for pair in kept.windows(2) {
+        let span = (pair[0], pair[1]);
+        if !clean_same_arc.contains(&span) {
+            continue;
+        }
+        let env = slice_aabb(&chain[span.0..=span.1]);
+        let lo = env.lower();
+        let hi = env.upper();
+        if !(hi[0] < min_x || lo[0] > max_x || hi[1] < min_y || lo[1] > max_y) {
+            clean_same_arc.remove(&span);
+        }
+    }
+}
 
 /// Topology-safe Douglas-Peucker for one polygon coverage arc.
 /// Returns `(simplified_pts, refined_span_count)`.
@@ -1638,30 +2006,51 @@ fn simplify_arc_topo_safe(
 
     // Step 1: initial Douglas-Peucker keep mask.
     let mut keep = initial_dp_keep_mask(&chain, is_loop, None, tol);
-    let mut refinements = 0usize;
+    let init_kept: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
 
-    // Step 2: iterative topology verification and local span refinement.
+    // Phase 1: resolve ALL external-arc conflicts in one incremental pass.
+    let init_stack: Vec<(usize, usize)> = init_kept
+        .windows(2)
+        .filter_map(|w| (w[1] > w[0] + 1).then_some((w[0], w[1])))
+        .collect();
+    let mut dummy_added = Vec::new();
+    let mut refinements = resolve_external_spans(
+        aid,
+        &chain,
+        tol,
+        &mut keep,
+        init_stack,
+        seg_tree,
+        vert_tree,
+        &mut dummy_added,
+    );
+
+    let mut kept: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
+    let mut clean_same_arc: HashSet<(usize, usize)> = HashSet::new();
+
+    // Phase 2: resolve same-arc swept vertices, self-intersections, and
+    // incident ring area/orientation invariants incrementally.
     loop {
-        let kept: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
-
-        // Check 1: simplified spans vs other arcs (segments + swept-loop vertices)
-        // and vs non-subchain kept vertices of this arc.
-        if let Some(split_idx) =
-            find_external_conflict_split(aid, &chain, &keep, &kept, seg_tree, vert_tree)
+        if let Some((span_pos, split_idx)) =
+            find_same_arc_swept_split(aid, &chain, &keep, &kept, vert_tree, &mut clean_same_arc)
         {
-            keep[split_idx] = true;
-            refinements += 1;
+            let (r, added) = refine_span_in_place(
+                aid, &chain, tol, &mut keep, &mut kept, span_pos, split_idx, seg_tree, vert_tree,
+            );
+            refinements += r;
+            invalidate_same_arc_cache(&chain, &kept, &added, &mut clean_same_arc);
             continue;
         }
 
-        // Check 2: self-intersections / foldbacks among this arc's own segments.
-        if let Some(split_idx) = find_self_conflict_split(&chain, &kept, is_loop) {
-            keep[split_idx] = true;
-            refinements += 1;
+        if let Some((span_pos, split_idx)) = find_self_conflict_split(&chain, &kept, is_loop) {
+            let (r, added) = refine_span_in_place(
+                aid, &chain, tol, &mut keep, &mut kept, span_pos, split_idx, seg_tree, vert_tree,
+            );
+            refinements += r;
+            invalidate_same_arc_cache(&chain, &kept, &added, &mut clean_same_arc);
             continue;
         }
 
-        // Build candidate points in arc's native (closed/unclosed) representation.
         let candidate: Vec<P> = if closed {
             kept[..kept.len() - 1]
                 .iter()
@@ -1671,8 +2060,6 @@ fn simplify_arc_topo_safe(
             kept.iter().map(|&idx| chain[idx]).collect()
         };
 
-        // Check 3: every incident ring must stay valid (>= 3 vertices, same
-        // non-zero signed-area orientation).
         let mut ring_ok = true;
         for &ri in &topo.arc_rings[aid] {
             let reassembled =
@@ -1696,12 +2083,13 @@ fn simplify_arc_topo_safe(
             return (candidate, refinements);
         }
 
-        // Restore the highest-deviation omitted vertex on this arc and re-check.
-        if let Some(split_idx) = highest_deviation_split(&chain, &kept) {
-            keep[split_idx] = true;
-            refinements += 1;
+        if let Some((span_pos, split_idx)) = highest_deviation_split(&chain, &kept) {
+            let (r, added) = refine_span_in_place(
+                aid, &chain, tol, &mut keep, &mut kept, span_pos, split_idx, seg_tree, vert_tree,
+            );
+            refinements += r;
+            invalidate_same_arc_cache(&chain, &kept, &added, &mut clean_same_arc);
         } else {
-            // Every original vertex is already kept; return verbatim.
             return (orig.to_vec(), refinements);
         }
     }
@@ -1723,22 +2111,47 @@ fn simplify_polyline_topo_safe(
     }
 
     let mut keep = initial_dp_keep_mask(orig, is_closed_line, Some(pinned), tol);
-    let mut refinements = 0usize;
+    let init_kept: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
 
+    // Phase 1: incremental external-arc conflict resolution.
+    let init_stack: Vec<(usize, usize)> = init_kept
+        .windows(2)
+        .filter_map(|w| (w[1] > w[0] + 1).then_some((w[0], w[1])))
+        .collect();
+    let mut dummy_added = Vec::new();
+    let mut refinements = resolve_external_spans(
+        lid,
+        orig,
+        tol,
+        &mut keep,
+        init_stack,
+        seg_tree,
+        vert_tree,
+        &mut dummy_added,
+    );
+
+    let mut kept: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
+    let mut clean_same_arc: HashSet<(usize, usize)> = HashSet::new();
+
+    // Phase 2: incremental same-line swept-vertex and self-intersection checks.
     loop {
-        let kept: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
-
-        if let Some(split_idx) =
-            find_external_conflict_split(lid, orig, &keep, &kept, seg_tree, vert_tree)
+        if let Some((span_pos, split_idx)) =
+            find_same_arc_swept_split(lid, orig, &keep, &kept, vert_tree, &mut clean_same_arc)
         {
-            keep[split_idx] = true;
-            refinements += 1;
+            let (r, added) = refine_span_in_place(
+                lid, orig, tol, &mut keep, &mut kept, span_pos, split_idx, seg_tree, vert_tree,
+            );
+            refinements += r;
+            invalidate_same_arc_cache(orig, &kept, &added, &mut clean_same_arc);
             continue;
         }
 
-        if let Some(split_idx) = find_self_conflict_split(orig, &kept, is_closed_line) {
-            keep[split_idx] = true;
-            refinements += 1;
+        if let Some((span_pos, split_idx)) = find_self_conflict_split(orig, &kept, is_closed_line) {
+            let (r, added) = refine_span_in_place(
+                lid, orig, tol, &mut keep, &mut kept, span_pos, split_idx, seg_tree, vert_tree,
+            );
+            refinements += r;
+            invalidate_same_arc_cache(orig, &kept, &added, &mut clean_same_arc);
             continue;
         }
 
@@ -1747,8 +2160,6 @@ fn simplify_polyline_topo_safe(
     }
 }
 
-/// Computes the initial Douglas-Peucker `keep` mask on `chain` (whose first
-/// and last vertices are endpoints; for loops `chain[0] == chain[m-1]`).
 fn initial_dp_keep_mask(
     chain: &[P],
     is_loop: bool,
@@ -1769,9 +2180,6 @@ fn initial_dp_keep_mask(
     }
 
     if is_loop && m >= 5 {
-        // Ensure at least 3 distinct vertices survive even at very large
-        // tolerances: anchor 0, the farthest vertex from 0, and the vertex
-        // farthest from the chord (0, far).
         let far = (1..(m - 1))
             .max_by(|&a, &b| dist(chain[0], chain[a]).total_cmp(&dist(chain[0], chain[b])))
             .unwrap_or((m - 1) / 2);
@@ -1787,7 +2195,6 @@ fn initial_dp_keep_mask(
         keep[third] = true;
     }
 
-    // Run standard Douglas-Peucker on every interval between consecutive anchors.
     let anchors: Vec<usize> = (0..m).filter(|&i| keep[i]).collect();
     for pair in anchors.windows(2) {
         rdp_mark(chain, pair[0], pair[1], tol, &mut keep);
@@ -1795,93 +2202,20 @@ fn initial_dp_keep_mask(
     keep
 }
 
-/// Checks every simplified span `(i, j)` (`j > i + 1`) against other arcs in
-/// `seg_tree` and vertices in `vert_tree`. Returns the DP split index to
-/// restore for the first offending span, if any.
-fn find_external_conflict_split(
-    aid: usize,
-    chain: &[P],
-    keep: &[bool],
-    kept: &[usize],
-    seg_tree: &RTree<SegEntry>,
-    vert_tree: &RTree<VertEntry>,
-) -> Option<usize> {
-    for pair in kept.windows(2) {
-        let (i, j) = (pair[0], pair[1]);
-        if j <= i + 1 {
-            continue;
-        }
-        let a = chain[i];
-        let b = chain[j];
-        let ka = key(a);
-        let kb = key(b);
-
-        // 1a. Segment intersection check against all other arcs.
-        let chord_env =
-            AABB::from_corners([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)]);
-        for seg in seg_tree.locate_in_envelope_intersecting(chord_env) {
-            if seg.arc_id == aid {
-                continue;
-            }
-            if segments_conflict(a, b, seg.a, seg.b, true) {
-                return Some(best_split(chain, i, j));
-            }
-        }
-
-        // 1b. Swept-loop vertex containment check: rejects chords that jump
-        // over an island, hole, nearby polygon, or another kept bend of this
-        // same arc without touching any segment.
-        let sub = &chain[i..=j];
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for &p in sub {
-            min_x = min_x.min(p.x);
-            min_y = min_y.min(p.y);
-            max_x = max_x.max(p.x);
-            max_y = max_y.max(p.y);
-        }
-        let sweep_env = AABB::from_corners([min_x, min_y], [max_x, max_y]);
-        for v in vert_tree.locate_in_envelope_intersecting(sweep_env) {
-            let kv = key(v.p);
-            if kv == ka || kv == kb {
-                continue;
-            }
-            if v.arc_id == aid {
-                // Ignore vertices inside the sub-chain being simplified and
-                // vertices already dropped from this arc's candidate.
-                if (v.vert_idx >= i && v.vert_idx <= j)
-                    || v.vert_idx >= keep.len()
-                    || !keep[v.vert_idx]
-                {
-                    continue;
-                }
-            }
-            if point_in_or_on_swept_loop(v.p, sub) {
-                return Some(best_split(chain, i, j));
-            }
-        }
-    }
-    None
-}
-
 /// Checks for self-intersections or collinear foldbacks within this arc's own
-/// candidate segments, returning a DP split index on an offending simplified
-/// span if one exists.
-fn find_self_conflict_split(chain: &[P], kept: &[usize], is_loop: bool) -> Option<usize> {
+/// candidate segments, returning `(span_pos, split_idx)` for an offending
+/// simplified span if one exists.
+fn find_self_conflict_split(chain: &[P], kept: &[usize], is_loop: bool) -> Option<(usize, usize)> {
     let num_segs = kept.len().saturating_sub(1);
     if num_segs < 2 {
         return None;
     }
 
-    let check_pair = |s1: usize, s2: usize| -> Option<usize> {
+    let check_pair = |s1: usize, s2: usize| -> Option<(usize, usize)> {
         let (i1, j1) = (kept[s1], kept[s1 + 1]);
         let (i2, j2) = (kept[s2], kept[s2 + 1]);
         let simp1 = j1 > i1 + 1;
         let simp2 = j2 > i2 + 1;
-        // Skip pairs where neither segment was simplified (preserves termination
-        // on pre-existing dirty input self-intersections).
         if !simp1 && !simp2 {
             return None;
         }
@@ -1894,9 +2228,9 @@ fn find_self_conflict_split(chain: &[P], kept: &[usize], is_loop: bool) -> Optio
                 (false, false) => unreachable!(),
             };
             if pick_first {
-                Some(best_split(chain, i1, j1))
+                Some((s1, best_split(chain, i1, j1)))
             } else {
-                Some(best_split(chain, i2, j2))
+                Some((s2, best_split(chain, i2, j2)))
             }
         } else {
             None
@@ -1914,7 +2248,6 @@ fn find_self_conflict_split(chain: &[P], kept: &[usize], is_loop: bool) -> Optio
         return None;
     }
 
-    // Use a local R-tree for long arcs (e.g., dense coastlines) to stay O(K log K).
     let local_segs: Vec<SegEntry> = (0..num_segs)
         .map(|s| SegEntry {
             a: chain[kept[s]],
@@ -1967,9 +2300,9 @@ fn best_split(chain: &[P], i: usize, j: usize) -> usize {
     best_idx
 }
 
-fn highest_deviation_split(chain: &[P], kept: &[usize]) -> Option<usize> {
-    let mut best: Option<(f64, usize, usize)> = None; // (dev, span_len, split_idx)
-    for pair in kept.windows(2) {
+fn highest_deviation_split(chain: &[P], kept: &[usize]) -> Option<(usize, usize)> {
+    let mut best: Option<(f64, usize, usize, usize)> = None; // (dev, span_len, span_pos, split_idx)
+    for (s_pos, pair) in kept.windows(2).enumerate() {
         let (i, j) = (pair[0], pair[1]);
         if j <= i + 1 {
             continue;
@@ -1979,16 +2312,15 @@ fn highest_deviation_split(chain: &[P], kept: &[usize]) -> Option<usize> {
         let len = j - i;
         let replace = match best {
             None => true,
-            Some((bd, bl, _)) => dev > bd || (dev == bd && len > bl),
+            Some((bd, bl, _, _)) => dev > bd || (dev == bd && len > bl),
         };
         if replace {
-            best = Some((dev, len, split));
+            best = Some((dev, len, s_pos, split));
         }
     }
-    best.map(|(_, _, split)| split)
+    best.map(|(_, _, pos, split)| (pos, split))
 }
 
-/// Iterative Douglas-Peucker marking kept vertices in `keep[start..=end]`.
 fn rdp_mark(points: &[P], start: usize, end: usize, tol: f64, keep: &mut [bool]) {
     let mut stack = vec![(start, end)];
     while let Some((i, j)) = stack.pop() {
@@ -2011,16 +2343,54 @@ fn rdp_mark(points: &[P], start: usize, end: usize, tol: f64, keep: &mut [bool])
     }
 }
 
-/// Plain Douglas-Peucker on an open polyline; endpoints are always kept.
-fn rdp(points: &[P], tol: f64) -> Vec<P> {
-    let n = points.len();
-    if n < 3 {
-        return points.to_vec();
+fn rdp_mark_collect(
+    points: &[P],
+    start: usize,
+    end: usize,
+    tol: f64,
+    keep: &mut [bool],
+    added: &mut Vec<usize>,
+) {
+    let mut stack = vec![(start, end)];
+    while let Some((i, j)) = stack.pop() {
+        if j <= i + 1 {
+            continue;
+        }
+        let (mut best, mut best_d) = (i + 1, -1.0);
+        for (k, p) in points.iter().enumerate().take(j).skip(i + 1) {
+            let d = point_seg_dist(*p, points[i], points[j]);
+            if d > best_d {
+                best_d = d;
+                best = k;
+            }
+        }
+        if best_d > tol {
+            if !keep[best] {
+                keep[best] = true;
+                added.push(best);
+            }
+            stack.push((i, best));
+            stack.push((best, j));
+        }
     }
+}
+
+fn rdp_keep_mask(points: &[P], tol: f64) -> Vec<bool> {
+    let n = points.len();
     let mut keep = vec![false; n];
+    if n == 0 {
+        return keep;
+    }
     keep[0] = true;
     keep[n - 1] = true;
-    rdp_mark(points, 0, n - 1, tol, &mut keep);
+    if n >= 3 {
+        rdp_mark(points, 0, n - 1, tol, &mut keep);
+    }
+    keep
+}
+
+fn rdp(points: &[P], tol: f64) -> Vec<P> {
+    let keep = rdp_keep_mask(points, tol);
     points
         .iter()
         .zip(&keep)
@@ -2028,7 +2398,6 @@ fn rdp(points: &[P], tol: f64) -> Vec<P> {
         .collect()
 }
 
-/// Plain (unconstrained) Douglas-Peucker for a closed ring.
 fn rdp_closed_raw(pts: &[P], tol: f64) -> Vec<P> {
     let n = pts.len();
     if n < 4 {
@@ -2075,37 +2444,51 @@ fn point_seg_dist(p: P, a: P, b: P) -> f64 {
     )
 }
 
-// ── Geometry rebuild ─────────────────────────────────────────────────────────
+// ── Recursive geometry rebuild (with Z/M preservation) ───────────────────────
 
-fn pts_to_ring(pts: &[P]) -> Ring {
-    Ring::new(pts.iter().map(|p| Coord::xy(p.x, p.y)).collect())
+fn pts_to_coords(pts: &[P], zm: Option<&HashMap<Key, (Option<f64>, Option<f64>)>>) -> Vec<Coord> {
+    pts.iter()
+        .map(|&p| {
+            let (z, m) = zm
+                .and_then(|map| map.get(&key(p)).copied())
+                .unwrap_or((None, None));
+            Coord {
+                x: p.x,
+                y: p.y,
+                z,
+                m,
+            }
+        })
+        .collect()
 }
 
-fn pts_to_coords(pts: &[P]) -> Vec<Coord> {
-    pts.iter().map(|p| Coord::xy(p.x, p.y)).collect()
+fn pts_to_ring(pts: &[P], zm: Option<&HashMap<Key, (Option<f64>, Option<f64>)>>) -> Ring {
+    Ring::new(pts_to_coords(pts, zm))
 }
 
-fn rebuild_geometry(geom: &Geometry, parts: &[(RingSlot, Vec<P>)]) -> Option<Geometry> {
-    let lookup = |slot: RingSlot, parts: &[(RingSlot, Vec<P>)]| -> Option<Ring> {
+fn rebuild_geometry_rec(
+    geom: &Geometry,
+    path: &mut Vec<usize>,
+    parts: &[(RingSlot, Ring)],
+) -> Option<Geometry> {
+    let lookup = |collection_path: &[usize], part: usize, hole: Option<usize>| -> Option<Ring> {
         parts
             .iter()
-            .find(|(s, _)| *s == slot)
-            .map(|(_, pts)| pts_to_ring(pts))
+            .find(|(s, _)| {
+                s.part == part && s.hole == hole && s.collection_path.as_slice() == collection_path
+            })
+            .map(|(_, r)| r.clone())
     };
     match geom {
         Geometry::Polygon {
             exterior,
             interiors,
         } => {
-            let ext =
-                lookup(RingSlot::Exterior { part: 0 }, parts).unwrap_or_else(|| exterior.clone());
+            let ext = lookup(path, 0, None).unwrap_or_else(|| exterior.clone());
             let holes = interiors
                 .iter()
                 .enumerate()
-                .map(|(h, hole)| {
-                    lookup(RingSlot::Interior { part: 0, hole: h }, parts)
-                        .unwrap_or_else(|| hole.clone())
-                })
+                .map(|(h, hole)| lookup(path, 0, Some(h)).unwrap_or_else(|| hole.clone()))
                 .collect();
             Some(Geometry::Polygon {
                 exterior: ext,
@@ -2117,15 +2500,11 @@ fn rebuild_geometry(geom: &Geometry, parts: &[(RingSlot, Vec<P>)]) -> Option<Geo
                 .iter()
                 .enumerate()
                 .map(|(p, (exterior, interiors))| {
-                    let ext = lookup(RingSlot::Exterior { part: p }, parts)
-                        .unwrap_or_else(|| exterior.clone());
+                    let ext = lookup(path, p, None).unwrap_or_else(|| exterior.clone());
                     let holes = interiors
                         .iter()
                         .enumerate()
-                        .map(|(h, hole)| {
-                            lookup(RingSlot::Interior { part: p, hole: h }, parts)
-                                .unwrap_or_else(|| hole.clone())
-                        })
+                        .map(|(h, hole)| lookup(path, p, Some(h)).unwrap_or_else(|| hole.clone()))
                         .collect();
                     (ext, holes)
                 })
@@ -2136,73 +2515,12 @@ fn rebuild_geometry(geom: &Geometry, parts: &[(RingSlot, Vec<P>)]) -> Option<Geo
             let new_items = items
                 .iter()
                 .enumerate()
-                .map(|(item_idx, item)| match item {
-                    Geometry::Polygon {
-                        exterior,
-                        interiors,
-                    } => {
-                        let ext = lookup(
-                            RingSlot::CollectionExterior {
-                                item: item_idx,
-                                part: 0,
-                            },
-                            parts,
-                        )
-                        .unwrap_or_else(|| exterior.clone());
-                        let holes = interiors
-                            .iter()
-                            .enumerate()
-                            .map(|(h, hole)| {
-                                lookup(
-                                    RingSlot::CollectionInterior {
-                                        item: item_idx,
-                                        part: 0,
-                                        hole: h,
-                                    },
-                                    parts,
-                                )
-                                .unwrap_or_else(|| hole.clone())
-                            })
-                            .collect();
-                        Geometry::Polygon {
-                            exterior: ext,
-                            interiors: holes,
-                        }
-                    }
-                    Geometry::MultiPolygon(orig_parts) => {
-                        let new_parts = orig_parts
-                            .iter()
-                            .enumerate()
-                            .map(|(p, (exterior, interiors))| {
-                                let ext = lookup(
-                                    RingSlot::CollectionExterior {
-                                        item: item_idx,
-                                        part: p,
-                                    },
-                                    parts,
-                                )
-                                .unwrap_or_else(|| exterior.clone());
-                                let holes = interiors
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(h, hole)| {
-                                        lookup(
-                                            RingSlot::CollectionInterior {
-                                                item: item_idx,
-                                                part: p,
-                                                hole: h,
-                                            },
-                                            parts,
-                                        )
-                                        .unwrap_or_else(|| hole.clone())
-                                    })
-                                    .collect();
-                                (ext, holes)
-                            })
-                            .collect();
-                        Geometry::MultiPolygon(new_parts)
-                    }
-                    other => other.clone(),
+                .map(|(item_idx, item)| {
+                    path.push(item_idx);
+                    let rebuilt =
+                        rebuild_geometry_rec(item, path, parts).unwrap_or_else(|| item.clone());
+                    path.pop();
+                    rebuilt
                 })
                 .collect();
             Some(Geometry::GeometryCollection(new_items))
@@ -2211,49 +2529,38 @@ fn rebuild_geometry(geom: &Geometry, parts: &[(RingSlot, Vec<P>)]) -> Option<Geo
     }
 }
 
-fn rebuild_line_geometry(geom: &Geometry, parts: &[(LineSlot, Vec<P>)]) -> Option<Geometry> {
-    let lookup = |slot: LineSlot| -> Option<Vec<Coord>> {
+fn rebuild_line_geometry_rec(
+    geom: &Geometry,
+    path: &mut Vec<usize>,
+    parts: &[(LineSlot, Vec<Coord>)],
+) -> Option<Geometry> {
+    let lookup = |collection_path: &[usize], part: Option<usize>| -> Option<Vec<Coord>> {
         parts
             .iter()
-            .find(|(s, _)| *s == slot)
-            .map(|(_, pts)| pts_to_coords(pts))
+            .find(|(s, _)| s.part == part && s.collection_path.as_slice() == collection_path)
+            .map(|(_, cs)| cs.clone())
     };
     match geom {
         Geometry::LineString(orig) => Some(Geometry::LineString(
-            lookup(LineSlot::Single).unwrap_or_else(|| orig.clone()),
+            lookup(path, None).unwrap_or_else(|| orig.clone()),
         )),
         Geometry::MultiLineString(orig_parts) => Some(Geometry::MultiLineString(
             orig_parts
                 .iter()
                 .enumerate()
-                .map(|(p, coords)| {
-                    lookup(LineSlot::Multi { part: p }).unwrap_or_else(|| coords.clone())
-                })
+                .map(|(p, coords)| lookup(path, Some(p)).unwrap_or_else(|| coords.clone()))
                 .collect(),
         )),
         Geometry::GeometryCollection(items) => Some(Geometry::GeometryCollection(
             items
                 .iter()
                 .enumerate()
-                .map(|(item_idx, item)| match item {
-                    Geometry::LineString(orig) => Geometry::LineString(
-                        lookup(LineSlot::CollectionSingle { item: item_idx })
-                            .unwrap_or_else(|| orig.clone()),
-                    ),
-                    Geometry::MultiLineString(orig_parts) => Geometry::MultiLineString(
-                        orig_parts
-                            .iter()
-                            .enumerate()
-                            .map(|(p, coords)| {
-                                lookup(LineSlot::CollectionMulti {
-                                    item: item_idx,
-                                    part: p,
-                                })
-                                .unwrap_or_else(|| coords.clone())
-                            })
-                            .collect(),
-                    ),
-                    other => other.clone(),
+                .map(|(item_idx, item)| {
+                    path.push(item_idx);
+                    let rebuilt = rebuild_line_geometry_rec(item, path, parts)
+                        .unwrap_or_else(|| item.clone());
+                    path.pop();
+                    rebuilt
                 })
                 .collect(),
         )),
@@ -2350,8 +2657,6 @@ mod tests {
         }
     }
 
-    /// The shared boundary between two polygons that both carry the identical
-    /// jagged edge must be simplified identically in both (no divergence).
     #[test]
     fn shared_edge_stays_coincident() {
         let shared: Vec<(f64, f64)> = vec![
@@ -2417,7 +2722,6 @@ mod tests {
         assert!(!r.iter().any(|(x, _)| (*x - 10.2).abs() < 1e-9));
     }
 
-    /// A vertex where three polygons meet is a node and must be preserved.
     #[test]
     fn triple_junction_is_preserved() {
         let a = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
@@ -2450,7 +2754,6 @@ mod tests {
         }
     }
 
-    /// simplify_boundary=false keeps the coverage's outer boundary vertices.
     #[test]
     fn boundary_preserved_when_requested() {
         let left = ring(&[
@@ -2493,8 +2796,6 @@ mod tests {
         );
     }
 
-    /// snap_tolerance merges near-coincident shared vertices so the arc is
-    /// detected as shared and simplified once.
     #[test]
     fn snap_tolerance_merges_near_coincident_vertices() {
         let make = || {
@@ -2525,12 +2826,8 @@ mod tests {
         assert_valid_no_overlaps(&layer1);
     }
 
-    /// Prevents self-intersection on a narrow peninsula / fjord even when
-    /// `tolerance` is larger than the neck width.
     #[test]
     fn prevents_self_intersection_on_narrow_peninsula() {
-        // U-shaped bay whose opposite walls are only 0.2 units apart while
-        // tolerance is 5.0 (naive RDP collapses across the bay into a bowtie).
         let poly = ring(&[
             (0.0, 0.0),
             (10.0, 0.0),
@@ -2551,13 +2848,8 @@ mod tests {
         assert_valid_no_overlaps(&result);
     }
 
-    /// Prevents an arc from crossing a nearby neighbor polygon's boundary even
-    /// at aggressive tolerance (naive shared-arc DP would cause overlap).
     #[test]
     fn prevents_crossing_nearby_polygon_and_keeps_total_area() {
-        // Two adjacent polygons with an S-shaped shared boundary and a narrow
-        // corridor on the right polygon; aggressive tolerance would make the
-        // shared arc cross the outer boundary of the right polygon.
         let shared = [(5.0, 0.0), (7.5, 2.5), (5.0, 5.0), (7.5, 7.5), (5.0, 10.0)];
         let mut left = vec![(0.0, 0.0), (0.0, 10.0)];
         left.extend(shared.iter().rev().copied());
@@ -2567,7 +2859,6 @@ mod tests {
             right.push(pt);
         }
 
-        // Add a third narrow strip immediately to the right at x=8..8.3.
         let strip = vec![(8.0, 0.0), (8.3, 0.0), (8.3, 10.0), (8.0, 10.0)];
 
         let make = || {
@@ -2580,9 +2871,6 @@ mod tests {
             memory_store::make_vector_memory_path(&memory_store::put_vector(layer))
         };
 
-        // Huge tolerance (10.0) with simplify_boundary=false: outer 8.3x10
-        // rectangle stays fixed, so sum of areas and union area must both be
-        // exactly 83.0 with zero gaps, zero holes, and zero overlaps.
         let (_out, result_fixed) = run_tool(json!({
             "input": make(),
             "tolerance": 10.0,
@@ -2608,8 +2896,6 @@ mod tests {
             "internal hole/sliver opened inside coverage union"
         );
 
-        // With simplify_boundary=true, the outer boundary may simplify too,
-        // while internal shared edges remain seamless (sum == union, 0 holes).
         let (_out2, result_free) = run_tool(json!({
             "input": make(),
             "tolerance": 10.0,
@@ -2632,11 +2918,8 @@ mod tests {
         );
     }
 
-    /// Prevents a simplified exterior boundary from jumping across a detached
-    /// hole or island inside a concave bay (the swept-loop vertex test).
     #[test]
     fn prevents_chord_jumping_over_detached_island() {
-        // C-shaped main polygon curving around a small island at (6.0, 5.0).
         let main_poly = ring(&[
             (0.0, 0.0),
             (10.0, 0.0),
@@ -2647,7 +2930,6 @@ mod tests {
             (10.0, 10.0),
             (0.0, 10.0),
         ]);
-        // Small island sitting inside the bay at x=6..7, y=4.5..5.5.
         let island = ring(&[(6.0, 4.5), (7.0, 4.5), (7.0, 5.5), (6.0, 5.5)]);
 
         let mut layer = Layer::new("bay_and_island");
@@ -2659,9 +2941,6 @@ mod tests {
             .unwrap();
         let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
 
-        // Tolerance 10.0 would straight-line (10,2)->(10,8) right past the
-        // island without touching it, swallowing the island! Swept-loop check
-        // must prevent that.
         let (out, result) = run_tool(json!({ "input": input, "tolerance": 10.0 }));
         assert!(
             out.outputs["refined_span_count"].as_u64().unwrap() >= 1,
@@ -2670,12 +2949,8 @@ mod tests {
         assert_valid_no_overlaps(&result);
     }
 
-    /// Prevents a polygon with an interior hole from collapsing or letting the
-    /// hole escape the exterior ring.
     #[test]
     fn preserves_hole_and_enclave_topology() {
-        // Outer square with a diamond-ish hole, plus an enclave polygon filling
-        // the hole identically (like Lesotho inside South Africa).
         let ext = ring(&[
             (0.0, 0.0),
             (5.0, 0.1),
@@ -2714,7 +2989,6 @@ mod tests {
 
         let outer = to_geo_polygon(result.features[0].geometry.as_ref().unwrap());
         let inner = to_geo_polygon(result.features[1].geometry.as_ref().unwrap());
-        // The hole in `outer` and exterior of `inner` must cover the exact same area.
         assert_eq!(outer.interiors().len(), 1);
         let hole_poly = GeoPolygon::new(outer.interiors()[0].clone(), vec![]);
         assert!(
@@ -2725,19 +2999,70 @@ mod tests {
         );
     }
 
-    /// Two-arc lens polygon between two nodes: at huge tolerance, BOTH arcs
-    /// must NOT collapse to the same straight chord (and must never fall back
-    /// asymmetrically on only one neighbor).
+    /// Regression for CodeRabbit #8: a small hole that collapses under
+    /// `snap_tolerance` is retained verbatim in output, so it MUST still act as
+    /// a barrier keeping the exterior ring from crossing or excluding it.
+    #[test]
+    fn snapped_collapsed_hole_still_blocks_exterior() {
+        let ext = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let tiny_hole = ring(&[(1.0, 9.0), (1.2, 9.0), (1.2, 9.2), (1.0, 9.2)]);
+        let mut layer = Layer::new("tiny_hole");
+        layer
+            .add_feature(Some(Geometry::polygon(ext, vec![tiny_hole])), &[])
+            .unwrap();
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (_out, result) = run_tool(json!({
+            "input": input,
+            "tolerance": 8.0,
+            "snap_tolerance": 1.0
+        }));
+        assert_valid_no_overlaps(&result);
+    }
+
+    /// Regression for CodeRabbit #11: after splitting an offending span at
+    /// vertex `k`, child spans `(i, k)` and `(k, j)` must re-run Douglas-Peucker
+    /// so no dropped vertex ends up farther than `tolerance` from its final
+    /// replacement segment.
+    #[test]
+    fn refined_child_spans_never_exceed_tolerance() {
+        // Line A=(0,0), B=(1,1), C=(2,-1), D=(3,0) with tolerance=1.0:
+        // initially B and C are <= 1.0 from A-D, so A-D skips both.
+        // A vertical barrier at x=1.5, y=-0.2..0.2 crosses A-D and restores B;
+        // C is 3/sqrt(5) ≈ 1.34 > 1.0 from B-D, so child span B-D MUST restore C!
+        let main_line: Vec<Coord> = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, 0.0)]
+            .into_iter()
+            .map(|(x, y)| Coord::xy(x, y))
+            .collect();
+        let barrier: Vec<Coord> = [(1.5, -0.2), (1.5, 0.2)]
+            .into_iter()
+            .map(|(x, y)| Coord::xy(x, y))
+            .collect();
+        let mut layer = Layer::new("child_tol");
+        layer
+            .add_feature(Some(Geometry::LineString(main_line)), &[])
+            .unwrap();
+        layer
+            .add_feature(Some(Geometry::LineString(barrier)), &[])
+            .unwrap();
+
+        simplify_line_network(&mut layer, 1.0, 0.0);
+        let Geometry::LineString(out) = layer.features[0].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        // Both B=(1,1) and C=(2,-1) must survive so max deviation <= 1.0.
+        assert!(
+            out.iter()
+                .any(|c| (c.x - 2.0).abs() < 1e-9 && (c.y + 1.0).abs() < 1e-9),
+            "vertex C=(2,-1) was dropped with deviation 1.34 > tolerance 1.0: {out:?}"
+        );
+    }
+
     #[test]
     fn two_arc_lens_polygon_does_not_collapse_or_crack() {
-        // Lens polygon between (0,0) and (10,0), with a surrounding polygon
-        // sharing its lower arc.
         let upper = vec![(0.0, 0.0), (5.0, 1.0), (10.0, 0.0)];
-        let lower = vec![(0.0, 0.0), (5.0, -1.0), (10.0, 0.0)];
-
         let mut lens = upper.clone();
         lens.push((5.0, -1.0));
-
         let neighbor = vec![
             (0.0, 0.0),
             (5.0, -1.0),
@@ -2745,7 +3070,6 @@ mod tests {
             (10.0, -10.0),
             (0.0, -10.0),
         ];
-        let _ = &lower;
 
         let mut layer = Layer::new("lens");
         layer
@@ -2756,13 +3080,10 @@ mod tests {
             .unwrap();
         let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
 
-        // Huge tolerance (50.0): lens must stay a valid >=3-vertex polygon and
-        // its shared lower edge with `neighbor` must stay byte-identical.
         let (out, result) = run_tool(json!({ "input": input, "tolerance": 50.0 }));
         assert_eq!(out.outputs["collapsed_ring_count"], json!(0));
         assert_valid_no_overlaps(&result);
 
-        // Total area must stay conserved (no gap between lens and neighbor).
         let p0 = to_geo_polygon(result.features[0].geometry.as_ref().unwrap());
         let p1 = to_geo_polygon(result.features[1].geometry.as_ref().unwrap());
         let union = p0.union(&p1);
@@ -2772,16 +3093,10 @@ mod tests {
         );
     }
 
-    /// T-junction noding: when polygon C's boundary meets polygon A's edge at a
-    /// vertex not originally present in A, noding splits A's edge so all three
-    /// polygons share the junction node with zero slivers.
     #[test]
     fn nodes_t_junction_shared_boundaries() {
-        // Left polygon A: (0,0)-(10,0)-(10,10)-(0,10) — does NOT have (10,5)!
         let a = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
-        // Bottom-right B: (10,0)-(20,0)-(20,5)-(10,5)
         let b = ring(&[(10.0, 0.0), (20.0, 0.0), (20.0, 5.0), (10.0, 5.0)]);
-        // Top-right C: (10,5)-(20,5)-(20,10)-(10,10)
         let c = ring(&[(10.0, 5.0), (20.0, 5.0), (20.0, 10.0), (10.0, 10.0)]);
 
         let mut layer = Layer::new("tjunction");
@@ -2795,7 +3110,6 @@ mod tests {
         let (out, result) = run_tool(json!({ "input": input, "tolerance": 2.0 }));
         assert!(out.outputs["shared_arc_count"].as_u64().unwrap() >= 3);
         assert_valid_no_overlaps(&result);
-        // Polygon A must now carry the T-junction node (10, 5).
         assert!(
             exterior(&result, 0)
                 .iter()
@@ -2804,8 +3118,6 @@ mod tests {
         );
     }
 
-    /// Two polygons touching at a single pinch vertex (node-anchored self-loop):
-    /// both polygons must preserve orientation and validity.
     #[test]
     fn node_anchored_self_loop_preserves_orientation() {
         let left = ring(&[
@@ -2816,7 +3128,6 @@ mod tests {
             (5.0, 10.0),
             (0.0, 10.0),
         ]);
-        // Touches `left` ONLY at (10, 5) — a degree-4 pinch node.
         let right = ring(&[(10.0, 5.0), (15.0, 2.0), (20.0, 5.0), (15.0, 8.0)]);
 
         let mut layer = Layer::new("pinch");
@@ -2830,15 +3141,11 @@ mod tests {
 
         let (_out, result) = run_tool(json!({ "input": input, "tolerance": 10.0 }));
         assert_valid_no_overlaps(&result);
-        // Right polygon must stay valid and keep the pinch node (10, 5).
         assert!(exterior(&result, 1)
             .iter()
             .any(|(x, y)| (*x - 10.0).abs() < 1e-9 && (*y - 5.0).abs() < 1e-9));
     }
 
-    /// A 3x3 mosaic of adjacent polygons with sinusoidal shared borders: at
-    /// aggressive tolerance every polygon stays valid, pairwise disjoint in
-    /// interior, and their union has zero internal slivers/holes.
     #[test]
     fn mosaic_coverage_remains_gap_and_sliver_free() {
         let h_edge = |col: usize, row: usize| -> Vec<(f64, f64)> {
@@ -2886,8 +3193,6 @@ mod tests {
                 for &p in left.iter().rev().take(left.len() - 1) {
                     pts.push(p);
                 }
-                // Rotate each cell's starting vertex differently so naive
-                // per-feature DP would diverge along every shared border.
                 let rot = (row * 5 + col * 7) % pts.len();
                 pts.rotate_left(rot);
                 layer
@@ -2913,8 +3218,6 @@ mod tests {
         );
         assert_valid_no_overlaps(&result);
 
-        // Total area of all 9 cells must match the 30x30 outer square (900.0),
-        // and the union must have zero internal holes (zero slivers/gaps).
         let polys: Vec<GeoPolygon<f64>> = result
             .features
             .iter()

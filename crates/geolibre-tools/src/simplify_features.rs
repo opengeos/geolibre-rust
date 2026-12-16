@@ -6,24 +6,30 @@
 //! `v.generalize method=douglas`.
 //!
 //! - When `preserve_topology` is `true` (default):
-//!   - Polygons and MultiPolygons are simplified together as a planar arc-node
+//!   - Polygons and MultiPolygons (including arbitrarily nested
+//!     `GeometryCollection`s) are simplified together as a planar arc-node
 //!     coverage via [`crate::simplify_shared_edges::simplify_polygon_coverage`],
-//!     keeping shared boundaries coincident and rejecting any chord that causes
+//!     keeping shared boundaries coincident, checking against any existing line
+//!     geometries in mixed layers, and rejecting any chord that causes
 //!     self-intersections, arc crossings, swept-over islands/holes, orientation
 //!     flips, or collapsed rings.
 //!   - LineStrings and MultiLineStrings are simplified via
 //!     [`crate::simplify_shared_edges::simplify_line_network`], preserving shared
-//!     junction vertices and preventing self-intersections and crossings.
+//!     junction vertices and preventing self-intersections and crossings against
+//!     other lines and the updated polygon boundaries.
 //!   - Points and MultiPoints pass through unchanged.
+//!   - Z and M ordinates are preserved per feature/ring occurrence on all
+//!     retained vertices.
 //! - When `preserve_topology` is `false`:
-//!   - Each feature is simplified independently with standard Douglas-Peucker.
+//!   - Each feature is simplified independently with standard Douglas-Peucker
+//!     while preserving Z and M ordinates on retained vertices.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use wbcore::{
-    LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolManifest, ToolMetadata,
-    ToolParamSpec, ToolRunResult,
+    parse_vector_path_value, LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError,
+    ToolManifest, ToolMetadata, ToolParamSpec, ToolRunResult, IMPLICIT_MEMORY_VECTOR_OUTPUT_PATH,
 };
 use wbvector::Geometry;
 
@@ -31,7 +37,7 @@ use crate::simplify_shared_edges::{
     parse_optional_bool, parse_optional_f64, simplify_geometry_unconstrained,
     simplify_line_network, simplify_polygon_coverage, CoverageSimplifyOptions,
 };
-use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
+use crate::vector_common::{load_input_layer, write_or_store_layer};
 
 pub struct SimplifyFeaturesTool;
 
@@ -61,7 +67,7 @@ impl Tool for SimplifyFeaturesTool {
                 },
                 ToolParamSpec {
                     name: "snap_tolerance",
-                    description: "Quantize vertices onto a grid of this size (CRS units) before building topology when preserve_topology is true, so nearly-coincident shared vertices are treated as one. Default 0.",
+                    description: "Quantize vertices onto a grid of this size (CRS units) before building topology when preserve_topology is true, so nearly-coincident shared vertices are treated as one (note: moves polygon and line vertices onto the snap grid). Default 0.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -85,38 +91,22 @@ impl Tool for SimplifyFeaturesTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        if args
-            .get("input")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err(ToolError::Validation(
-                "missing required string parameter 'input'".to_string(),
-            ));
-        }
+        parse_input_path(args)?;
+        parse_output_path(args)?;
         parse_params(args)?;
         Ok(())
     }
 
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
-        let input = args
-            .get("input")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ToolError::Validation("missing required parameter 'input'".to_string())
-            })?;
-        let output = parse_optional_str(args, "output")?;
+        let input = parse_input_path(args)?;
+        let output = parse_output_path(args)?;
         let prm = parse_params(args)?;
 
-        let mut layer = load_input_layer(input)?;
+        let mut layer = load_input_layer(&input)?;
+        let vertices_before = count_layer_vertices(&layer);
 
-        let (vertices_before, vertices_after, shared_arcs, refined_spans) = if prm.tolerance == 0.0
-        {
-            let v = count_layer_vertices(&layer);
-            (v, v, 0, 0)
+        let (shared_arcs, refined_spans) = if prm.tolerance == 0.0 {
+            (0, 0)
         } else if prm.preserve_topology {
             let poly_report = simplify_polygon_coverage(
                 &mut layer,
@@ -124,26 +114,25 @@ impl Tool for SimplifyFeaturesTool {
                     tolerance: prm.tolerance,
                     simplify_boundary: true,
                     snap_tolerance: prm.snap_tolerance,
+                    respect_lines_as_barriers: true,
                 },
             );
             let line_report = simplify_line_network(&mut layer, prm.tolerance, prm.snap_tolerance);
             (
-                poly_report.vertices_before + line_report.vertices_before,
-                poly_report.vertices_after + line_report.vertices_after,
                 poly_report.shared_arc_count,
                 poly_report.refined_spans + line_report.refined_spans,
             )
         } else {
-            let before = count_layer_vertices(&layer);
             for feature in &mut layer.features {
                 if let Some(geom) = feature.geometry.as_ref() {
                     feature.geometry = Some(simplify_geometry_unconstrained(geom, prm.tolerance));
                 }
             }
             layer.extent = None;
-            let after = count_layer_vertices(&layer);
-            (before, after, 0, 0)
+            (0, 0)
         };
+
+        let vertices_after = count_layer_vertices(&layer);
 
         ctx.progress.info(&format!(
             "Simplified {} feature(s) (tolerance={}, preserve_topology={}): vertices {} -> {} ({} shared arc(s), {} topology refinement(s))",
@@ -157,10 +146,12 @@ impl Tool for SimplifyFeaturesTool {
         ));
 
         let feature_count = layer.len();
-        let out_path = write_or_store_layer(layer, output)?;
+        let out_path = write_or_store_layer(layer, output.as_deref())?;
 
         let mut outputs = BTreeMap::new();
         outputs.insert("output".to_string(), json!(out_path));
+        // Preserve legacy Whitebox result locator key alongside `output`.
+        outputs.insert("path".to_string(), json!(out_path));
         outputs.insert("feature_count".to_string(), json!(feature_count));
         outputs.insert(
             "preserve_topology".to_string(),
@@ -178,6 +169,36 @@ struct Params {
     tolerance: f64,
     preserve_topology: bool,
     snap_tolerance: f64,
+}
+
+fn parse_input_path(args: &ToolArgs) -> Result<String, ToolError> {
+    let val = args
+        .get("input")
+        .ok_or_else(|| ToolError::Validation("missing required parameter 'input'".to_string()))?;
+    let path = parse_vector_path_value(val, "input")?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::Validation(
+            "missing required string parameter 'input'".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_output_path(args: &ToolArgs) -> Result<Option<String>, ToolError> {
+    match args.get("output") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(val) => {
+            let path = parse_vector_path_value(val, "output")?;
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed == IMPLICIT_MEMORY_VECTOR_OUTPUT_PATH {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
@@ -234,8 +255,8 @@ fn count_layer_vertices(layer: &wbvector::Layer) -> usize {
 mod tests {
     use super::*;
     use geo::{
-        Area, BooleanOps, Coord as GeoCoord, LineString as GeoLineString, Polygon as GeoPolygon,
-        Validation,
+        Area, BooleanOps, Coord as GeoCoord, Intersects, LineString as GeoLineString,
+        Polygon as GeoPolygon, Validation,
     };
     use wbcore::{AllowAllCapabilities, ProgressSink};
     use wbvector::{memory_store, Coord, FieldDef, FieldType, Layer, Ring};
@@ -286,9 +307,6 @@ mod tests {
         }
     }
 
-    /// Build two adjacent polygons with a zig-zag shared border whose vertex
-    /// traversal starts at different corners so plain per-feature DP diverges
-    /// and creates slivers, whereas topology-safe DP keeps them seamless.
     fn adjacent_zigzag_coverage() -> String {
         let shared = [
             (10.0, 0.0),
@@ -300,11 +318,8 @@ mod tests {
             (9.5, 8.8),
             (10.0, 10.0),
         ];
-        // Left polygon starts at (0, 0) and walks shared top-to-bottom.
         let mut left = vec![(0.0, 0.0), (0.0, 10.0)];
         left.extend(shared.iter().rev().copied());
-        // Right polygon starts at (10.7, 4.5) in the middle of the shared edge
-        // so unconstrained closed-ring DP anchors differently and tears the edge!
         let right = [
             (10.7, 4.5),
             (9.4, 6.0),
@@ -340,15 +355,14 @@ mod tests {
         let input = adjacent_zigzag_coverage();
         let (out, layer) = run_tool(json!({ "input": input, "tolerance": 1.2 }));
         assert_eq!(out.outputs["preserve_topology"], json!(true));
+        assert_eq!(out.outputs["output"], out.outputs["path"]);
         assert!(out.outputs["shared_arc_count"].as_u64().unwrap() >= 1);
 
         let p0 = to_geo_polygon(layer.features[0].geometry.as_ref().unwrap());
         let p1 = to_geo_polygon(layer.features[1].geometry.as_ref().unwrap());
         assert!(p0.is_valid());
         assert!(p1.is_valid());
-        // Zero overlap.
         assert!(p0.intersection(&p1).unsigned_area() < 1e-9);
-        // Zero gap: union equals the full 20x10 rectangle (area 200).
         let union = p0.union(&p1);
         assert!(
             (union.unsigned_area() - 200.0).abs() < 1e-6,
@@ -372,7 +386,6 @@ mod tests {
         }));
         assert_eq!(out.outputs["preserve_topology"], json!(false));
         assert_eq!(layer.len(), 2);
-        // Unconstrained simplification reduces vertices independently.
         assert!(
             out.outputs["vertices_after"].as_u64().unwrap()
                 < out.outputs["vertices_before"].as_u64().unwrap()
@@ -381,9 +394,7 @@ mod tests {
 
     #[test]
     fn line_network_preserves_junctions_and_avoids_self_intersection() {
-        // A tight hairpin line (would self-intersect if simplified recklessly)
-        // plus a tributary meeting it at (5, 5).
-        let main_line: Vec<Coord> = vec![
+        let main_line: Vec<Coord> = [
             (0.0, 0.0),
             (5.0, 5.0),
             (10.0, 5.2),
@@ -394,7 +405,7 @@ mod tests {
         .into_iter()
         .map(|(x, y)| Coord::xy(x, y))
         .collect();
-        let branch: Vec<Coord> = vec![(5.0, 5.0), (2.5, 7.6), (0.0, 10.0)]
+        let branch: Vec<Coord> = [(5.0, 5.0), (2.5, 7.6), (0.0, 10.0)]
             .into_iter()
             .map(|(x, y)| Coord::xy(x, y))
             .collect();
@@ -409,7 +420,6 @@ mod tests {
         let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
 
         let (_out, result) = run_tool(json!({ "input": input, "tolerance": 2.0 }));
-        // Junction (5, 5) must survive in both lines!
         for idx in 0..2 {
             let Geometry::LineString(coords) = result.features[idx].geometry.as_ref().unwrap()
             else {
@@ -422,6 +432,251 @@ mod tests {
                 "line {idx} lost junction (5, 5): {coords:?}"
             );
         }
+    }
+
+    /// Mixed polygon+line layer: a line sitting inside a polygon must prevent
+    /// the polygon pass from cutting across the line.
+    #[test]
+    fn mixed_polygon_and_line_prevents_crossing() {
+        let square = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let inside_line: Vec<Coord> = [(1.0, 9.0), (9.0, 1.0)]
+            .into_iter()
+            .map(|(x, y)| Coord::xy(x, y))
+            .collect();
+
+        let mut layer = Layer::new("mixed");
+        layer
+            .add_feature(Some(Geometry::polygon(square, vec![])), &[])
+            .unwrap();
+        layer
+            .add_feature(Some(Geometry::LineString(inside_line)), &[])
+            .unwrap();
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (_out, result) = run_tool(json!({ "input": input, "tolerance": 8.0 }));
+        let poly = to_geo_polygon(result.features[0].geometry.as_ref().unwrap());
+        let Geometry::LineString(lcoords) = result.features[1].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        let line = GeoLineString::new(
+            lcoords
+                .iter()
+                .map(|c| GeoCoord { x: c.x, y: c.y })
+                .collect(),
+        );
+        assert!(poly.is_valid());
+        assert!(
+            !poly.exterior().intersects(&line),
+            "polygon exterior crossed interior line: poly={poly:?}, line={line:?}"
+        );
+    }
+
+    /// Nested GeometryCollection (2+ levels): inner members still act as
+    /// barriers and are simplified cleanly.
+    #[test]
+    fn nested_geometry_collection_blocks_crossings() {
+        let top_line: Vec<Coord> = [(0.0, 0.0), (0.0, 2.0), (4.0, 2.0)]
+            .into_iter()
+            .map(|(x, y)| Coord::xy(x, y))
+            .collect();
+        let nested_barrier: Vec<Coord> = [(2.0, 0.5), (2.0, 1.5)]
+            .into_iter()
+            .map(|(x, y)| Coord::xy(x, y))
+            .collect();
+        let deep_gc = Geometry::GeometryCollection(vec![Geometry::GeometryCollection(vec![
+            Geometry::LineString(nested_barrier),
+        ])]);
+
+        let mut layer = Layer::new("nested_gc");
+        layer
+            .add_feature(Some(Geometry::LineString(top_line)), &[])
+            .unwrap();
+        layer.add_feature(Some(deep_gc), &[]).unwrap();
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (_out, result) = run_tool(json!({ "input": input, "tolerance": 3.0 }));
+        let Geometry::LineString(out_top) = result.features[0].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        // (0, 2) must survive so the top line does not cut through the nested barrier at (2, 1).
+        assert!(
+            out_top
+                .iter()
+                .any(|c| (c.x - 0.0).abs() < 1e-9 && (c.y - 2.0).abs() < 1e-9),
+            "top line crossed nested GeometryCollection barrier: {out_top:?}"
+        );
+    }
+
+    /// Retains Z (and M) ordinates on lines and polygons in both modes, keeping
+    /// each feature's own Z even at shared XY vertices.
+    #[test]
+    fn preserves_z_and_m_ordinates_per_feature() {
+        let line3d = vec![
+            Coord {
+                x: 0.0,
+                y: 0.0,
+                z: Some(1.0),
+                m: Some(10.0),
+            },
+            Coord {
+                x: 1.0,
+                y: 1.0,
+                z: Some(2.0),
+                m: Some(20.0),
+            },
+            Coord {
+                x: 2.0,
+                y: 0.0,
+                z: Some(3.0),
+                m: Some(30.0),
+            },
+        ];
+        // Two adjacent squares sharing (10,0)-(10,10) with DIFFERENT Z per polygon.
+        let left_poly = vec![
+            Coord::xyz(0.0, 0.0, 100.0),
+            Coord::xyz(10.0, 0.0, 100.0),
+            Coord::xyz(10.0, 10.0, 100.0),
+            Coord::xyz(0.0, 10.0, 100.0),
+        ];
+        let right_poly = vec![
+            Coord::xyz(10.0, 0.0, 200.0),
+            Coord::xyz(20.0, 0.0, 200.0),
+            Coord::xyz(20.0, 10.0, 200.0),
+            Coord::xyz(10.0, 10.0, 200.0),
+        ];
+
+        for preserve in [true, false] {
+            let mut layer = Layer::new("ztest");
+            layer
+                .add_feature(Some(Geometry::LineString(line3d.clone())), &[])
+                .unwrap();
+            layer
+                .add_feature(Some(Geometry::polygon(left_poly.clone(), vec![])), &[])
+                .unwrap();
+            layer
+                .add_feature(Some(Geometry::polygon(right_poly.clone(), vec![])), &[])
+                .unwrap();
+            let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+            let (_out, result) = run_tool(json!({
+                "input": input,
+                "tolerance": 0.1,
+                "preserve_topology": preserve
+            }));
+
+            let Geometry::LineString(out_line) = result.features[0].geometry.as_ref().unwrap()
+            else {
+                panic!("expected linestring");
+            };
+            assert_eq!(out_line.len(), 3);
+            assert_eq!(out_line[0].z, Some(1.0));
+            assert_eq!(out_line[0].m, Some(10.0));
+            assert_eq!(out_line[1].z, Some(2.0));
+            assert_eq!(out_line[2].z, Some(3.0));
+
+            let Geometry::Polygon {
+                exterior: ext_l, ..
+            } = result.features[1].geometry.as_ref().unwrap()
+            else {
+                panic!("expected polygon");
+            };
+            let Geometry::Polygon {
+                exterior: ext_r, ..
+            } = result.features[2].geometry.as_ref().unwrap()
+            else {
+                panic!("expected polygon");
+            };
+            assert!(
+                ext_l.coords().iter().all(|c| c.z == Some(100.0)),
+                "left polygon lost its own Z (preserve={preserve}): {:?}",
+                ext_l.coords()
+            );
+            assert!(
+                ext_r.coords().iter().all(|c| c.z == Some(200.0)),
+                "right polygon lost its own Z (preserve={preserve}): {:?}",
+                ext_r.coords()
+            );
+        }
+    }
+
+    /// Point-only layers report consistent whole-layer vertex counts across all modes.
+    #[test]
+    fn point_layer_reports_consistent_vertex_counts() {
+        let mut layer = Layer::new("pts");
+        layer
+            .add_feature(Some(Geometry::point(1.0, 2.0)), &[])
+            .unwrap();
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        for args in [
+            json!({ "input": input, "tolerance": 1.0, "preserve_topology": true }),
+            json!({ "input": input, "tolerance": 1.0, "preserve_topology": false }),
+            json!({ "input": input, "tolerance": 0.0, "preserve_topology": true }),
+        ] {
+            let (out, _) = run_tool(args);
+            assert_eq!(out.outputs["vertices_before"], json!(1));
+            assert_eq!(out.outputs["vertices_after"], json!(1));
+        }
+    }
+
+    /// Accepts typed Whitebox vector path objects for input and output and
+    /// emits both `output` and legacy `path` result keys.
+    #[test]
+    fn accepts_typed_vector_paths_and_returns_legacy_path_key() {
+        let input = adjacent_zigzag_coverage();
+        let out_file = std::env::temp_dir().join(format!(
+            "geolibre_simplify_typed_path_{}.geojson",
+            std::process::id()
+        ));
+        let out_str = out_file.to_string_lossy().into_owned();
+
+        let raw_args = json!({
+            "input": { "__wbw_type__": "vector", "path": input },
+            "tolerance": 1.0,
+            "output": { "__wbw_type__": "vector", "path": out_str }
+        });
+        let args: ToolArgs = serde_json::from_value(raw_args).unwrap();
+        SimplifyFeaturesTool.validate(&args).unwrap();
+        let res = SimplifyFeaturesTool.run(&args, &ctx()).unwrap();
+        assert_eq!(res.outputs["output"], json!(out_str));
+        assert_eq!(res.outputs["path"], json!(out_str));
+        let _ = std::fs::remove_file(&out_file);
+    }
+
+    /// Incremental external refinement handles a dense straight river with
+    /// barriers touching every segment midpoint (triggering ~N refinements)
+    /// without quadratic mask rescanning.
+    #[test]
+    fn dense_river_with_midpoint_tributaries_stays_fast_and_clean() {
+        let n = 1000usize;
+        let river: Vec<Coord> = (0..=n).map(|i| Coord::xy(i as f64, 0.0)).collect();
+        let mut layer = Layer::new("river");
+        layer
+            .add_feature(Some(Geometry::LineString(river)), &[])
+            .unwrap();
+        for i in 0..n {
+            // Short tributary touching each segment midpoint (i + 0.5, 0.0):
+            // does not share a river vertex (so not pinned up front), yet every
+            // skipping chord (a, b) with b > a + 1 hits a tributary interior.
+            let trib = vec![
+                Coord::xy(i as f64 + 0.5, 0.0),
+                Coord::xy(i as f64 + 0.5, 2.0),
+            ];
+            layer
+                .add_feature(Some(Geometry::LineString(trib)), &[])
+                .unwrap();
+        }
+        let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
+
+        let (out, result) = run_tool(json!({ "input": input, "tolerance": 5.0 }));
+        assert_eq!(
+            out.outputs["refined_span_count"].as_u64().unwrap(),
+            (n - 1) as u64
+        );
+        let Geometry::LineString(out_river) = result.features[0].geometry.as_ref().unwrap() else {
+            panic!("expected linestring");
+        };
+        assert_eq!(out_river.len(), n + 1);
     }
 
     #[test]
@@ -456,6 +711,18 @@ mod tests {
         assert!(check(json!({ "input": "x.geojson", "tolerance": -0.1 })).is_err());
         assert!(check(json!({ "input": "x.geojson", "tolerance": 0.0 })).is_ok());
         assert!(check(json!({ "input": "x.geojson", "tolerance": 1.0 })).is_ok());
+        assert!(check(json!({
+            "input": "x.geojson",
+            "tolerance": 1.0,
+            "output": { "__wbw_type__": "vector", "path": "out.geojson" }
+        }))
+        .is_ok());
+        assert!(check(json!({
+            "input": "x.geojson",
+            "tolerance": 1.0,
+            "output": 42
+        }))
+        .is_err());
         assert!(check(json!({
             "input": "x.geojson",
             "tolerance": 1.0,

@@ -238,45 +238,76 @@ fn base_fields(layer: &Layer, feat: &wbvector::Feature) -> Vec<(String, FieldVal
         .collect()
 }
 
-/// Greedy corner-protected vertex removal.
+/// Greedy corner-protected vertex removal with a strict span displacement bound.
 ///
-/// Repeatedly drops the vertex whose removal displaces the boundary least,
-/// where the displacement is scaled up for vertices near a right angle so
-/// corners survive. Stops when the cheapest remaining removal would exceed
-/// `tolerance`, or the ring is down to a triangle.
+/// Repeatedly drops the remaining vertex whose removal introduces the smallest
+/// corner-weighted displacement across the entire original span it would merge
+/// (`prev_idx..next_idx`). Displacement is measured as the maximum distance from
+/// every original vertex strictly between `prev_idx` and `next_idx` (including
+/// vertices dropped in earlier iterations) to the finite candidate segment
+/// `(prev, next)`, then scaled up by [`corner_penalty`] (always >= 1.0) so
+/// near-right-angle corners survive.
+///
+/// Stops when the cheapest remaining removal would exceed `tolerance`, or the
+/// ring is down to a triangle. Because `corner_penalty >= 1.0` and every
+/// candidate removal checks all original vertices in the merged span against
+/// the finite segment `(prev, next)`, every original vertex is guaranteed to
+/// remain within `tolerance` of the simplified boundary.
 fn simplify_ring(ring: &LineString, tolerance: f64, corner_tol_deg: f64) -> LineString {
-    // Work on the open ring (no closing duplicate).
-    let mut pts: Vec<GeoCoord<f64>> = ring.0.clone();
-    if pts.len() >= 2 && pts.first() == pts.last() {
-        pts.pop();
+    // Work on the open ring (no closing duplicate or consecutive duplicates).
+    let mut orig: Vec<GeoCoord<f64>> = ring.0.clone();
+    orig.dedup();
+    if orig.len() >= 2 && orig.first() == orig.last() {
+        orig.pop();
     }
-    if pts.len() <= 3 {
-        return close(pts);
+    let m = orig.len();
+    if m <= 3 {
+        return close(orig);
     }
 
+    let mut kept: Vec<usize> = (0..m).collect();
+
     loop {
-        if pts.len() <= 3 {
+        if kept.len() <= 3 {
             break;
         }
-        let n = pts.len();
+        let n = kept.len();
         let mut best: Option<(f64, usize)> = None;
         for i in 0..n {
-            let prev = pts[(i + n - 1) % n];
-            let cur = pts[i];
-            let next = pts[(i + 1) % n];
-            let d = perpendicular_distance(cur, prev, next);
-            let cost = d * corner_penalty(prev, cur, next, corner_tol_deg);
-            if best.map_or(true, |(bc, _)| cost < bc) {
+            let prev_idx = kept[(i + n - 1) % n];
+            let cur_idx = kept[i];
+            let next_idx = kept[(i + 1) % n];
+            let prev = orig[prev_idx];
+            let cur = orig[cur_idx];
+            let next = orig[next_idx];
+
+            // Measure the worst-case distance from every original vertex
+            // strictly between `prev_idx` and `next_idx` (in cyclic order
+            // around `orig`) to the finite replacement segment `(prev, next)`.
+            let mut max_d = 0.0_f64;
+            let mut k = (prev_idx + 1) % m;
+            while k != next_idx {
+                let d = point_to_segment_distance(orig[k], prev, next);
+                if d > max_d {
+                    max_d = d;
+                }
+                k = (k + 1) % m;
+            }
+
+            let cost = max_d * corner_penalty(prev, cur, next, corner_tol_deg);
+            if best.is_none_or(|(bc, _)| cost < bc) {
                 best = Some((cost, i));
             }
         }
         match best {
             Some((cost, i)) if cost <= tolerance => {
-                pts.remove(i);
+                kept.remove(i);
             }
             _ => break,
         }
     }
+
+    let pts = kept.into_iter().map(|idx| orig[idx]).collect();
     close(pts)
 }
 
@@ -300,7 +331,7 @@ fn corner_penalty(
     if from_right <= corner_tol_deg {
         // Scale smoothly from a large penalty at exactly 90 down to 1 at the
         // edge of the tolerance band, so the protection is not a hard cliff.
-        let t = from_right / corner_tol_deg.max(f64::EPSILON);
+        let t = (from_right / corner_tol_deg.max(f64::EPSILON)).clamp(0.0, 1.0);
         1.0 + (CORNER_WEIGHT - 1.0) * (1.0 - t)
     } else {
         1.0
@@ -311,13 +342,18 @@ fn corner_penalty(
 /// vertex. Large enough that corners survive tolerances that flatten runs.
 const CORNER_WEIGHT: f64 = 1000.0;
 
-fn perpendicular_distance(p: GeoCoord<f64>, a: GeoCoord<f64>, b: GeoCoord<f64>) -> f64 {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
+/// Euclidean distance from point `p` to the finite line segment `a..b`.
+fn point_to_segment_distance(p: GeoCoord<f64>, a: GeoCoord<f64>, b: GeoCoord<f64>) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
     let len2 = dx * dx + dy * dy;
-    if len2 <= f64::EPSILON {
-        return ((p.x - a.x).powi(2) + (p.y - a.y).powi(2)).sqrt();
+    if len2 == 0.0 || !len2.is_finite() {
+        return (p.x - a.x).hypot(p.y - a.y);
     }
-    ((dx * (a.y - p.y) - (a.x - p.x) * dy).abs()) / len2.sqrt()
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj_x = a.x + t * dx;
+    let proj_y = a.y + t * dy;
+    (p.x - proj_x).hypot(p.y - proj_y)
 }
 
 fn close(mut pts: Vec<GeoCoord<f64>>) -> LineString {
@@ -671,5 +707,218 @@ mod tests {
             "right={right} straight={straight}"
         );
         assert!((straight - 1.0).abs() < 1e-9);
+    }
+
+    fn point_to_ring_distance(p: (f64, f64), ring: &[(f64, f64)]) -> f64 {
+        let n = ring.len();
+        assert!(n >= 2, "ring must have at least 2 vertices");
+        let mut best = f64::INFINITY;
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            let dx = b.0 - a.0;
+            let dy = b.1 - a.1;
+            let len2 = dx * dx + dy * dy;
+            let d = if len2 == 0.0 {
+                (p.0 - a.0).hypot(p.1 - a.1)
+            } else {
+                let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+                (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
+            };
+            if d < best {
+                best = d;
+            }
+        }
+        best
+    }
+
+    fn max_vertex_to_ring_distance(orig: &[(f64, f64)], simplified: &[(f64, f64)]) -> f64 {
+        orig.iter()
+            .map(|&p| point_to_ring_distance(p, simplified))
+            .fold(0.0f64, f64::max)
+    }
+
+    /// Regression test for #693: removing a vertex must not let subsequent
+    /// removals push any original vertex farther than `tolerance` from the
+    /// simplified boundary, and distances must be measured to the finite
+    /// segment rather than the infinite line.
+    #[test]
+    fn bounds_displacement_for_issue_693_footprint() {
+        let input = vec![
+            (0.0, -20.0),
+            (40.0, -20.0),
+            (40.0, 0.0),
+            (9.0, 1.0),
+            (7.0, 8.0),
+            (0.0, 0.0),
+        ];
+        let tol = 5.0;
+        let (_, layer) = run(json!({
+            "input": poly_layer(vec![input.clone()]),
+            "tolerance": tol,
+        }));
+        let simplified = ring_of(&layer, 0);
+        let max_d = max_vertex_to_ring_distance(&input, &simplified);
+        assert!(
+            max_d <= tol + 1e-9,
+            "max vertex displacement {max_d:.4} exceeded tolerance {tol}; simplified={simplified:?}"
+        );
+        for pt in [(0.0, 0.0), (7.0, 8.0)] {
+            let d = point_to_ring_distance(pt, &simplified);
+            assert!(
+                d <= tol + 1e-9,
+                "vertex {pt:?} is {d:.4} from simplified boundary (tol={tol}); simplified={simplified:?}"
+            );
+        }
+    }
+
+    /// Property test: across 300 deterministic pseudo-random footprints (radial,
+    /// stepped, concave, and spiky) and multiple tolerances, every original
+    /// vertex must stay within `tolerance` of the simplified boundary.
+    #[test]
+    fn never_exceeds_tolerance_across_random_footprints() {
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn next_f64(&mut self) -> f64 {
+                (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+            }
+        }
+        let mut rng = Rng(0x5EED_0693_CAFE_BABE);
+
+        let tolerances = [0.5, 2.0, 5.0, 10.0];
+
+        for case in 0..300 {
+            let n_verts = 5 + (rng.next_u64() % 26) as usize; // 5..=30
+            let mut ring: Vec<(f64, f64)> = Vec::with_capacity(n_verts);
+
+            match case % 3 {
+                0 => {
+                    // Radial polygon with concavities and sharp spikes.
+                    let mut angles: Vec<f64> = (0..n_verts)
+                        .map(|i| {
+                            let base = (i as f64 / n_verts as f64) * std::f64::consts::TAU;
+                            let jitter = (rng.next_f64() - 0.5)
+                                * (std::f64::consts::TAU / n_verts as f64)
+                                * 0.7;
+                            base + jitter
+                        })
+                        .collect();
+                    angles.sort_by(|a, b| a.total_cmp(b));
+                    for theta in angles {
+                        let r = if rng.next_f64() < 0.25 {
+                            2.0 + rng.next_f64() * 5.0 // deep notch
+                        } else if rng.next_f64() < 0.25 {
+                            25.0 + rng.next_f64() * 25.0 // sharp spike
+                        } else {
+                            10.0 + rng.next_f64() * 15.0
+                        };
+                        ring.push((r * theta.cos(), r * theta.sin()));
+                    }
+                }
+                1 => {
+                    // Stepped / building-like perimeter with random jogs.
+                    let mut x = 0.0;
+                    let mut y = 0.0;
+                    let side = (n_verts / 4).max(1);
+                    let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+                    for (di, (dx, dy)) in dirs.iter().enumerate() {
+                        let steps = if di == 3 {
+                            n_verts.saturating_sub(ring.len()).max(1)
+                        } else {
+                            side
+                        };
+                        for _ in 0..steps {
+                            let advance = 3.0 + rng.next_f64() * 12.0;
+                            let jog = (rng.next_f64() - 0.5) * 14.0;
+                            x += dx * advance - dy * jog;
+                            y += dy * advance + dx * jog;
+                            ring.push((x, y));
+                        }
+                    }
+                }
+                _ => {
+                    // Elongated irregular footprint with sharp bends and narrow projections.
+                    let sx = 1.0 + rng.next_f64() * 4.0;
+                    let sy = 1.0 + rng.next_f64() * 0.5;
+                    for i in 0..n_verts {
+                        let theta = (i as f64 / n_verts as f64) * std::f64::consts::TAU;
+                        let r = 5.0 + rng.next_f64() * 20.0;
+                        let spike = if i % 5 == 0 { 1.8 } else { 1.0 };
+                        ring.push((r * spike * sx * theta.cos(), r * spike * sy * theta.sin()));
+                    }
+                }
+            }
+
+            let ls = LineString::new(
+                ring.iter()
+                    .map(|&(x, y)| GeoCoord { x, y })
+                    .chain(std::iter::once(GeoCoord {
+                        x: ring[0].0,
+                        y: ring[0].1,
+                    }))
+                    .collect(),
+            );
+
+            for &tol in &tolerances {
+                let out_ls = simplify_ring(&ls, tol, 20.0);
+                let out_ring: Vec<(f64, f64)> = out_ls.0.iter().map(|c| (c.x, c.y)).collect();
+                let max_d = max_vertex_to_ring_distance(&ring, &out_ring);
+                assert!(
+                    max_d <= tol + 1e-9,
+                    "case={case} n={n_verts} tol={tol}: max displacement {max_d:.4} > tol; orig={ring:?}; out={out_ring:?}"
+                );
+            }
+        }
+    }
+
+    /// Interior rings (holes) and rings with consecutive duplicate vertices
+    /// also obey the tolerance displacement bound.
+    #[test]
+    fn bounds_displacement_for_holes_and_duplicate_vertices() {
+        let exterior = [(-20.0, -40.0), (60.0, -40.0), (60.0, 30.0), (-20.0, 30.0)];
+        let hole = [
+            (0.0, -20.0),
+            (40.0, -20.0),
+            (40.0, -20.0), // consecutive duplicate
+            (40.0, 0.0),
+            (9.0, 1.0),
+            (7.0, 8.0),
+            (0.0, 0.0),
+        ];
+        let mut l = Layer::new("with_hole")
+            .with_geom_type(GeometryType::Polygon)
+            .with_crs_epsg(3857);
+        l.add_feature(
+            Some(Geometry::polygon(
+                exterior.iter().map(|&(x, y)| Coord::xy(x, y)).collect(),
+                vec![hole.iter().map(|&(x, y)| Coord::xy(x, y)).collect()],
+            )),
+            &[],
+        )
+        .unwrap();
+        let id = memory_store::put_vector(l);
+        let tol = 5.0;
+        let (_, layer) = run(json!({
+            "input": memory_store::make_vector_memory_path(&id),
+            "tolerance": tol,
+        }));
+        let simplified_hole: Vec<(f64, f64)> = match layer.features[0].geometry.as_ref().unwrap() {
+            Geometry::MultiPolygon(parts) => {
+                assert_eq!(parts[0].1.len(), 1);
+                parts[0].1[0].coords().iter().map(|c| (c.x, c.y)).collect()
+            }
+            other => panic!("expected multipolygon, got {other:?}"),
+        };
+        let max_d = max_vertex_to_ring_distance(&hole, &simplified_hole);
+        assert!(
+            max_d <= tol + 1e-9,
+            "hole max vertex displacement {max_d:.4} exceeded tolerance {tol}; simplified={simplified_hole:?}"
+        );
     }
 }

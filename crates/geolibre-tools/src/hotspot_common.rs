@@ -149,7 +149,7 @@ fn ring_area_centroid_indexed(
         cy_acc += (yi + yj) * cross;
         scale += xi.abs() * yj.abs() + xj.abs() * yi.abs();
     }
-    if !twice_area.is_finite() || twice_area.abs() <= 1e-12 * scale {
+    if !twice_area.is_finite() || twice_area.abs() <= 8.0 * f64::EPSILON * scale {
         return None;
     }
     let area = 0.5 * twice_area.abs();
@@ -1075,5 +1075,28 @@ mod tests {
         ]);
         let (lx, ly) = geometry_centroid(&gc_linear).unwrap();
         assert!((lx - 5.0).abs() < 1e-12 && ly.abs() < 1e-12);
+    }
+
+    #[test]
+    fn geometry_centroid_sliver_is_independent_of_start_vertex() {
+        let a = (0.0, 0.0);
+        let b = (10_000_000.0, 10_000_000.0);
+        let c = (10_000_000.0, 10_000_000.000_001);
+        let from_a = Geometry::Polygon {
+            exterior: ring_of(&[a, b, c, a]),
+            interiors: vec![],
+        };
+        let from_b = Geometry::Polygon {
+            exterior: ring_of(&[b, c, a, b]),
+            interiors: vec![],
+        };
+        let (ax, ay) = geometry_centroid(&from_a).unwrap();
+        let (bx, by) = geometry_centroid(&from_b).unwrap();
+        let want_x = (a.0 + b.0 + c.0) / 3.0;
+        let want_y = (a.1 + b.1 + c.1) / 3.0;
+        assert!((ax - want_x).abs() < 1e-3, "from_a x={ax}, want {want_x}");
+        assert!((ay - want_y).abs() < 1e-3, "from_a y={ay}, want {want_y}");
+        assert!((bx - want_x).abs() < 1e-3, "from_b x={bx}, want {want_x}");
+        assert!((by - want_y).abs() < 1e-3, "from_b y={by}, want {want_y}");
     }
 }

@@ -1,36 +1,45 @@
-//! GeoLibre tool: SKATER regionalization into balanced, contiguous zones.
+//! GeoLibre tool: SKATER regionalization and target-based contiguous zoning.
 //!
 //! Pure-Rust counterpart of ArcGIS Pro's *Build Balanced Zones* and the core of
 //! *Spatially Constrained Multivariate Clustering* (Spatial Statistics): group
-//! contiguous polygons into a target number of zones that balance a criterion —
-//! equal feature count, equal sum of an attribute, or attribute homogeneity —
-//! while every zone stays spatially connected. Districting, sales-territory
-//! design, and ecological regionalization have no answer in the bundled suite
-//! (its `dbscan` / `k_means_clustering` ignore contiguity), and there is no other
+//! contiguous polygons into either a fixed number of zones (`zones`) that
+//! balance a criterion (equal feature count, equal sum of an attribute, or
+//! attribute homogeneity), or as many contiguous zones as needed so every zone
+//! reaches a minimum attribute sum (`target_sum`) or minimum polygon count
+//! (`target_count`), while every zone stays spatially connected. Districting,
+//! sales-territory design, statistical disclosure control, and ecological
+//! regionalization have no answer in the bundled suite (its `dbscan` /
+//! `k_means_clustering` ignore contiguity), and there is no other
 //! pure-Rust/WASM SKATER.
 //!
-//! The algorithm is SKATER (Spatial 'K'luster Analysis by Tree Edge Removal):
+//! Algorithms:
 //!
-//! 1. Build a **contiguity graph** — polygons are adjacent under `rook` (a shared
+//! 1. Build a **contiguity graph**: polygons are adjacent under `rook` (a shared
 //!    boundary segment) or `queen` (any shared boundary point) contiguity.
-//! 2. Build a **minimum spanning forest** over that graph (Kruskal), with edges
-//!    weighted by attribute dissimilarity (standardized Euclidean distance over
-//!    the analysis `fields`) or, when no fields are given, by centroid distance.
-//! 3. **Cut** the forest greedily: at each step remove the tree edge whose
-//!    removal best improves the balance objective, splitting one zone into two,
-//!    until there are `zones` zones. Because zones are always subtrees of the
-//!    contiguity graph, they are guaranteed connected.
+//! 2. With fixed `zones` and `homogeneity`, run SKATER (Kruskal minimum spanning
+//!    forest weighted by standardized attribute dissimilarity, then greedy tree
+//!    edge cutting).
+//! 3. With fixed `zones` and `equal_count` / `equal_sum`, run deterministic
+//!    farthest-point balanced region growing.
+//! 4. With `target_sum` or `target_count`, grow contiguous zones from peripheral
+//!    seeds inside each connected component until each zone reaches the target,
+//!    then merge any remaining undersized fragments into their lightest adjacent
+//!    zone. Components whose total is below the target stay as one zone and are
+//!    counted in `zones_below_target`.
 //!
 //! Balance criteria (`criterion`):
-//! - `homogeneity` (default) — minimize the total within-zone sum of squared
-//!   deviations across the standardized `fields` (classic SKATER);
-//! - `equal_count` — make the zones as equal in feature count as possible;
-//! - `equal_sum` — make the zones as equal in the sum of the first field as
-//!   possible.
+//! - `homogeneity` (default with `zones`): minimize the total within-zone sum of
+//!   squared deviations across the standardized `fields` (classic SKATER);
+//! - `equal_count` (default with `target_count`): balance feature counts or meet
+//!   a minimum count per zone;
+//! - `equal_sum` (default with `target_sum`): balance or meet a minimum sum of
+//!   the first field per zone.
 //!
-//! Each output feature keeps its attributes and gains a `zone` id (0-based); the
-//! report carries per-zone feature counts. The graph build is O(n²); it suits
-//! moderate polygon counts (counties, tracts, parcels). Deterministic — no RNG.
+//! Each output feature keeps its attributes and gains a `zone` id (0-based),
+//! plus `zone_sum` for `equal_sum` or `zone_count` for `equal_count`; the report
+//! carries per-zone sizes and summary statistics. The graph build is O(n²); it
+//! suits moderate polygon counts (counties, tracts, parcels). Deterministic
+//! (no RNG).
 
 use std::collections::BTreeMap;
 
@@ -42,7 +51,9 @@ use wbcore::{
 };
 use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Ring};
 
-use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
+use crate::vector_common::{
+    load_input_layer, parse_optional_str, reject_field_collisions, write_or_store_layer,
+};
 
 pub struct BuildBalancedZonesTool;
 
@@ -51,7 +62,7 @@ impl Tool for BuildBalancedZonesTool {
         ToolMetadata {
             id: "build_balanced_zones",
             display_name: "Build Balanced Zones",
-            summary: "Group contiguous polygons into a target number of connected zones that balance feature count, an attribute sum, or attribute homogeneity, using SKATER spanning-tree partitioning.",
+            summary: "Group contiguous polygons into a target number of connected zones or into zones meeting a minimum attribute sum or polygon count.",
             category: ToolCategory::Vector,
             license_tier: LicenseTier::Open,
             params: vec![
@@ -67,12 +78,22 @@ impl Tool for BuildBalancedZonesTool {
                 },
                 ToolParamSpec {
                     name: "zones",
-                    description: "Target number of zones to create.",
-                    required: true,
+                    description: "Target number of zones to create (alternative to 'target_sum' and 'target_count').",
+                    required: false,
+                },
+                ToolParamSpec {
+                    name: "target_sum",
+                    description: "Minimum attribute sum per zone (alternative to 'zones'; uses criterion 'equal_sum' on the first field).",
+                    required: false,
+                },
+                ToolParamSpec {
+                    name: "target_count",
+                    description: "Minimum polygon count per zone (alternative to 'zones'; uses criterion 'equal_count').",
+                    required: false,
                 },
                 ToolParamSpec {
                     name: "criterion",
-                    description: "Balance objective: 'homogeneity' (default), 'equal_count', or 'equal_sum' (of the first field).",
+                    description: "Balance objective: 'homogeneity' (default with 'zones'), 'equal_count' (default with 'target_count'), or 'equal_sum' (default with 'target_sum'; uses the first field).",
                     required: false,
                 },
                 ToolParamSpec {
@@ -120,16 +141,15 @@ impl Tool for BuildBalancedZonesTool {
             })?;
         let output = parse_optional_str(args, "output")?;
         let prm = parse_params(args)?;
-        if matches!(prm.criterion, Criterion::Homogeneity | Criterion::EqualSum)
-            && prm.fields.is_empty()
-        {
-            return Err(ToolError::Validation(format!(
-                "criterion '{}' requires at least one analysis field",
-                prm.criterion.as_str()
-            )));
-        }
 
         let mut layer = load_input_layer(input)?;
+        let mut appended_fields = vec!["zone"];
+        match prm.criterion {
+            Criterion::EqualSum => appended_fields.push("zone_sum"),
+            Criterion::EqualCount => appended_fields.push("zone_count"),
+            Criterion::Homogeneity => {}
+        }
+        reject_field_collisions(&layer, &appended_fields)?;
         let schema = layer.schema.clone();
 
         // Collect polygon nodes: geometry (as geo), attribute values.
@@ -162,11 +182,25 @@ impl Tool for BuildBalancedZonesTool {
                 "no polygon features in input".to_string(),
             ));
         }
-        if prm.zones < 1 || prm.zones > n {
-            return Err(ToolError::Validation(format!(
-                "'zones' must be between 1 and the polygon count ({n}), got {}",
-                prm.zones
-            )));
+        match prm.mode {
+            ZoneMode::FixedZones(k) => {
+                if k < 1 || k > n {
+                    return Err(ToolError::Validation(format!(
+                        "'zones' must be between 1 and the polygon count ({n}), got {k}"
+                    )));
+                }
+            }
+            ZoneMode::TargetSum(_) => {
+                for (idx, row) in attrs.iter().enumerate() {
+                    if row[0] < 0.0 {
+                        return Err(ToolError::Validation(format!(
+                            "parameter 'target_sum' requires non-negative values in field '{}', found {} at polygon {idx}",
+                            prm.fields[0], row[0]
+                        )));
+                    }
+                }
+            }
+            ZoneMode::TargetCount(_) => {}
         }
 
         // Standardize attributes (z-scores) for homogeneity SSD and edge weights.
@@ -222,61 +256,140 @@ impl Tool for BuildBalancedZonesTool {
             adj[e.b].push(e.a);
         }
 
-        // Minimum spanning forest (Kruskal). Zones can't be fewer than the
-        // number of disconnected components.
-        let (forest, components) = min_spanning_forest(n, &mut edges);
-        if prm.zones < components {
-            return Err(ToolError::Validation(format!(
-                "the contiguity graph has {components} disconnected component(s); 'zones' must be at least {components}"
-            )));
-        }
-
-        // Homogeneity uses SKATER (spanning-tree edge cutting); the balance
-        // criteria use balanced region growing, which reliably produces
-        // near-target zones a spanning-tree cut cannot guarantee.
-        let labels = match prm.criterion {
-            Criterion::Homogeneity => skater(n, forest, prm.zones, &z, nf, &attrs, prm.criterion),
-            _ => {
-                let measure: Vec<f64> = (0..n)
-                    .map(|i| match prm.criterion {
-                        Criterion::EqualSum => attrs[i][0],
-                        _ => 1.0,
-                    })
-                    .collect();
-                grow_balanced(n, &adj, &measure, &centroids, prm.zones)
+        let (labels, num_zones, components, zones_below_target) = match prm.mode {
+            ZoneMode::FixedZones(k) => {
+                // Minimum spanning forest (Kruskal). Zones can't be fewer than the
+                // number of disconnected components.
+                let (forest, components) = min_spanning_forest(n, &mut edges);
+                if k < components {
+                    return Err(ToolError::Validation(format!(
+                        "the contiguity graph has {components} disconnected component(s); 'zones' must be at least {components}"
+                    )));
+                }
+                // Homogeneity uses SKATER (spanning-tree edge cutting); the balance
+                // criteria use balanced region growing, which reliably produces
+                // near-target zones a spanning-tree cut cannot guarantee.
+                let labels = match prm.criterion {
+                    Criterion::Homogeneity => skater(n, forest, k, &z, nf, &attrs, prm.criterion),
+                    _ => {
+                        let measure: Vec<f64> = (0..n)
+                            .map(|i| match prm.criterion {
+                                Criterion::EqualSum => attrs[i][0],
+                                _ => 1.0,
+                            })
+                            .collect();
+                        grow_balanced(n, &adj, &measure, &centroids, k)
+                    }
+                };
+                (labels, k, components, None)
+            }
+            ZoneMode::TargetSum(target) => {
+                let measure: Vec<f64> = (0..n).map(|i| attrs[i][0]).collect();
+                let res = grow_to_target(n, &adj, &measure, &centroids, target);
+                (
+                    res.labels,
+                    res.num_zones,
+                    res.components,
+                    Some(res.zones_below_target),
+                )
+            }
+            ZoneMode::TargetCount(target) => {
+                let measure = vec![1.0; n];
+                let res = grow_to_target(n, &adj, &measure, &centroids, target as f64);
+                (
+                    res.labels,
+                    res.num_zones,
+                    res.components,
+                    Some(res.zones_below_target),
+                )
             }
         };
 
-        // Write the zone id onto every feature (nulls for non-polygons).
-        layer.add_field(FieldDef::new("zone", FieldType::Integer));
-        let mut zone_of_feature: Vec<Option<i64>> = vec![None; layer.features.len()];
-        for (node, &fi) in node_feature.iter().enumerate() {
-            zone_of_feature[fi] = Some(labels[node] as i64);
-        }
-        for (fi, feature) in layer.features.iter_mut().enumerate() {
-            feature.attributes.push(match zone_of_feature[fi] {
-                Some(z) => FieldValue::Integer(z),
-                None => FieldValue::Null,
-            });
+        // Per-zone counts and (for equal_sum) attribute sums.
+        let mut counts = vec![0usize; num_zones];
+        let mut zone_sums = if prm.criterion == Criterion::EqualSum {
+            vec![0.0f64; num_zones]
+        } else {
+            Vec::new()
+        };
+        for (node, &l) in labels.iter().enumerate() {
+            counts[l] += 1;
+            if prm.criterion == Criterion::EqualSum {
+                zone_sums[l] += attrs[node][0];
+            }
         }
 
-        // Per-zone counts.
-        let mut counts = vec![0usize; prm.zones];
-        for &l in &labels {
-            counts[l] += 1;
+        // Write zone id (and zone_sum / zone_count) onto every feature (nulls for non-polygons).
+        layer.add_field(FieldDef::new("zone", FieldType::Integer));
+        match prm.criterion {
+            Criterion::EqualSum => {
+                layer.add_field(FieldDef::new("zone_sum", FieldType::Float));
+            }
+            Criterion::EqualCount => {
+                layer.add_field(FieldDef::new("zone_count", FieldType::Integer));
+            }
+            Criterion::Homogeneity => {}
         }
+        let mut zone_of_feature: Vec<Option<usize>> = vec![None; layer.features.len()];
+        for (node, &fi) in node_feature.iter().enumerate() {
+            zone_of_feature[fi] = Some(labels[node]);
+        }
+        for (fi, feature) in layer.features.iter_mut().enumerate() {
+            match zone_of_feature[fi] {
+                Some(z_idx) => {
+                    feature.attributes.push(FieldValue::Integer(z_idx as i64));
+                    match prm.criterion {
+                        Criterion::EqualSum => {
+                            feature.attributes.push(FieldValue::Float(zone_sums[z_idx]));
+                        }
+                        Criterion::EqualCount => {
+                            feature
+                                .attributes
+                                .push(FieldValue::Integer(counts[z_idx] as i64));
+                        }
+                        Criterion::Homogeneity => {}
+                    }
+                }
+                None => {
+                    feature.attributes.push(FieldValue::Null);
+                    if matches!(prm.criterion, Criterion::EqualSum | Criterion::EqualCount) {
+                        feature.attributes.push(FieldValue::Null);
+                    }
+                }
+            }
+        }
+
         ctx.progress
-            .info(&format!("{} zone(s), sizes {counts:?}", prm.zones));
+            .info(&format!("{num_zones} zone(s), sizes {counts:?}"));
 
         let out_path = write_or_store_layer(layer, output)?;
 
         let mut outputs = BTreeMap::new();
         outputs.insert("output".to_string(), json!(out_path));
         outputs.insert("polygon_count".to_string(), json!(n));
-        outputs.insert("zones".to_string(), json!(prm.zones));
+        outputs.insert("zones".to_string(), json!(num_zones));
         outputs.insert("components".to_string(), json!(components));
         outputs.insert("criterion".to_string(), json!(prm.criterion.as_str()));
         outputs.insert("zone_sizes".to_string(), json!(counts));
+        match prm.criterion {
+            Criterion::EqualSum => {
+                let min_sum = zone_sums.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_sum = zone_sums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                outputs.insert("zone_sums".to_string(), json!(zone_sums));
+                outputs.insert("min_zone_sum".to_string(), json!(min_sum));
+                outputs.insert("max_zone_sum".to_string(), json!(max_sum));
+            }
+            Criterion::EqualCount => {
+                let min_count = counts.iter().copied().min().unwrap_or(0);
+                let max_count = counts.iter().copied().max().unwrap_or(0);
+                outputs.insert("min_zone_count".to_string(), json!(min_count));
+                outputs.insert("max_zone_count".to_string(), json!(max_count));
+            }
+            Criterion::Homogeneity => {}
+        }
+        if let Some(below) = zones_below_target {
+            outputs.insert("zones_below_target".to_string(), json!(below));
+        }
         Ok(ToolRunResult { outputs })
     }
 }
@@ -421,7 +534,10 @@ fn grow_balanced(
     zones: usize,
 ) -> Vec<usize> {
     let dist = |a: usize, b: usize| {
-        let (dx, dy) = (centroids[a].0 - centroids[b].0, centroids[a].1 - centroids[b].1);
+        let (dx, dy) = (
+            centroids[a].0 - centroids[b].0,
+            centroids[a].1 - centroids[b].1,
+        );
         (dx * dx + dy * dy).sqrt()
     };
     // Farthest-point seeds: start at node 0, then repeatedly the node maximizing
@@ -433,7 +549,10 @@ fn grow_balanced(
             if seeds.contains(&i) {
                 continue;
             }
-            let d = seeds.iter().map(|&s| dist(i, s)).fold(f64::INFINITY, f64::min);
+            let d = seeds
+                .iter()
+                .map(|&s| dist(i, s))
+                .fold(f64::INFINITY, f64::min);
             if d > best.0 {
                 best = (d, i);
             }
@@ -486,16 +605,264 @@ fn grow_balanced(
 
     // Assign any stranded units to the nearest zone by centroid.
     if remaining > 0 {
-        for i in 0..n {
-            if label[i] == usize::MAX {
+        for (i, slot) in label.iter_mut().enumerate().take(n) {
+            if *slot == usize::MAX {
                 let z = (0..zones)
                     .min_by(|&a, &b| dist(i, seed_of[a]).total_cmp(&dist(i, seed_of[b])))
                     .unwrap();
-                label[i] = z;
+                *slot = z;
             }
         }
     }
     label
+}
+
+struct TargetGrowResult {
+    labels: Vec<usize>,
+    num_zones: usize,
+    components: usize,
+    zones_below_target: usize,
+}
+
+/// Target-based contiguous zone growing (`target_sum` / `target_count`).
+///
+/// Partitions each connected component of `adj` independently:
+/// - Components whose total measure is below `target` stay as one zone and
+///   increment `zones_below_target`.
+/// - Components whose total measure is at least `target` but strictly below
+///   `2 * target` can hold at most one qualifying zone, so they stay as one
+///   zone.
+/// - Larger components iteratively grow zones from peripheral seeds (minimum
+///   internal degree in the unassigned sub-component, breaking ties by farthest
+///   distance from the sub-component centroid, then smallest node index) by
+///   adding the closest unassigned neighbor to the seed until the zone reaches
+///   `target`.
+/// - Any remaining unassigned sub-components (each below `target`) are merged
+///   in descending order of measure into the adjacent completed zone with the
+///   smallest current measure.
+fn grow_to_target(
+    n: usize,
+    adj: &[Vec<usize>],
+    measure: &[f64],
+    centroids: &[(f64, f64)],
+    target: f64,
+) -> TargetGrowResult {
+    let tol = 1e-12 * target;
+    let reaches_target = |sum: f64| sum + tol >= target;
+    let dist_sq = |a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+        dx * dx + dy * dy
+    };
+
+    let all_nodes: Vec<usize> = (0..n).collect();
+    let all_active = vec![true; n];
+    let mut seen = vec![false; n];
+    let initial_comps = connected_components_in_nodes(&all_nodes, adj, &all_active, &mut seen);
+    let components = initial_comps.len();
+
+    let mut all_zones: Vec<Vec<usize>> = Vec::new();
+    let mut zones_below_target = 0usize;
+    let mut unassigned = vec![false; n];
+    let mut local_zone_of = vec![usize::MAX; n];
+
+    for comp in initial_comps {
+        let total: f64 = comp.iter().map(|&u| measure[u]).sum();
+        if !reaches_target(total) {
+            all_zones.push(comp);
+            zones_below_target += 1;
+            continue;
+        }
+        if !reaches_target(total / 2.0) {
+            all_zones.push(comp);
+            continue;
+        }
+
+        for &u in &comp {
+            unassigned[u] = true;
+            local_zone_of[u] = usize::MAX;
+        }
+
+        let mut c_zones: Vec<(Vec<usize>, f64)> = Vec::new();
+
+        loop {
+            let sub_comps = connected_components_in_nodes(&comp, adj, &unassigned, &mut seen);
+            let chosen = sub_comps.into_iter().find(|sub| {
+                let s: f64 = sub.iter().map(|&u| measure[u]).sum();
+                reaches_target(s)
+            });
+            let Some(u_comp) = chosen else {
+                break;
+            };
+
+            // Peripheral seed in u_comp: minimum degree within u_comp, then
+            // farthest from u_comp's centroid, then smallest node index.
+            let m = u_comp.len() as f64;
+            let cx = u_comp.iter().map(|&u| centroids[u].0).sum::<f64>() / m;
+            let cy = u_comp.iter().map(|&u| centroids[u].1).sum::<f64>() / m;
+            let center = (cx, cy);
+
+            let mut best_seed: Option<(usize, f64, usize)> = None;
+            for &u in &u_comp {
+                let deg = adj[u].iter().filter(|&&nb| unassigned[nb]).count();
+                let d2 = dist_sq(centroids[u], center);
+                let better = match best_seed {
+                    None => true,
+                    Some((bdeg, bd2, bu)) => {
+                        deg < bdeg
+                            || (deg == bdeg
+                                && match d2.total_cmp(&bd2) {
+                                    std::cmp::Ordering::Greater => true,
+                                    std::cmp::Ordering::Equal => u < bu,
+                                    std::cmp::Ordering::Less => false,
+                                })
+                    }
+                };
+                if better {
+                    best_seed = Some((deg, d2, u));
+                }
+            }
+            let seed = best_seed.unwrap().2;
+
+            let mut z_nodes = vec![seed];
+            let mut z_sum = measure[seed];
+            unassigned[seed] = false;
+
+            while !reaches_target(z_sum) {
+                let mut best_nb: Option<(f64, usize)> = None;
+                for &u in &z_nodes {
+                    for &nb in &adj[u] {
+                        if unassigned[nb] {
+                            let d2 = dist_sq(centroids[nb], centroids[seed]);
+                            let better = match best_nb {
+                                None => true,
+                                Some((bd2, bnb)) => match d2.total_cmp(&bd2) {
+                                    std::cmp::Ordering::Less => true,
+                                    std::cmp::Ordering::Equal => nb < bnb,
+                                    std::cmp::Ordering::Greater => false,
+                                },
+                            };
+                            if better {
+                                best_nb = Some((d2, nb));
+                            }
+                        }
+                    }
+                }
+                let Some((_, nb)) = best_nb else {
+                    break;
+                };
+                z_nodes.push(nb);
+                z_sum += measure[nb];
+                unassigned[nb] = false;
+            }
+
+            let zi = c_zones.len();
+            for &u in &z_nodes {
+                local_zone_of[u] = zi;
+            }
+            c_zones.push((z_nodes, z_sum));
+        }
+
+        // Leftover merge pass: assign each remaining unassigned sub-component
+        // (sorted by descending sum, then ascending min node index) to the
+        // adjacent completed zone with the smallest current total measure.
+        let mut leftovers: Vec<(Vec<usize>, f64, usize)> =
+            connected_components_in_nodes(&comp, adj, &unassigned, &mut seen)
+                .into_iter()
+                .map(|sub| {
+                    let s: f64 = sub.iter().map(|&u| measure[u]).sum();
+                    let min_id = sub[0];
+                    (sub, s, min_id)
+                })
+                .collect();
+        leftovers.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+        for (l_nodes, l_sum, _) in leftovers {
+            let mut best_zone: Option<(f64, usize)> = None;
+            for &u in &l_nodes {
+                for &nb in &adj[u] {
+                    let zi = local_zone_of[nb];
+                    if zi != usize::MAX {
+                        let zm = c_zones[zi].1;
+                        let better = match best_zone {
+                            None => true,
+                            Some((bzm, bzi)) => match zm.total_cmp(&bzm) {
+                                std::cmp::Ordering::Less => true,
+                                std::cmp::Ordering::Equal => zi < bzi,
+                                std::cmp::Ordering::Greater => false,
+                            },
+                        };
+                        if better {
+                            best_zone = Some((zm, zi));
+                        }
+                    }
+                }
+            }
+            if let Some((_, zi)) = best_zone {
+                for &u in &l_nodes {
+                    local_zone_of[u] = zi;
+                    unassigned[u] = false;
+                }
+                c_zones[zi].0.extend(l_nodes);
+                c_zones[zi].1 += l_sum;
+            }
+        }
+
+        for (z_nodes, _) in c_zones {
+            all_zones.push(z_nodes);
+        }
+    }
+
+    // Relabel deterministically 0..num_zones ordered by each zone's smallest member node.
+    let mut order: Vec<usize> = (0..all_zones.len()).collect();
+    order.sort_by_key(|&k| *all_zones[k].iter().min().unwrap());
+    let mut labels = vec![0usize; n];
+    for (zone, &k) in order.iter().enumerate() {
+        for &node in &all_zones[k] {
+            labels[node] = zone;
+        }
+    }
+
+    TargetGrowResult {
+        labels,
+        num_zones: all_zones.len(),
+        components,
+        zones_below_target,
+    }
+}
+
+/// Finds connected components among the `active` nodes inside `nodes` (which must
+/// be sorted ascending). Each returned component is sorted ascending, and
+/// components are ordered by their smallest node index.
+fn connected_components_in_nodes(
+    nodes: &[usize],
+    adj: &[Vec<usize>],
+    active: &[bool],
+    seen: &mut [bool],
+) -> Vec<Vec<usize>> {
+    for &u in nodes {
+        seen[u] = false;
+    }
+    let mut comps = Vec::new();
+    for &start in nodes {
+        if !active[start] || seen[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if active[v] && !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        comps.push(comp);
+    }
+    comps
 }
 
 struct Cluster {
@@ -845,41 +1212,106 @@ impl Contiguity {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ZoneMode {
+    FixedZones(usize),
+    TargetSum(f64),
+    TargetCount(usize),
+}
+
 struct Params {
-    zones: usize,
+    mode: ZoneMode,
     criterion: Criterion,
     fields: Vec<String>,
     contiguity: Contiguity,
     tolerance: f64,
 }
 
+const MAX_EXACT_INT_F64: f64 = 9_007_199_254_740_992.0; // 2^53
+
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let zones = match parse_optional_f64(args, "zones")? {
-        Some(v) if v.fract() == 0.0 && v >= 1.0 && v.is_finite() => v as usize,
-        Some(_) => {
+    let zones_raw = parse_optional_f64(args, "zones")?;
+    let target_sum_raw = parse_optional_f64(args, "target_sum")?;
+    let target_count_raw = parse_optional_f64(args, "target_count")?;
+
+    let provided = usize::from(zones_raw.is_some())
+        + usize::from(target_sum_raw.is_some())
+        + usize::from(target_count_raw.is_some());
+    if provided == 0 {
+        return Err(ToolError::Validation(
+            "provide exactly one of 'zones', 'target_sum', or 'target_count'".to_string(),
+        ));
+    }
+    if provided > 1 {
+        return Err(ToolError::Validation(
+            "parameters 'zones', 'target_sum', and 'target_count' are mutually exclusive; provide only one".to_string(),
+        ));
+    }
+
+    let mode = if let Some(v) = zones_raw {
+        if v.is_finite() && v.fract() == 0.0 && (1.0..=MAX_EXACT_INT_F64).contains(&v) {
+            ZoneMode::FixedZones(v as usize)
+        } else {
             return Err(ToolError::Validation(
                 "parameter 'zones' must be a positive integer".to_string(),
-            ))
+            ));
         }
-        None => {
+    } else if let Some(v) = target_sum_raw {
+        if v.is_finite() && v > 0.0 {
+            ZoneMode::TargetSum(v)
+        } else {
             return Err(ToolError::Validation(
-                "missing required parameter 'zones'".to_string(),
-            ))
+                "parameter 'target_sum' must be a positive number".to_string(),
+            ));
+        }
+    } else {
+        let v = target_count_raw.unwrap();
+        if v.is_finite() && v.fract() == 0.0 && (1.0..=MAX_EXACT_INT_F64).contains(&v) {
+            ZoneMode::TargetCount(v as usize)
+        } else {
+            return Err(ToolError::Validation(
+                "parameter 'target_count' must be a positive integer".to_string(),
+            ));
         }
     };
-    let criterion = match parse_optional_str(args, "criterion")?
+
+    let explicit_criterion = match parse_optional_str(args, "criterion")?
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        None | Some("homogeneity") => Criterion::Homogeneity,
-        Some("equal_count") => Criterion::EqualCount,
-        Some("equal_sum") => Criterion::EqualSum,
+        None => None,
+        Some("homogeneity") => Some(Criterion::Homogeneity),
+        Some("equal_count") => Some(Criterion::EqualCount),
+        Some("equal_sum") => Some(Criterion::EqualSum),
         Some(other) => {
             return Err(ToolError::Validation(format!(
                 "unknown criterion '{other}' (expected homogeneity, equal_count, or equal_sum)"
             )))
         }
     };
+
+    let criterion = match mode {
+        ZoneMode::FixedZones(_) => explicit_criterion.unwrap_or(Criterion::Homogeneity),
+        ZoneMode::TargetSum(_) => match explicit_criterion {
+            None | Some(Criterion::EqualSum) => Criterion::EqualSum,
+            Some(other) => {
+                return Err(ToolError::Validation(format!(
+                    "parameter 'target_sum' requires criterion 'equal_sum', got '{}'",
+                    other.as_str()
+                )))
+            }
+        },
+        ZoneMode::TargetCount(_) => match explicit_criterion {
+            None | Some(Criterion::EqualCount) => Criterion::EqualCount,
+            Some(other) => {
+                return Err(ToolError::Validation(format!(
+                    "parameter 'target_count' requires criterion 'equal_count', got '{}'",
+                    other.as_str()
+                )))
+            }
+        },
+    };
+
     let fields: Vec<String> = parse_optional_str(args, "fields")?
         .map(|s| {
             s.split(',')
@@ -889,6 +1321,12 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
                 .collect()
         })
         .unwrap_or_default();
+    if matches!(criterion, Criterion::Homogeneity | Criterion::EqualSum) && fields.is_empty() {
+        return Err(ToolError::Validation(format!(
+            "criterion '{}' requires at least one analysis field",
+            criterion.as_str()
+        )));
+    }
     let contiguity = match parse_optional_str(args, "contiguity")?
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
@@ -908,7 +1346,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         ));
     }
     Ok(Params {
-        zones,
+        mode,
         criterion,
         fields,
         contiguity,
@@ -919,7 +1357,10 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
 fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| ToolError::Validation(format!("parameter '{key}' must be a number"))),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
         Some(Value::String(s)) => s
             .trim()
@@ -1078,5 +1519,348 @@ mod tests {
         assert!(
             bad(json!({ "input": "x.geojson", "zones": 2, "criterion": "equal_count" })).is_ok()
         );
+        // Mutually exclusive mode parameters.
+        assert!(bad(json!({
+            "input": "x.geojson", "zones": 2, "target_sum": 20, "fields": "val"
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "x.geojson", "zones": 2, "target_count": 5
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "x.geojson", "target_sum": 20, "target_count": 5, "fields": "val"
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "x.geojson", "zones": 2, "target_sum": 20, "target_count": 5, "fields": "val"
+        }))
+        .is_err());
+        // Invalid target_sum values.
+        assert!(bad(json!({ "input": "x.geojson", "target_sum": 0, "fields": "val" })).is_err());
+        assert!(bad(json!({ "input": "x.geojson", "target_sum": -10, "fields": "val" })).is_err());
+        assert!(
+            bad(json!({ "input": "x.geojson", "target_sum": "NaN", "fields": "val" })).is_err()
+        );
+        assert!(
+            bad(json!({ "input": "x.geojson", "target_sum": "inf", "fields": "val" })).is_err()
+        );
+        // Invalid target_count values.
+        assert!(bad(json!({ "input": "x.geojson", "target_count": 0 })).is_err());
+        assert!(bad(json!({ "input": "x.geojson", "target_count": -2 })).is_err());
+        assert!(bad(json!({ "input": "x.geojson", "target_count": 2.5 })).is_err());
+        // Mismatched criterion with target modes.
+        assert!(bad(json!({
+            "input": "x.geojson", "target_sum": 20, "criterion": "equal_count", "fields": "val"
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "x.geojson", "target_sum": 20, "criterion": "homogeneity", "fields": "val"
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "x.geojson", "target_count": 5, "criterion": "equal_sum", "fields": "val"
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "x.geojson", "target_count": 5, "criterion": "homogeneity", "fields": "val"
+        }))
+        .is_err());
+        // target_sum requires fields.
+        assert!(bad(json!({ "input": "x.geojson", "target_sum": 20 })).is_err());
+        // Omitted criterion defaults cleanly for both target modes.
+        assert!(bad(json!({ "input": "x.geojson", "target_sum": 20, "fields": "cases" })).is_ok());
+        assert!(bad(json!({ "input": "x.geojson", "target_count": 7 })).is_ok());
+    }
+
+    /// Exact 8x8 grid of 100m blocks from issue #695 (Python random.seed(5), total = 187).
+    const ISSUE_695_CASES: [i64; 64] = [
+        4, 2, 5, 2, 6, 5, 6, 5, // col 0
+        5, 4, 0, 6, 3, 6, 1, 5, // col 1
+        0, 1, 0, 2, 3, 6, 1, 3, // col 2
+        4, 0, 4, 1, 0, 5, 1, 3, // col 3
+        2, 1, 6, 6, 3, 1, 6, 6, // col 4
+        0, 1, 4, 4, 3, 1, 1, 0, // col 5
+        6, 0, 1, 6, 1, 1, 6, 1, // col 6
+        2, 2, 1, 4, 5, 5, 1, 1, // col 7
+    ];
+
+    fn block_100m(col: usize, row: usize) -> Geometry {
+        use wbvector::Coord;
+        let x = 500_000.0 + 100.0 * col as f64;
+        let y = 7_000_000.0 + 100.0 * row as f64;
+        Geometry::polygon(
+            vec![
+                Coord::xy(x, y),
+                Coord::xy(x + 100.0, y),
+                Coord::xy(x + 100.0, y + 100.0),
+                Coord::xy(x, y + 100.0),
+            ],
+            vec![],
+        )
+    }
+
+    fn issue_695_grid_layer() -> String {
+        let mut layer = Layer::new("blocks");
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        layer.add_field(FieldDef::new("cases", FieldType::Integer));
+        for i in 0..8 {
+            for j in 0..8 {
+                let idx = 8 * i + j;
+                layer
+                    .add_feature(
+                        Some(block_100m(i, j)),
+                        &[
+                            ("id", FieldValue::Integer((idx + 1) as i64)),
+                            ("cases", FieldValue::Integer(ISSUE_695_CASES[idx])),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        let id = memory_store::put_vector(layer);
+        memory_store::make_vector_memory_path(&id)
+    }
+
+    fn assert_grid_zones_rook_connected(labels: &[usize], cols: usize, rows: usize) {
+        let mut by_zone: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, &z) in labels.iter().enumerate() {
+            by_zone.entry(z).or_default().push(idx);
+        }
+        for (z, members) in by_zone {
+            let member_set: std::collections::HashSet<usize> = members.iter().copied().collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![members[0]];
+            seen.insert(members[0]);
+            while let Some(u) = stack.pop() {
+                let (ci, cj) = (u / rows, u % rows);
+                let neighbors = [
+                    ci.checked_sub(1).map(|ni| ni * rows + cj),
+                    (ci + 1 < cols).then_some((ci + 1) * rows + cj),
+                    cj.checked_sub(1).map(|nj| ci * rows + nj),
+                    (cj + 1 < rows).then_some(ci * rows + cj + 1),
+                ];
+                for nb in neighbors.into_iter().flatten() {
+                    if member_set.contains(&nb) && seen.insert(nb) {
+                        stack.push(nb);
+                    }
+                }
+            }
+            assert_eq!(
+                seen.len(),
+                members.len(),
+                "zone {z} is not rook-connected: visited {} of {} members",
+                seen.len(),
+                members.len()
+            );
+        }
+    }
+
+    #[test]
+    fn target_sum_issue_695_grid_repro() {
+        assert_eq!(ISSUE_695_CASES.iter().sum::<i64>(), 187);
+
+        let (out, layer) = run(json!({
+            "input": issue_695_grid_layer(),
+            "target_sum": 20,
+            "criterion": "equal_sum",
+            "fields": "cases"
+        }));
+
+        let num_zones = out.outputs["zones"].as_u64().unwrap() as usize;
+        assert!(
+            (7..=9).contains(&num_zones),
+            "expected 7..=9 zones for 187 cases at target 20, got {num_zones}"
+        );
+        assert_eq!(out.outputs["zones_below_target"], json!(0));
+        assert_eq!(out.outputs["criterion"], json!("equal_sum"));
+        assert_eq!(out.outputs["components"], json!(1));
+
+        let min_zone_sum = out.outputs["min_zone_sum"].as_f64().unwrap();
+        let max_zone_sum = out.outputs["max_zone_sum"].as_f64().unwrap();
+        assert!(
+            min_zone_sum >= 20.0,
+            "min_zone_sum should be >= 20, got {min_zone_sum}"
+        );
+        assert!(max_zone_sum >= min_zone_sum);
+
+        let report_sums: Vec<f64> = out.outputs["zone_sums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(report_sums.len(), num_zones);
+
+        let mut actual_sums = vec![0.0f64; num_zones];
+        let mut labels = Vec::with_capacity(64);
+        for (i, &cases) in ISSUE_695_CASES.iter().enumerate() {
+            let z = zone(&layer, i) as usize;
+            labels.push(z);
+            actual_sums[z] += cases as f64;
+        }
+        assert_eq!(actual_sums.iter().sum::<f64>(), 187.0);
+        for (zi, &s) in actual_sums.iter().enumerate() {
+            assert!(s >= 20.0, "zone {zi} sum {s} fell below target 20");
+            assert!(
+                (s - report_sums[zi]).abs() < 1e-9,
+                "report sum mismatch for zone {zi}"
+            );
+        }
+        for i in 0..64 {
+            let z = labels[i];
+            let attr_sum = match layer.features[i].get(&layer.schema, "zone_sum").unwrap() {
+                FieldValue::Float(v) => *v,
+                other => panic!("zone_sum should be float, got {other:?}"),
+            };
+            assert!(
+                (attr_sum - actual_sums[z]).abs() < 1e-9,
+                "feature {i} zone_sum {attr_sum} != actual zone sum {}",
+                actual_sums[z]
+            );
+        }
+
+        assert_grid_zones_rook_connected(&labels, 8, 8);
+
+        // Omitted criterion defaults to equal_sum and yields identical zones.
+        let (out_default, _) = run(json!({
+            "input": issue_695_grid_layer(),
+            "target_sum": 20,
+            "fields": "cases"
+        }));
+        assert_eq!(out_default.outputs["criterion"], json!("equal_sum"));
+        assert_eq!(out_default.outputs["zones"], out.outputs["zones"]);
+        assert_eq!(out_default.outputs["zone_sums"], out.outputs["zone_sums"]);
+    }
+
+    #[test]
+    fn target_count_on_grid() {
+        let (out, layer) = run(json!({
+            "input": issue_695_grid_layer(),
+            "target_count": 7
+        }));
+
+        let num_zones = out.outputs["zones"].as_u64().unwrap() as usize;
+        assert!(
+            (7..=9).contains(&num_zones),
+            "expected 7..=9 zones for 64 cells at target_count 7, got {num_zones}"
+        );
+        assert_eq!(out.outputs["criterion"], json!("equal_count"));
+        assert_eq!(out.outputs["zones_below_target"], json!(0));
+        assert!(out.outputs["min_zone_count"].as_u64().unwrap() >= 7);
+        assert!(
+            out.outputs["max_zone_count"].as_u64().unwrap()
+                >= out.outputs["min_zone_count"].as_u64().unwrap()
+        );
+
+        let mut actual_counts = vec![0usize; num_zones];
+        let mut labels = Vec::with_capacity(64);
+        for i in 0..64 {
+            let z = zone(&layer, i) as usize;
+            labels.push(z);
+            actual_counts[z] += 1;
+        }
+        assert_eq!(actual_counts.iter().sum::<usize>(), 64);
+        for (zi, &c) in actual_counts.iter().enumerate() {
+            assert!(c >= 7, "zone {zi} has {c} features, expected >= 7");
+        }
+        for i in 0..64 {
+            let z = labels[i];
+            let attr_count = match layer.features[i].get(&layer.schema, "zone_count").unwrap() {
+                FieldValue::Integer(v) => *v as usize,
+                other => panic!("zone_count should be integer, got {other:?}"),
+            };
+            assert_eq!(attr_count, actual_counts[z]);
+        }
+
+        assert_grid_zones_rook_connected(&labels, 8, 8);
+    }
+
+    #[test]
+    fn target_sum_keeps_undersized_disconnected_island() {
+        // Main 4x4 block (16 cells * 3 = 48 >= 20) plus a disconnected 2-cell island (sum = 8 < 20).
+        let mut layer = Layer::new("islands");
+        layer.add_field(FieldDef::new("cases", FieldType::Float));
+        for col in 0..4 {
+            for row in 0..4 {
+                layer
+                    .add_feature(
+                        Some(cell(col as f64, row as f64)),
+                        &[("cases", FieldValue::Float(3.0))],
+                    )
+                    .unwrap();
+            }
+        }
+        // Disconnected island far to the right: two adjacent cells summing to 8.
+        layer
+            .add_feature(Some(cell(20.0, 0.0)), &[("cases", FieldValue::Float(5.0))])
+            .unwrap();
+        layer
+            .add_feature(Some(cell(21.0, 0.0)), &[("cases", FieldValue::Float(3.0))])
+            .unwrap();
+        let id = memory_store::put_vector(layer);
+        let input = memory_store::make_vector_memory_path(&id);
+
+        let (out, out_layer) = run(json!({
+            "input": input,
+            "target_sum": 20,
+            "fields": "cases"
+        }));
+
+        assert_eq!(out.outputs["components"], json!(2));
+        assert_eq!(out.outputs["zones_below_target"], json!(1));
+        assert_eq!(out.outputs["min_zone_sum"], json!(8.0));
+
+        let island_z0 = zone(&out_layer, 16);
+        let island_z1 = zone(&out_layer, 17);
+        assert_eq!(island_z0, island_z1, "the 2-cell island must stay one zone");
+
+        let island_sum = match out_layer.features[16]
+            .get(&out_layer.schema, "zone_sum")
+            .unwrap()
+        {
+            FieldValue::Float(v) => *v,
+            other => panic!("expected float zone_sum, got {other:?}"),
+        };
+        assert!((island_sum - 8.0).abs() < 1e-9);
+
+        // Every mainland zone reaches target >= 20.
+        let report_sums: Vec<f64> = out.outputs["zone_sums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        for (zi, &s) in report_sums.iter().enumerate() {
+            if zi as i64 == island_z0 {
+                assert!((s - 8.0).abs() < 1e-9);
+            } else {
+                assert!(s >= 20.0, "mainland zone {zi} sum {s} < 20");
+            }
+        }
+    }
+
+    #[test]
+    fn target_sum_rejects_negative_values() {
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": strip(&[5.0, 0.0, -1.0, 10.0, 10.0]),
+            "target_sum": 10,
+            "fields": "val"
+        }))
+        .unwrap();
+        let err = BuildBalancedZonesTool.run(&args, &ctx()).unwrap_err();
+        assert!(
+            matches!(err, ToolError::Validation(_)),
+            "expected validation error for negative value, got {err:?}"
+        );
+
+        // Zeros are allowed.
+        let (out, _) = run(json!({
+            "input": strip(&[5.0, 0.0, 5.0, 0.0, 10.0]),
+            "target_sum": 10,
+            "fields": "val"
+        }));
+        assert_eq!(out.outputs["zones_below_target"], json!(0));
+        assert!(out.outputs["min_zone_sum"].as_f64().unwrap() >= 10.0);
     }
 }

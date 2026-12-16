@@ -3623,6 +3623,8 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("input", vector_in()),
             ("output", vector_out()),
             ("zones", int()),
+            ("target_sum", float()),
+            ("target_count", int()),
             (
                 "criterion",
                 ToolParamSchema::enum_values(&["homogeneity", "equal_count", "equal_sum"]),

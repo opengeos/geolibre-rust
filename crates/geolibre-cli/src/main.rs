@@ -33,13 +33,13 @@ use geolibre_cli::wbcore::{AllowAllCapabilities, ProgressSink, ToolArgs, ToolCon
 use geolibre_cli::{build_registry, manifest_json, manifests_json, ToolRegistry};
 use serde_json::Value;
 
-/// Stack for the command on native targets. Windows gives the main thread only
-/// 1 MB, which a debug build can overflow while building the manifests, and some
-/// tools recurse deeply on large rasters; Linux and macOS default to 8 MB.
 /// The usage line printed for `help` and for a missing command.
 const USAGE: &str =
     "usage: geolibre <list|manifests|manifest <id>|version|help|<tool> [--k=v ...]>";
 
+/// Stack for the command on native targets. Windows gives the main thread only
+/// 1 MB, which a debug build can overflow while building the manifests, and some
+/// tools recurse deeply on large rasters; Linux and macOS default to 8 MB.
 #[cfg(not(target_family = "wasm"))]
 const STACK_BYTES: usize = 64 * 1024 * 1024;
 

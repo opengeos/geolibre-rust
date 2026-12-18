@@ -13,6 +13,7 @@
 //! manifests            -> print a JSON array of every tool manifest
 //! manifest <id>        -> print one tool manifest as JSON
 //! version              -> print the runner version
+//! help, --help, -h     -> print the usage
 //! <tool> [--k=v ...]   -> run a tool; reads/writes files under /work via std::fs
 //! ```
 //!
@@ -35,6 +36,10 @@ use serde_json::Value;
 /// Stack for the command on native targets. Windows gives the main thread only
 /// 1 MB, which a debug build can overflow while building the manifests, and some
 /// tools recurse deeply on large rasters; Linux and macOS default to 8 MB.
+/// The usage line printed for `help` and for a missing command.
+const USAGE: &str =
+    "usage: geolibre <list|manifests|manifest <id>|version|help|<tool> [--k=v ...]>";
+
 #[cfg(not(target_family = "wasm"))]
 const STACK_BYTES: usize = 64 * 1024 * 1024;
 
@@ -61,8 +66,13 @@ fn main() -> ExitCode {
 
 fn run_command() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    run(&argv)
+}
+
+/// Runs the command in `argv` (the arguments after the program name).
+fn run(argv: &[String]) -> ExitCode {
     let Some(command) = argv.first() else {
-        eprintln!("usage: geolibre <list|manifests|manifest <id>|version|<tool> [--k=v ...]>");
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
@@ -97,6 +107,11 @@ fn run_command() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        // Answered before any tool is looked up, so the registry isn't built.
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
         }
         "version" | "--version" | "-V" => {
             println!("geolibre-cli {}", env!("CARGO_PKG_VERSION"));
@@ -268,6 +283,13 @@ impl ProgressSink for StdoutProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_prints_the_usage_and_succeeds() {
+        for flag in ["help", "--help", "-h"] {
+            assert_eq!(run(&[flag.to_string()]), ExitCode::SUCCESS, "{flag}");
+        }
+    }
 
     #[test]
     fn infers_value_types() {

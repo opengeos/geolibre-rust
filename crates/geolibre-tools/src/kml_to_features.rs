@@ -117,8 +117,10 @@ impl Tool for KmlToFeaturesTool {
         let mut lines = new_layer("kml_lines", GeometryType::LineString, &fields);
         let mut polygons = new_layer("kml_polygons", GeometryType::Polygon, &fields);
 
+        let field_set: std::collections::HashSet<&str> =
+            fields.iter().map(String::as_str).collect();
         for pm in &placemarks {
-            let attrs = placemark_attrs(pm, &fields);
+            let attrs = placemark_attrs(pm, &field_set);
             for geom in &pm.geoms {
                 let layer = match geom.geom_type() {
                     GeometryType::Point => &mut points,
@@ -202,7 +204,10 @@ fn extended_field_names(placemarks: &[Placemark]) -> (Vec<String>, usize) {
 
 /// One placemark's attribute values. Its `<name>`/`<description>` elements win;
 /// an ExtendedData `name`/`description` is used only when the element is empty.
-fn placemark_attrs<'a>(pm: &'a Placemark, fields: &[String]) -> Vec<(&'a str, FieldValue)> {
+fn placemark_attrs<'a>(
+    pm: &'a Placemark,
+    fields: &std::collections::HashSet<&str>,
+) -> Vec<(&'a str, FieldValue)> {
     let mut name = pm.name.as_str();
     let mut description = pm.description.as_str();
     let mut attrs = Vec::new();
@@ -211,7 +216,7 @@ fn placemark_attrs<'a>(pm: &'a Placemark, fields: &[String]) -> Vec<(&'a str, Fi
             "name" if pm.name.is_empty() => name = value,
             "description" if pm.description.is_empty() => description = value,
             "name" | "description" => {}
-            k if fields.iter().any(|f| f == k) => {
+            k if fields.contains(k) => {
                 attrs.push((k, FieldValue::Text(value.clone())));
             }
             _ => {}
@@ -375,7 +380,9 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
                             *in_inner = true;
                         }
                     }
-                    b"Data" | b"SimpleData" if pm.is_some() => {
+                    b"Data" | b"SimpleData"
+                        if pm.is_some() && is_attribute_parent(&local, stack.last()) =>
+                    {
                         data_name = attribute_name(&e);
                         data_value.clear();
                     }
@@ -403,7 +410,10 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
             Event::Empty(e) => {
                 // `<Data name="k"/>` or `<SimpleData name="k"/>`: an empty value.
                 let local = e.local_name();
-                if matches!(local.as_ref().as_bytes(), b"Data" | b"SimpleData") {
+                let local = local.as_ref().as_bytes();
+                if matches!(local, b"Data" | b"SimpleData")
+                    && is_attribute_parent(local, stack.last())
+                {
                     if let (Some(pm), Some(key)) = (pm.as_mut(), attribute_name(&e)) {
                         pm.extended.push((key, String::new()));
                     }
@@ -451,13 +461,13 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
                         }
                     }
                     b"value" if parent == Some(b"Data") => {
-                        data_value = text.trim().to_string();
+                        data_value = text.clone();
                     }
                     b"Data" | b"SimpleData" => {
                         let value = if local.as_slice() == b"Data" {
                             std::mem::take(&mut data_value)
                         } else {
-                            text.trim().to_string()
+                            text.clone()
                         };
                         if let (Some(pm), Some(key)) = (pm.as_mut(), data_name.take()) {
                             pm.extended.push((key, value));
@@ -486,14 +496,25 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
     Ok(out)
 }
 
-/// The trimmed, non-empty `name` attribute of a `<Data>` or `<SimpleData>`.
+/// The `name` attribute of a `<Data>` or `<SimpleData>`, kept as written, unless
+/// it's blank.
 fn attribute_name(e: &quick_xml::events::BytesStart) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.local_name().as_ref().as_bytes() == b"name")
         .and_then(|a| a.normalized_value(quick_xml::XmlVersion::default()).ok())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+        .map(|v| v.into_owned())
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Whether a `<Data>` or `<SimpleData>` sits where KML puts attributes: `<Data>`
+/// under `<ExtendedData>`, `<SimpleData>` under `<SchemaData>` or `<ExtendedData>`.
+fn is_attribute_parent(element: &[u8], parent: Option<&Vec<u8>>) -> bool {
+    match (element, parent.map(Vec::as_slice)) {
+        (b"Data", Some(b"ExtendedData")) => true,
+        (b"SimpleData", Some(b"SchemaData" | b"ExtendedData")) => true,
+        _ => false,
+    }
 }
 
 /// Parses a KML `<coordinates>` string: whitespace-separated `lon,lat[,alt]`
@@ -629,6 +650,40 @@ mod tests {
             b.get(&pts.schema, "code").unwrap(),
             &FieldValue::Text("X & Y".into())
         );
+    }
+
+    #[test]
+    fn attribute_values_and_names_keep_their_spaces() {
+        let kml = r#"<kml><Document><Placemark><name>P</name><ExtendedData>
+            <Data name="code"><value>  padded </value></Data>
+            <Data name=" code"><value>other</value></Data>
+            <SchemaData><SimpleData name="note"> spaced</SimpleData></SchemaData>
+            </ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+            </Document></kml>"#;
+        let pms = parse_placemarks(kml).unwrap();
+        assert_eq!(
+            pms[0].extended,
+            [
+                ("code".to_string(), "  padded ".to_string()),
+                (" code".to_string(), "other".to_string()),
+                ("note".to_string(), " spaced".to_string()),
+            ]
+        );
+        let (fields, _) = extended_field_names(&pms);
+        assert_eq!(fields, ["code", " code", "note"]);
+    }
+
+    #[test]
+    fn data_outside_extended_data_is_ignored() {
+        let kml = r#"<kml><Document><Placemark><name>P</name>
+            <Data name="stray"><value>1</value></Data>
+            <Other><SimpleData name="stray2">2</SimpleData></Other>
+            <ExtendedData><Data name="kept"><value>3</value></Data>
+              <SimpleData name="direct">4</SimpleData></ExtendedData>
+            <Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"#;
+        let pms = parse_placemarks(kml).unwrap();
+        let keys: Vec<&str> = pms[0].extended.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["kept", "direct"]);
     }
 
     #[test]

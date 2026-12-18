@@ -4,7 +4,9 @@
 //! `.kml` file (or a `.kmz`, which is just a zipped KML) and split its
 //! `<Placemark>` geometry into up to three `wbvector` layers — points, lines,
 //! and polygons — each attributed with the placemark's `name` and
-//! `description`.
+//! `description`, plus a text column for each `<ExtendedData>` attribute
+//! (`<Data name><value>` or `<SchemaData><SimpleData name>`), so attributes
+//! written by `features_to_kml` read back.
 //!
 //! KML is a top-tier public GIS interchange format and is plain XML, so the work
 //! (XML pull-parsing + zip unpacking for KMZ) is squarely in the pure-Rust/WASM
@@ -33,6 +35,9 @@ use crate::vector_common::{parse_optional_str, write_or_store_layer};
 /// Maximum uncompressed KML payload accepted from a KMZ archive (128 MiB).
 const MAX_KML_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Most `<ExtendedData>` attribute columns made; names past this are skipped.
+const MAX_EXTENDED_FIELDS: usize = 1024;
+
 pub struct KmlToFeaturesTool;
 
 impl Tool for KmlToFeaturesTool {
@@ -40,7 +45,7 @@ impl Tool for KmlToFeaturesTool {
         ToolMetadata {
             id: "kml_to_features",
             display_name: "KML To Features",
-            summary: "Read .kml/.kmz Placemarks into point, line, and polygon layers with name/description attributes.",
+            summary: "Read .kml/.kmz Placemarks into point, line, and polygon layers with name/description attributes and a text column for each ExtendedData attribute.",
             category: ToolCategory::Conversion,
             license_tier: LicenseTier::Open,
             params: vec![
@@ -100,17 +105,21 @@ impl Tool for KmlToFeaturesTool {
         ctx.progress
             .info(&format!("parsed {} placemark(s)", placemarks.len()));
 
+        let (fields, skipped) = extended_field_names(&placemarks);
+        if skipped > 0 {
+            ctx.progress.info(&format!(
+                "kept the first {MAX_EXTENDED_FIELDS} ExtendedData attribute names; {skipped} more were skipped"
+            ));
+        }
+
         // Build one layer per OGC geometry class the KML produced.
-        let mut points = new_layer("kml_points", GeometryType::Point);
-        let mut lines = new_layer("kml_lines", GeometryType::LineString);
-        let mut polygons = new_layer("kml_polygons", GeometryType::Polygon);
+        let mut points = new_layer("kml_points", GeometryType::Point, &fields);
+        let mut lines = new_layer("kml_lines", GeometryType::LineString, &fields);
+        let mut polygons = new_layer("kml_polygons", GeometryType::Polygon, &fields);
 
         for pm in &placemarks {
+            let attrs = placemark_attrs(pm, &fields);
             for geom in &pm.geoms {
-                let attrs = [
-                    ("name", FieldValue::Text(pm.name.clone())),
-                    ("description", FieldValue::Text(pm.description.clone())),
-                ];
                 let layer = match geom.geom_type() {
                     GeometryType::Point => &mut points,
                     GeometryType::LineString => &mut lines,
@@ -159,12 +168,58 @@ impl Tool for KmlToFeaturesTool {
     }
 }
 
-/// Creates a name/description-attributed WGS84 layer of the given geometry type.
-fn new_layer(name: &str, geom: GeometryType) -> Layer {
+/// Creates a WGS84 layer of the given geometry type with `name`, `description`
+/// and the `<ExtendedData>` columns.
+fn new_layer(name: &str, geom: GeometryType, extended: &[String]) -> Layer {
     let mut layer = Layer::new(name).with_geom_type(geom).with_crs_epsg(4326);
     layer.add_field(FieldDef::new("name", FieldType::Text));
     layer.add_field(FieldDef::new("description", FieldType::Text));
+    for field in extended {
+        layer.add_field(FieldDef::new(field, FieldType::Text));
+    }
     layer
+}
+
+/// The `<ExtendedData>` attribute names in the order first seen, without
+/// `name` and `description`, which fill those columns instead. Returns them and
+/// how many more names were skipped past [`MAX_EXTENDED_FIELDS`].
+fn extended_field_names(placemarks: &[Placemark]) -> (Vec<String>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut fields = Vec::new();
+    let mut skipped = 0;
+    for (key, _) in placemarks.iter().flat_map(|pm| &pm.extended) {
+        if key == "name" || key == "description" || !seen.insert(key.as_str()) {
+            continue;
+        }
+        if fields.len() < MAX_EXTENDED_FIELDS {
+            fields.push(key.clone());
+        } else {
+            skipped += 1;
+        }
+    }
+    (fields, skipped)
+}
+
+/// One placemark's attribute values. Its `<name>`/`<description>` elements win;
+/// an ExtendedData `name`/`description` is used only when the element is empty.
+fn placemark_attrs<'a>(pm: &'a Placemark, fields: &[String]) -> Vec<(&'a str, FieldValue)> {
+    let mut name = pm.name.as_str();
+    let mut description = pm.description.as_str();
+    let mut attrs = Vec::new();
+    for (key, value) in &pm.extended {
+        match key.as_str() {
+            "name" if pm.name.is_empty() => name = value,
+            "description" if pm.description.is_empty() => description = value,
+            "name" | "description" => {}
+            k if fields.iter().any(|f| f == k) => {
+                attrs.push((k, FieldValue::Text(value.clone())));
+            }
+            _ => {}
+        }
+    }
+    attrs.push(("name", FieldValue::Text(name.to_string())));
+    attrs.push(("description", FieldValue::Text(description.to_string())));
+    attrs
 }
 
 /// Writes `layer` when it has features (to `path`, or to memory when `path` is
@@ -205,12 +260,9 @@ fn read_kml_text(path: &str) -> Result<String, ToolError> {
                 first_kml.get_or_insert(i);
             }
         }
-        let idx = root_doc
-            .or(nested_doc)
-            .or(first_kml)
-            .ok_or_else(|| {
-                ToolError::Execution("KMZ archive contains no .kml entry".to_string())
-            })?;
+        let idx = root_doc.or(nested_doc).or(first_kml).ok_or_else(|| {
+            ToolError::Execution("KMZ archive contains no .kml entry".to_string())
+        })?;
         let entry = zip
             .by_index(idx)
             .map_err(|e| ToolError::Execution(format!("failed reading KMZ entry: {e}")))?;
@@ -240,10 +292,12 @@ fn read_kml_text(path: &str) -> Result<String, ToolError> {
 
 // ── KML parsing ──────────────────────────────────────────────────────────────
 
-/// One parsed `<Placemark>`: its label, description, and flattened geometry.
+/// One parsed `<Placemark>`: its label, description, `<ExtendedData>`
+/// attributes (in document order), and flattened geometry.
 struct Placemark {
     name: String,
     description: String,
+    extended: Vec<(String, String)>,
     geoms: Vec<Geometry>,
 }
 
@@ -285,6 +339,9 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
     let mut pm: Option<Placemark> = None;
     let mut geom: Option<GBuild> = None;
     let mut out: Vec<Placemark> = Vec::new();
+    // The `name` of the `<Data>` or `<SimpleData>` being read, and a `<Data>`'s value.
+    let mut data_name: Option<String> = None;
+    let mut data_value = String::new();
 
     loop {
         let ev = reader
@@ -299,6 +356,7 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
                         pm = Some(Placemark {
                             name: String::new(),
                             description: String::new(),
+                            extended: Vec::new(),
                             geoms: Vec::new(),
                         });
                         geom = None;
@@ -316,6 +374,10 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
                         if let Some(GBuild::Poly { in_inner, .. }) = geom.as_mut() {
                             *in_inner = true;
                         }
+                    }
+                    b"Data" | b"SimpleData" if pm.is_some() => {
+                        data_name = attribute_name(&e);
+                        data_value.clear();
                     }
                     _ => {}
                 }
@@ -337,6 +399,15 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
             }
             Event::CData(e) => {
                 text.push_str(&e);
+            }
+            Event::Empty(e) => {
+                // `<Data name="k"/>` or `<SimpleData name="k"/>`: an empty value.
+                let local = e.local_name();
+                if matches!(local.as_ref().as_bytes(), b"Data" | b"SimpleData") {
+                    if let (Some(pm), Some(key)) = (pm.as_mut(), attribute_name(&e)) {
+                        pm.extended.push((key, String::new()));
+                    }
+                }
             }
             Event::End(e) => {
                 let local = e.local_name().as_ref().as_bytes().to_vec();
@@ -379,6 +450,19 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
                             *in_inner = false;
                         }
                     }
+                    b"value" if parent == Some(b"Data") => {
+                        data_value = text.trim().to_string();
+                    }
+                    b"Data" | b"SimpleData" => {
+                        let value = if local.as_slice() == b"Data" {
+                            std::mem::take(&mut data_value)
+                        } else {
+                            text.trim().to_string()
+                        };
+                        if let (Some(pm), Some(key)) = (pm.as_mut(), data_name.take()) {
+                            pm.extended.push((key, value));
+                        }
+                    }
                     b"Point" | b"LineString" | b"Polygon" => {
                         if let (Some(pm), Some(g)) = (pm.as_mut(), geom.take()) {
                             if let Some(finished) = g.finish() {
@@ -400,6 +484,16 @@ fn parse_placemarks(xml: &str) -> Result<Vec<Placemark>, ToolError> {
         }
     }
     Ok(out)
+}
+
+/// The trimmed, non-empty `name` attribute of a `<Data>` or `<SimpleData>`.
+fn attribute_name(e: &quick_xml::events::BytesStart) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref().as_bytes() == b"name")
+        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::default()).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Parses a KML `<coordinates>` string: whitespace-separated `lon,lat[,alt]`
@@ -487,6 +581,144 @@ mod tests {
 
     fn load(path: &str) -> VLayer {
         crate::vector_common::load_input_layer(path).unwrap()
+    }
+
+    #[test]
+    fn reads_extended_data_and_simple_data_as_fields() {
+        let kml = r##"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+          <ExtendedData><Data name="doc_only"><value>not a column</value></Data></ExtendedData>
+          <Placemark><name>A</name>
+            <ExtendedData>
+              <Data name="pop"><displayName>Population</displayName><value>120</value></Data>
+              <Data name="kind"><value>town</value></Data>
+            </ExtendedData>
+            <Point><coordinates>1,2</coordinates></Point></Placemark>
+          <Placemark><name>B</name>
+            <ExtendedData><SchemaData schemaUrl="#s">
+              <SimpleData name="kind">city</SimpleData>
+              <SimpleData name="code">X &amp; Y</SimpleData>
+            </SchemaData></ExtendedData>
+            <Point><coordinates>3,4</coordinates></Point></Placemark>
+        </Document></kml>"##;
+        let path = write_tmp("ext.kml", kml);
+        let out = run(json!({ "input": path.to_str().unwrap() }));
+        let pts = load(out.outputs["points_output"].as_str().unwrap());
+        let names: Vec<&str> = pts
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, ["name", "description", "pop", "kind", "code"]);
+        let (a, b) = (&pts.features[0], &pts.features[1]);
+        assert_eq!(
+            a.get(&pts.schema, "pop").unwrap(),
+            &FieldValue::Text("120".into())
+        );
+        assert_eq!(
+            a.get(&pts.schema, "kind").unwrap(),
+            &FieldValue::Text("town".into())
+        );
+        assert_eq!(a.get(&pts.schema, "code").unwrap(), &FieldValue::Null);
+        assert_eq!(b.get(&pts.schema, "pop").unwrap(), &FieldValue::Null);
+        assert_eq!(
+            b.get(&pts.schema, "kind").unwrap(),
+            &FieldValue::Text("city".into())
+        );
+        assert_eq!(
+            b.get(&pts.schema, "code").unwrap(),
+            &FieldValue::Text("X & Y".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_attribute_is_kept_and_columns_stop_at_the_cap() {
+        let mut data = String::from(r#"<SimpleData name="empty"/>"#);
+        for i in 0..MAX_EXTENDED_FIELDS + 5 {
+            data.push_str(&format!(r#"<SimpleData name="f{i}">{i}</SimpleData>"#));
+        }
+        let kml = format!(
+            "<kml><Document><Placemark><name>P</name><ExtendedData><SchemaData>{data}\
+             </SchemaData></ExtendedData><Point><coordinates>1,2</coordinates></Point>\
+             </Placemark></Document></kml>"
+        );
+        let pms = parse_placemarks(&kml).unwrap();
+        assert_eq!(pms[0].extended[0], ("empty".to_string(), String::new()));
+        let (fields, skipped) = extended_field_names(&pms);
+        assert_eq!(fields.len(), MAX_EXTENDED_FIELDS);
+        assert_eq!(skipped, 6);
+        assert_eq!(fields[0], "empty");
+    }
+
+    #[test]
+    fn a_name_element_wins_over_a_name_attribute() {
+        let kml = r#"<kml><Document>
+          <Placemark><name>Element</name>
+            <ExtendedData><Data name="name"><value>Data</value></Data>
+              <Data name="description"><value>from data</value></Data></ExtendedData>
+            <Point><coordinates>1,2</coordinates></Point></Placemark>
+        </Document></kml>"#;
+        let path = write_tmp("names.kml", kml);
+        let out = run(json!({ "input": path.to_str().unwrap() }));
+        let pts = load(out.outputs["points_output"].as_str().unwrap());
+        assert_eq!(
+            pts.schema.fields().len(),
+            2,
+            "name/description aren't added twice"
+        );
+        let f = &pts.features[0];
+        assert_eq!(
+            f.get(&pts.schema, "name").unwrap(),
+            &FieldValue::Text("Element".into())
+        );
+        assert_eq!(
+            f.get(&pts.schema, "description").unwrap(),
+            &FieldValue::Text("from data".into())
+        );
+    }
+
+    #[test]
+    fn attributes_written_by_features_to_kml_read_back() {
+        let mut l = Layer::new("sites")
+            .with_geom_type(GeometryType::Point)
+            .with_crs_epsg(4326);
+        l.add_field(FieldDef::new("name", FieldType::Text));
+        l.add_field(FieldDef::new("id", FieldType::Integer));
+        l.add_field(FieldDef::new("label", FieldType::Text));
+        l.add_feature(
+            Some(Geometry::point(-122.5, 37.7)),
+            &[
+                ("name", "Ferry".into()),
+                ("id", FieldValue::Integer(7)),
+                ("label", "Dock & Pier".into()),
+            ],
+        )
+        .unwrap();
+        let id = wbvector::memory_store::put_vector(l);
+        let input = wbvector::memory_store::make_vector_memory_path(&id);
+        let kml = write_tmp("rt.kml", "");
+        let args: ToolArgs =
+            serde_json::from_value(json!({ "input": input, "output": kml.to_str().unwrap() }))
+                .unwrap();
+        crate::features_to_kml::FeaturesToKmlTool
+            .run(&args, &ctx())
+            .unwrap();
+
+        let out = run(json!({ "input": kml.to_str().unwrap() }));
+        let pts = load(out.outputs["points_output"].as_str().unwrap());
+        let f = &pts.features[0];
+        assert_eq!(
+            f.get(&pts.schema, "name").unwrap(),
+            &FieldValue::Text("Ferry".into())
+        );
+        assert_eq!(
+            f.get(&pts.schema, "id").unwrap(),
+            &FieldValue::Text("7".into())
+        );
+        assert_eq!(
+            f.get(&pts.schema, "label").unwrap(),
+            &FieldValue::Text("Dock & Pier".into())
+        );
     }
 
     #[test]
@@ -643,7 +875,11 @@ mod tests {
         let pms = parse_placemarks(kml).unwrap();
         assert_eq!(pms.len(), 1);
         if let Geometry::Polygon { interiors, .. } = &pms[0].geoms[0] {
-            assert_eq!(interiors.len(), 1, "degenerate 2-vertex hole must be filtered");
+            assert_eq!(
+                interiors.len(),
+                1,
+                "degenerate 2-vertex hole must be filtered"
+            );
         } else {
             panic!("expected Polygon");
         }

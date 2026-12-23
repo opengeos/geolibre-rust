@@ -209,10 +209,11 @@ fn extended_field_names(placemarks: &[Placemark]) -> (Vec<String>, usize) {
 
 /// The output column for each `<ExtendedData>` attribute name. SQL-backed formats
 /// compare column names without case, so a name that matches an earlier column
-/// (`Name` after `name`) or GeoPackage's `geom` column gets a `_2`, `_3`, ...
-/// suffix; written as is, it makes a GeoPackage that can't be opened.
+/// (`Name` after `name`) or GeoPackage's own `geom` and `fid` columns gets a
+/// `_2`, `_3`, ... suffix; written as is, it makes a GeoPackage that can't be
+/// opened, or in the case of `fid` one without the attribute.
 fn column_names(fields: &[String]) -> Vec<String> {
-    let mut used: std::collections::HashSet<String> = ["name", "description", "geom"]
+    let mut used: std::collections::HashSet<String> = ["name", "description", "geom", "fid"]
         .into_iter()
         .map(String::from)
         .collect();
@@ -748,6 +749,8 @@ mod tests {
             <Data name="pop"><value>2</value></Data>
             <Data name="pop_2"><value>3</value></Data>
             <Data name="geom"><value>g</value></Data>
+            <Data name="FID"><value>7</value></Data>
+            <Data name="fid_2"><value>8</value></Data>
             </ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
             </Document></kml>"#;
         let path = write_tmp("case.kml", kml);
@@ -771,7 +774,26 @@ mod tests {
                 ("pop_3", &text("2")),
                 ("pop_2", &text("3")),
                 ("geom_2", &text("g")),
+                ("FID_3", &text("7")),
+                ("fid_2", &text("8")),
             ]
+        );
+    }
+
+    #[test]
+    fn the_last_value_of_a_repeated_attribute_wins() {
+        let kml = r#"<kml><Document><Placemark><name>P</name><ExtendedData>
+            <Data name="a"><value>1</value></Data>
+            <SchemaData><SimpleData name="a">2</SimpleData></SchemaData>
+            </ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+            </Document></kml>"#;
+        let path = write_tmp("repeat.kml", kml);
+        let out = run(json!({ "input": path.to_str().unwrap() }));
+        let pts = load(out.outputs["points_output"].as_str().unwrap());
+        assert_eq!(pts.schema.fields().len(), 3);
+        assert_eq!(
+            pts.features[0].get(&pts.schema, "a").unwrap(),
+            &FieldValue::Text("2".into())
         );
     }
 

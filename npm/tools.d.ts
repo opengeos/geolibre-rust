@@ -24,6 +24,8 @@ export interface ExtractCogSubsetOptions {
   bbox: [number, number, number, number];
   /** EPSG code of bbox coordinates. */
   bboxCrs: number;
+  /** Bands to write, as 1-based numbers in output order. Defaults to all bands. */
+  bands?: number[];
   /** COG overview level to read. Level 0 is full resolution. */
   level?: number;
   /** Target output pixel size in outputCrs units when outputCrs is set; otherwise bboxCrs units. */

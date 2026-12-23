@@ -560,7 +560,9 @@ function parseOptionalInteger(raw, name) {
 }
 
 function parseOptionalBands(raw) {
-  if (raw == null || raw === true || String(raw).trim() === "") return undefined;
+  // A blank value means every band, as for the other optional flags. A bare
+  // `--bands` (true) falls through to the error rather than writing them all.
+  if (raw == null || String(raw).trim() === "") return undefined;
   return String(raw).split(",").map((part) => {
     const band = part.trim() === "" ? NaN : Number(part);
     if (!Number.isInteger(band) || band <= 0) {
@@ -1577,7 +1579,7 @@ export async function extractCogSubset(source, opts) {
   if (!Number.isInteger(bboxCrs) || bboxCrs <= 0) {
     throw new Error("opts.bboxCrs must be a positive EPSG code");
   }
-  if (bands != null && (!Array.isArray(bands) || !bands.length || bands.some((b) => !Number.isInteger(b) || b <= 0))) {
+  if (bands != null && (!Array.isArray(bands) || !bands.length || Array.from(bands).some((b) => !Number.isInteger(b) || b <= 0))) {
     throw new Error("opts.bands must be a non-empty array of 1-based band numbers");
   }
   if (level != null && (!Number.isInteger(level) || level < 0)) {

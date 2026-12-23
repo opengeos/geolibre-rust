@@ -370,8 +370,6 @@ test("intercepted tools return { exitCode: 1 } consistently on flag validation e
   const cases = [
     ["extract_cog_subset", ["--bbox=invalid"]],
     ["extract_cog_subset", ["--bbox=0,0,1,1", "--output_crs=abc"]],
-    ["extract_cog_subset", ["--bbox=0,0,1,1", "--bands=0"]],
-    ["extract_cog_subset", ["--bbox=0,0,1,1", "--bands=1,,2"]],
     ["extract_wms_subset", ["--bbox=invalid"]],
     ["extract_wms_subset", ["--bbox=0,0,1,1", "--width=0"]],
     ["extract_xyz_tile_subset", ["--bbox=invalid"]],
@@ -705,8 +703,19 @@ test("extractCogSubset writes only the requested bands, in order", async () => {
   assert.equal(tool.exitCode, 0);
   assert.equal(written()[0], 2);
 
+  for (const flag of ["--bands=0", "--bands=1,,2", "--bands=1.5", "--bands=x", "--bands"]) {
+    const res = await runTool("extract_cog_subset", {
+      args: ["--input=/work/a.tif", "--bbox=0,0,2,2", "--bbox_crs=4326", flag],
+      input: { "a.tif": source },
+    });
+    assert.equal(res.exitCode, 1, flag);
+    assert.match(res.stdout.join("\n"), /--bands must be 1-based/, flag);
+    assert.deepEqual(res.files, {}, flag);
+  }
+
   await assert.rejects(() => extractCogSubset(source, { ...opts, bands: [4] }), /band 4 out of range: the COG has 3/);
   await assert.rejects(() => extractCogSubset(source, { ...opts, bands: [] }), /opts\.bands/);
+  await assert.rejects(() => extractCogSubset(source, { ...opts, bands: Array(1) }), /opts\.bands/);
   await assert.rejects(() => extractCogSubset(source, { ...opts, bands: "2" }), /opts\.bands/);
 });
 

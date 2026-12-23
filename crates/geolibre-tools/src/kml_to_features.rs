@@ -112,15 +112,20 @@ impl Tool for KmlToFeaturesTool {
             ));
         }
 
-        // Build one layer per OGC geometry class the KML produced.
-        let mut points = new_layer("kml_points", GeometryType::Point, &fields);
-        let mut lines = new_layer("kml_lines", GeometryType::LineString, &fields);
-        let mut polygons = new_layer("kml_polygons", GeometryType::Polygon, &fields);
+        let columns = column_names(&fields);
 
-        let field_set: std::collections::HashSet<&str> =
-            fields.iter().map(String::as_str).collect();
+        // Build one layer per OGC geometry class the KML produced.
+        let mut points = new_layer("kml_points", GeometryType::Point, &columns);
+        let mut lines = new_layer("kml_lines", GeometryType::LineString, &columns);
+        let mut polygons = new_layer("kml_polygons", GeometryType::Polygon, &columns);
+
+        let column_of: std::collections::HashMap<&str, &str> = fields
+            .iter()
+            .map(String::as_str)
+            .zip(columns.iter().map(String::as_str))
+            .collect();
         for pm in &placemarks {
-            let attrs = placemark_attrs(pm, &field_set);
+            let attrs = placemark_attrs(pm, &column_of);
             for geom in &pm.geoms {
                 let layer = match geom.geom_type() {
                     GeometryType::Point => &mut points,
@@ -202,11 +207,40 @@ fn extended_field_names(placemarks: &[Placemark]) -> (Vec<String>, usize) {
     (fields, skipped)
 }
 
-/// One placemark's attribute values. Its `<name>`/`<description>` elements win;
+/// The output column for each `<ExtendedData>` attribute name. SQL-backed formats
+/// compare column names without case, so a name that matches an earlier column
+/// (`Name` after `name`) or GeoPackage's `geom` column gets a `_2`, `_3`, ...
+/// suffix; written as is, it makes a GeoPackage that can't be opened.
+fn column_names(fields: &[String]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = ["name", "description", "geom"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    // Names that need no suffix keep it that way, whatever order they come in.
+    let keeps: Vec<bool> = fields
+        .iter()
+        .map(|f| used.insert(f.to_ascii_lowercase()))
+        .collect();
+    fields
+        .iter()
+        .zip(keeps)
+        .map(|(field, keep)| {
+            if keep {
+                return field.clone();
+            }
+            (2..)
+                .map(|n| format!("{field}_{n}"))
+                .find(|c| used.insert(c.to_ascii_lowercase()))
+                .expect("an unused suffix exists")
+        })
+        .collect()
+}
+
+/// One placemark's attribute values, keyed by output column. Its `<name>`/`<description>` elements win;
 /// an ExtendedData `name`/`description` is used only when the element is empty.
 fn placemark_attrs<'a>(
     pm: &'a Placemark,
-    fields: &std::collections::HashSet<&str>,
+    column_of: &std::collections::HashMap<&str, &'a str>,
 ) -> Vec<(&'a str, FieldValue)> {
     let mut name = pm.name.as_str();
     let mut description = pm.description.as_str();
@@ -216,10 +250,11 @@ fn placemark_attrs<'a>(
             "name" if pm.name.is_empty() => name = value,
             "description" if pm.description.is_empty() => description = value,
             "name" | "description" => {}
-            k if fields.contains(k) => {
-                attrs.push((k, FieldValue::Text(value.clone())));
+            k => {
+                if let Some(column) = column_of.get(k) {
+                    attrs.push((*column, FieldValue::Text(value.clone())));
+                }
             }
-            _ => {}
         }
     }
     attrs.push(("name", FieldValue::Text(name.to_string())));
@@ -703,6 +738,41 @@ mod tests {
         assert_eq!(fields.len(), MAX_EXTENDED_FIELDS);
         assert_eq!(skipped, 6);
         assert_eq!(fields[0], "empty");
+    }
+
+    #[test]
+    fn attribute_names_that_differ_only_in_case_get_separate_columns() {
+        let kml = r#"<kml><Document><Placemark><name>P</name><ExtendedData>
+            <Data name="Name"><value>Alpha</value></Data>
+            <Data name="POP"><value>1</value></Data>
+            <Data name="pop"><value>2</value></Data>
+            <Data name="pop_2"><value>3</value></Data>
+            <Data name="geom"><value>g</value></Data>
+            </ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+            </Document></kml>"#;
+        let path = write_tmp("case.kml", kml);
+        let out = run(json!({ "input": path.to_str().unwrap() }));
+        let pts = load(out.outputs["points_output"].as_str().unwrap());
+        let got: Vec<(&str, &FieldValue)> = pts
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.name.as_str())
+            .zip(&pts.features[0].attributes)
+            .collect();
+        let text = |s: &str| FieldValue::Text(s.into());
+        assert_eq!(
+            got,
+            [
+                ("name", &text("P")),
+                ("description", &text("")),
+                ("Name_2", &text("Alpha")),
+                ("POP", &text("1")),
+                ("pop_3", &text("2")),
+                ("pop_2", &text("3")),
+                ("geom_2", &text("g")),
+            ]
+        );
     }
 
     #[test]

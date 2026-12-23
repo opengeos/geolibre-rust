@@ -129,7 +129,7 @@ const mockWasmSource = `
         height: 4,
         tile_width: 4,
         tile_height: 4,
-        bands: 1,
+        bands: getMock().cogStreamBands,
         sample_format: "uint",
         bits_per_sample: 8,
       }]);
@@ -139,7 +139,10 @@ const mockWasmSource = `
     tiles_for_window() { return JSON.stringify([{ col: 0, row: 0, offset: 0, length: 16 }]); }
     decode_tile_f64() {
       if (getMock().cogStreamDecodeError) throw getMock().cogStreamDecodeError;
-      return new Float64Array(16).fill(42);
+      const bands = getMock().cogStreamBands;
+      // One band keeps the constant fill; more hold band * 10 + pixel index.
+      if (bands === 1) return new Float64Array(16).fill(42);
+      return Float64Array.from({ length: 16 * bands }, (_, i) => ((i % bands) + 1) * 10 + Math.floor(i / bands));
     }
     points_to_dataset_crs(_crs, coords) { return Float64Array.from(coords); }
     free() { this.freed = true; }
@@ -235,6 +238,7 @@ function resetMocks() {
     geoTiffReadError: null,
     cogStreamError: null,
     cogStreamDecodeError: null,
+    cogStreamBands: 1,
   };
   globalThis.fetch = origFetch;
   WebAssembly.compile = origWasmCompile;
@@ -366,6 +370,8 @@ test("intercepted tools return { exitCode: 1 } consistently on flag validation e
   const cases = [
     ["extract_cog_subset", ["--bbox=invalid"]],
     ["extract_cog_subset", ["--bbox=0,0,1,1", "--output_crs=abc"]],
+    ["extract_cog_subset", ["--bbox=0,0,1,1", "--bands=0"]],
+    ["extract_cog_subset", ["--bbox=0,0,1,1", "--bands=1,,2"]],
     ["extract_wms_subset", ["--bbox=invalid"]],
     ["extract_wms_subset", ["--bbox=0,0,1,1", "--width=0"]],
     ["extract_xyz_tile_subset", ["--bbox=invalid"]],
@@ -669,6 +675,39 @@ test("CogStream, GeoTiffReader, and CogBuilder are freed on both success and err
     /decode failed/,
   );
   assert.equal(globalThis.__geolibreToolsMock.cogStreams.at(-1).freed, true);
+});
+
+test("extractCogSubset writes only the requested bands, in order", async () => {
+  const { extractCogSubset, runTool } = await loadFreshTools();
+  const mock = globalThis.__geolibreToolsMock;
+  mock.cogStreamBands = 3;
+  const source = new Uint8Array(64);
+  // Pixels 8, 9, 12 and 13 of the 4x4 tile: the lower left 2x2 corner.
+  const opts = { bbox: [0, 0, 2, 2], bboxCrs: 4326 };
+  const written = () => [mock.cogBuilders.at(-1).bands, Array.from(mock.cogBuilders.at(-1).writtenData)];
+
+  await extractCogSubset(source, { ...opts, bands: [2] });
+  assert.deepEqual(written(), [1, [28, 29, 32, 33]]);
+
+  await extractCogSubset(source, { ...opts, bands: [3, 1] });
+  assert.deepEqual(written(), [2, [38, 18, 39, 19, 42, 22, 43, 23]]);
+
+  await extractCogSubset(source, { ...opts, bands: [2], outputCrs: 3857 });
+  assert.deepEqual(written(), [1, [28, 29, 32, 33]]);
+
+  await extractCogSubset(source, opts);
+  assert.equal(written()[0], 3);
+
+  const tool = await runTool("extract_cog_subset", {
+    args: ["--input=/work/a.tif", "--bbox=0,0,2,2", "--bbox_crs=4326", "--bands=3, 1"],
+    input: { "a.tif": source },
+  });
+  assert.equal(tool.exitCode, 0);
+  assert.equal(written()[0], 2);
+
+  await assert.rejects(() => extractCogSubset(source, { ...opts, bands: [4] }), /band 4 out of range: the COG has 3/);
+  await assert.rejects(() => extractCogSubset(source, { ...opts, bands: [] }), /opts\.bands/);
+  await assert.rejects(() => extractCogSubset(source, { ...opts, bands: "2" }), /opts\.bands/);
 });
 
 // 8. listTools() and listManifests() check exitCode !== 0

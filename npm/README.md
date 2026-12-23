@@ -137,6 +137,8 @@ const { files } = await runTool("extract_cog_subset", {
 const subsetCog = files["subset.tif"];
 ```
 
+Add `--bands=4,3,2` (1-based, in output order) to write only some of the bands.
+
 WMS subsets can be requested from a GetMap endpoint that supports GeoTIFF
 responses:
 

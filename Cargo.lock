@@ -1313,14 +1313,14 @@ checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
 
 [[package]]
 name = "h3o"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e09e90732a210d62fb37ce0452cac2b999aeff4ebd1998b53cf45290175b39b5"
+checksum = "c886d80afb9ff9dd0cf89444a8121a536a8407c2f3125a4f29d54784d0acc376"
 dependencies = [
  "ahash",
  "either",
  "float_eq",
- "geo 0.33.1",
+ "geo 0.34.0",
  "geo-traits",
  "h3o-bit",
  "libm",

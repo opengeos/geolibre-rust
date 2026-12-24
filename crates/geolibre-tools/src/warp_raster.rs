@@ -12,6 +12,9 @@
 //! least squares. Each output cell's world coordinate is mapped back to a source
 //! pixel and sampled (`nearest` or `bilinear`). Per-GCP residuals and the total
 //! RMS error (world units) are reported.
+//!
+//! Pixel coordinates count from the top-left corner of the image, so the centre
+//! of the first pixel is `(0.5,0.5)` and the image spans `(0,0)`-`(cols,rows)`.
 
 use std::collections::BTreeMap;
 
@@ -42,7 +45,7 @@ impl Tool for WarpRasterTool {
                 },
                 ToolParamSpec {
                     name: "gcps",
-                    description: "Ground control points as 'col,row,x,y' quads separated by ';' (>= 3 for order 1, 6 for order 2, 10 for order 3).",
+                    description: "Ground control points as 'col,row,x,y' quads separated by ';' (>= 3 for order 1, 6 for order 2, 10 for order 3). 'col' and 'row' count from the top-left corner of the image, so the centre of the first pixel is 0.5,0.5.",
                     required: true,
                 },
                 ToolParamSpec {
@@ -135,8 +138,8 @@ impl Tool for WarpRasterTool {
         let mut sse = 0.0;
         let mut residuals = Vec::with_capacity(prm.gcps.len());
         for g in &prm.gcps {
-            let px = eval(&fwd_x, g.col, g.row, order);
-            let py = eval(&fwd_y, g.col, g.row, order);
+            let px = fwd_x.eval(g.col, g.row);
+            let py = fwd_y.eval(g.col, g.row);
             let r = (px - g.x).hypot(py - g.y);
             residuals.push(r);
             sse += r * r;
@@ -154,16 +157,20 @@ impl Tool for WarpRasterTool {
             f64::NEG_INFINITY,
         );
         for (c, r) in corners {
-            let x = eval(&fwd_x, c, r, order);
-            let y = eval(&fwd_y, c, r, order);
+            let x = fwd_x.eval(c, r);
+            let y = fwd_y.eval(c, r);
             xmin = xmin.min(x);
             xmax = xmax.max(x);
             ymin = ymin.min(y);
             ymax = ymax.max(y);
         }
         let cell = prm.cell_size.unwrap_or(((xmax - xmin) / w).abs().max(1e-9));
-        let out_cols = (((xmax - xmin) / cell).ceil() as usize).max(1);
-        let out_rows = (((ymax - ymin) / cell).ceil() as usize).max(1);
+        // The tolerance keeps rounding noise in the fit from adding a cell.
+        let cells = |span: f64| ((span / cell - 1e-6).ceil() as usize).max(1);
+        let out_cols = cells(xmax - xmin);
+        let out_rows = cells(ymax - ymin);
+        // Keep the top-left corner and let the last row reach past the extent.
+        ymin = ymax - out_rows as f64 * cell;
 
         ctx.progress.info(&format!(
             "warp order {} -> {}x{} grid, RMS {:.4}",
@@ -203,8 +210,8 @@ impl Tool for WarpRasterTool {
                 let wx = xmin + (oc as f64 + 0.5) * cell;
                 let wy = ymax - (or as f64 + 0.5) * cell;
                 // Inverse map to source pixel.
-                let sc = eval(&inv_c, wx, wy, order);
-                let sr = eval(&inv_r, wx, wy, order);
+                let sc = inv_c.eval(wx, wy);
+                let sr = inv_r.eval(wx, wy);
                 let v = sample(
                     &raster,
                     prm.band,
@@ -232,7 +239,7 @@ impl Tool for WarpRasterTool {
     }
 }
 
-/// Samples the source raster at fractional pixel `(col,row)`.
+/// Samples the source raster at `(col,row)`, counted from its top-left corner.
 #[allow(clippy::too_many_arguments)]
 fn sample(
     raster: &Raster,
@@ -245,10 +252,11 @@ fn sample(
     nodata: f64,
 ) -> f64 {
     if bilinear {
-        let c0 = c.floor();
-        let r0 = r.floor();
-        let fc = c - c0;
-        let fr = r - r0;
+        // Values belong to pixel centres, half a pixel in from the corner.
+        let c0 = (c - 0.5).floor();
+        let r0 = (r - 0.5).floor();
+        let fc = c - 0.5 - c0;
+        let fr = r - 0.5 - r0;
         let (c0, r0) = (c0 as isize, r0 as isize);
         let g = |rr: isize, cc: isize| -> Option<f64> {
             if rr < 0 || cc < 0 || rr >= rows || cc >= cols {
@@ -279,8 +287,8 @@ fn nearest(
     rows: isize,
     nodata: f64,
 ) -> f64 {
-    let cc = c.round() as isize;
-    let rr = r.round() as isize;
+    let cc = c.floor() as isize;
+    let rr = r.floor() as isize;
     if rr < 0 || cc < 0 || rr >= rows || cc >= cols {
         nodata
     } else {
@@ -290,21 +298,66 @@ fn nearest(
 
 // ── Polynomial least squares ────────────────────────────────────────────────
 
+/// A polynomial in inputs shifted and scaled to `[-1, 1]`. With powers of raw
+/// projected coordinates the normal equations are so badly conditioned that an
+/// order 2 fit can be most of a pixel off.
+struct Poly {
+    coeffs: Vec<f64>,
+    terms: Vec<(u32, u32)>,
+    x: Scale,
+    y: Scale,
+}
+
+impl Poly {
+    fn eval(&self, x: f64, y: f64) -> f64 {
+        design(self.x.apply(x), self.y.apply(y), &self.terms)
+            .iter()
+            .zip(&self.coeffs)
+            .map(|(d, c)| d * c)
+            .sum()
+    }
+}
+
+struct Scale {
+    centre: f64,
+    half: f64,
+}
+
+impl Scale {
+    fn new(values: impl Iterator<Item = f64>) -> Self {
+        let (lo, hi) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
+        let half = (hi - lo) / 2.0;
+        Scale {
+            centre: (lo + hi) / 2.0,
+            // Equal values make the fit singular, which `solve` reports.
+            half: if half > 0.0 { half } else { 1.0 },
+        }
+    }
+
+    fn apply(&self, v: f64) -> f64 {
+        (v - self.centre) / self.half
+    }
+}
+
 /// Fits `out = P(inx, iny)` of the given order via normal equations. `select`
 /// pulls (inx, iny, out) from each GCP.
 fn fit(
     gcps: &[Gcp],
     order: Order,
     select: impl Fn(&Gcp) -> (f64, f64, f64),
-) -> Result<Vec<f64>, ToolError> {
+) -> Result<Poly, ToolError> {
     let terms = order.terms();
+    let x = Scale::new(gcps.iter().map(|g| select(g).0));
+    let y = Scale::new(gcps.iter().map(|g| select(g).1));
     let m = terms.len();
     // Normal matrix (m x m) and rhs (m).
     let mut ata = vec![vec![0.0f64; m]; m];
     let mut atb = vec![0.0f64; m];
     for g in gcps {
         let (ix, iy, out) = select(g);
-        let d = design(ix, iy, &terms);
+        let d = design(x.apply(ix), y.apply(iy), &terms);
         for i in 0..m {
             atb[i] += d[i] * out;
             for j in 0..m {
@@ -312,8 +365,14 @@ fn fit(
             }
         }
     }
-    solve(&mut ata, &mut atb).ok_or_else(|| {
+    let coeffs = solve(&mut ata, &mut atb).ok_or_else(|| {
         ToolError::Execution("GCP configuration is degenerate (singular fit)".into())
+    })?;
+    Ok(Poly {
+        coeffs,
+        terms,
+        x,
+        y,
     })
 }
 
@@ -322,15 +381,6 @@ fn design(x: f64, y: f64, terms: &[(u32, u32)]) -> Vec<f64> {
         .iter()
         .map(|&(px, py)| x.powi(px as i32) * y.powi(py as i32))
         .collect()
-}
-
-fn eval(coeffs: &[f64], x: f64, y: f64, order: Order) -> f64 {
-    let terms = order.terms();
-    design(x, y, &terms)
-        .iter()
-        .zip(coeffs)
-        .map(|(d, c)| d * c)
-        .sum()
 }
 
 /// Gaussian elimination with partial pivoting; solves `a x = b` in place.
@@ -616,6 +666,81 @@ mod tests {
             hi >= 70.0,
             "max warped value should be near the source max, got {hi}"
         );
+    }
+
+    fn run(args: Value) -> (Raster, ToolRunResult) {
+        let args: ToolArgs = serde_json::from_value(args).unwrap();
+        let out = WarpRasterTool.run(&args, &ctx()).unwrap();
+        let r = load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
+        (r, out)
+    }
+
+    /// GCPs that place the image north-up at its own size, given in pixel
+    /// corners, must return the image itself.
+    #[test]
+    fn identity_warp_returns_the_input() {
+        let input = ramp_raster(8, 8);
+        for resampling in ["nearest", "bilinear"] {
+            let (r, _) = run(json!({
+                "input": input, "gcps": "0,0,0,8; 8,0,8,8; 0,8,0,0; 8,8,8,0",
+                "resampling": resampling,
+            }));
+            assert_eq!((r.cols, r.rows), (8, 8));
+            for row in 0..8 {
+                for col in 0..8 {
+                    let v = r.get(0, row, col);
+                    let expected = col as f64 + 10.0 * row as f64;
+                    assert!(
+                        (v - expected).abs() < 1e-4,
+                        "{resampling}: cell ({row},{col}) is {v}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// When the height is not a whole number of cells, the values must sit
+    /// where the output raster says they are.
+    #[test]
+    fn partial_last_row_does_not_shift_the_output() {
+        let input = ramp_raster(8, 8);
+        let (r, _) = run(json!({
+            "input": input, "gcps": "0,0,0,8; 8,0,8,8; 0,8,0,0; 8,8,8,0",
+            "resampling": "bilinear", "cell_size": 3.0,
+        }));
+        assert_eq!((r.cols, r.rows), (3, 3));
+        // Centre of the middle cell by the raster's own georeferencing.
+        let x = r.x_min + 1.5 * r.cell_size_x;
+        let y = r.y_min + 1.5 * r.cell_size_y;
+        // The source pixel centres are at x = col + 0.5, y = 7.5 - row.
+        let expected = (x - 0.5) + 10.0 * (7.5 - y);
+        let v = r.get(0, 1, 1);
+        assert!((v - expected).abs() < 1e-3, "got {v}, expected {expected}");
+    }
+
+    /// The world-to-pixel fit must hold for UTM coordinates of a 1000 px scan.
+    #[test]
+    fn higher_orders_fit_projected_coordinates() {
+        let mut gcps = Vec::new();
+        for i in 0..5 {
+            for j in 0..5 {
+                let (col, row) = (i as f64 * 250.0, j as f64 * 250.0);
+                gcps.push(Gcp {
+                    col,
+                    row,
+                    x: 512_345.67 + col * 2.5,
+                    y: 4_512_345.67 - row * 2.5,
+                });
+            }
+        }
+        for order in [Order::Poly1, Order::Poly2, Order::Poly3] {
+            let col = fit(&gcps, order, |g| (g.x, g.y, g.col)).unwrap();
+            let row = fit(&gcps, order, |g| (g.x, g.y, g.row)).unwrap();
+            for g in &gcps {
+                let off = (col.eval(g.x, g.y) - g.col).hypot(row.eval(g.x, g.y) - g.row);
+                assert!(off < 1e-6, "order {}: {off} px off", order.degree());
+            }
+        }
     }
 
     #[test]

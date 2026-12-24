@@ -146,17 +146,19 @@ impl Tool for WarpRasterTool {
         }
         let rms = (sse / prm.gcps.len() as f64).sqrt();
 
-        // Output extent from the forward-transformed image corners.
+        // Output extent from the forward-transformed image edges: with order 2
+        // or 3 an edge can bow outward between its corners.
         let w = raster.cols as f64;
         let h = raster.rows as f64;
-        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
+        let across = (0..=raster.cols).flat_map(|c| [(c as f64, 0.0), (c as f64, h)]);
+        let down = (0..=raster.rows).flat_map(|r| [(0.0, r as f64), (w, r as f64)]);
         let (mut xmin, mut ymin, mut xmax, mut ymax) = (
             f64::INFINITY,
             f64::INFINITY,
             f64::NEG_INFINITY,
             f64::NEG_INFINITY,
         );
-        for (c, r) in corners {
+        for (c, r) in across.chain(down) {
             let x = fwd_x.eval(c, r);
             let y = fwd_y.eval(c, r);
             xmin = xmin.min(x);
@@ -716,6 +718,30 @@ mod tests {
         let expected = (x - 0.5) + 10.0 * (7.5 - y);
         let v = r.get(0, 1, 1);
         assert!((v - expected).abs() < 1e-3, "got {v}, expected {expected}");
+    }
+
+    /// With order 2 the top edge can bow outward between the corners.
+    #[test]
+    fn extent_covers_a_curved_edge() {
+        let input = ramp_raster(8, 8);
+        let mut gcps = Vec::new();
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let (c, r) = (i as f64 * 2.0, j as f64 * 2.0);
+                gcps.push(format!("{c},{r},{c},{}", 8.0 - r + 0.1 * c * (8.0 - c)));
+            }
+        }
+        let (r, _) = run(json!({
+            "input": input, "gcps": gcps.join(";"), "transform": "poly2",
+        }));
+        // The middle of the top edge is at y = 8 + 0.1 * 4 * 4.
+        let top = r.y_min + r.rows as f64 * r.cell_size_y;
+        assert!((top - 9.6).abs() < 1e-6, "top is {top}");
+        let values: Vec<f64> = (0..r.rows as isize)
+            .flat_map(|row| (0..r.cols as isize).map(move |col| (row, col)))
+            .map(|(row, col)| r.get(0, row, col))
+            .collect();
+        assert!(values.contains(&3.0) && values.contains(&4.0));
     }
 
     /// The world-to-pixel fit must hold for UTM coordinates of a 1000 px scan.

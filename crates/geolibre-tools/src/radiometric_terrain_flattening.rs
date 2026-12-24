@@ -69,7 +69,7 @@ use wbcore::{
 };
 use wbraster::{DataType, Raster};
 
-use crate::args_common::{band_index, choice_or, f64_or, opt_f64, req_str};
+use crate::args_common::{choice_or, f64_or, opt_f64, req_str, validated_band};
 use crate::common::{
     load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
 };
@@ -173,12 +173,12 @@ impl Tool for RadiometricTerrainFlatteningTool {
         let input_path = req_str(args, "input")?.to_string();
         let dem_path = req_str(args, "dem")?.to_string();
         let prm = parse_params(args)?;
-        let band = band_index(args, "band")?;
         let output = parse_optional_output(args, "output")?;
         let out_area = parse_optional_output(args, "output_scattering_area")?;
         let out_mask = parse_optional_output(args, "output_geometry_mask")?;
 
         let raster = load_input_raster(&input_path)?;
+        let band = validated_band(args, "band", &raster)?;
         let dem = load_input_raster(&dem_path)?;
         check_alignment_refs(&[&raster, &dem])?;
         let (rows, cols) = (raster.rows, raster.cols);

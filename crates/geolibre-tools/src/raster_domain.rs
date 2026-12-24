@@ -36,7 +36,9 @@ use wbcore::{
 };
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
-use crate::args_common::{band_index, bool_or, choice_or, opt_f64, opt_positive_f64, req_str};
+use crate::args_common::{
+    band_index, bool_or, choice_or, opt_f64, opt_positive_f64, req_str, validated_band,
+};
 use crate::common::{load_input_raster, parse_optional_output};
 use crate::geojson_geom::geometry_from_json;
 use crate::polygonize::{polygonize_to_geojson, PolygonizeParams};
@@ -120,6 +122,9 @@ impl Tool for RasterDomainTool {
         let output = parse_optional_output(args, "output")?;
 
         let raster = load_input_raster(&input_path)?;
+        if !prm.all_bands {
+            validated_band(args, "band", &raster)?;
+        }
         let (rows, cols) = (raster.rows, raster.cols);
 
         let valid = |r: usize, c: usize, b: isize| -> bool {

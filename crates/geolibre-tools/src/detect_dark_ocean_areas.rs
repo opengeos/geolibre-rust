@@ -42,7 +42,9 @@ use wbcore::{
 use wbraster::DataType;
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer};
 
-use crate::args_common::{band_index, choice_or, f64_or, opt_f64, opt_positive_f64, req_str, usize_or};
+use crate::args_common::{
+    choice_or, f64_or, opt_f64, opt_positive_f64, req_str, usize_or, validated_band,
+};
 use crate::common::{
     load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
 };
@@ -136,11 +138,11 @@ impl Tool for DetectDarkOceanAreasTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = req_str(args, "input")?.to_string();
         let prm = parse_params(args)?;
-        let band = band_index(args, "band")?;
         let output = parse_optional_output(args, "output")?;
         let out_raster = parse_optional_output(args, "output_raster")?;
 
         let raster = load_input_raster(&input_path)?;
+        let band = validated_band(args, "band", &raster)?;
         let (rows, cols) = (raster.rows, raster.cols);
 
         let mut db = vec![f64::NAN; rows * cols];

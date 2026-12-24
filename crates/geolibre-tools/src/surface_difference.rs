@@ -42,7 +42,7 @@ use wbcore::{
 use wbraster::DataType;
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer};
 
-use crate::args_common::{band_index, f64_or, opt_f64, req_str};
+use crate::args_common::{band_index, f64_or, opt_f64, req_str, validated_band};
 use crate::common::{
     load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
 };
@@ -124,18 +124,19 @@ impl Tool for SurfaceDifferenceTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = req_str(args, "input")?.to_string();
         let prm = parse_params(args)?;
-        let band = band_index(args, "band")?;
         let ref_band = band_index(args, "reference_band")?;
         let output = parse_optional_output(args, "output")?;
         let out_raster = parse_optional_output(args, "output_raster")?;
 
         let surface = load_input_raster(&input_path)?;
+        let band = validated_band(args, "band", &surface)?;
         let (rows, cols) = (surface.rows, surface.cols);
 
         // Reference: a raster or a flat datum.
         let (reference, ref_label) = match reference_path(args)? {
             Some(p) => {
                 let r = load_input_raster(p)?;
+                validated_band(args, "reference_band", &r)?;
                 check_alignment_refs(&[&surface, &r])?;
                 (Some(r), "raster".to_string())
             }

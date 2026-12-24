@@ -12,6 +12,7 @@
 
 use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
+use wbraster::Raster;
 
 /// Optional boolean. Accepts JSON `true`/`false`, numbers (non-zero = true),
 /// and the strings `true`/`1`/`yes` and `false`/`0`/`no` (case-insensitive).
@@ -141,5 +142,174 @@ pub(crate) fn band_index(args: &ToolArgs, key: &str) -> Result<isize, ToolError>
             "'{key}' is 1-based; use 1 for the first band"
         ))),
         Some(b) => Ok(b as isize - 1),
+    }
+}
+
+/// [`band_index`], also checked against the bands `raster` has. `Raster::get`
+/// returns no-data for a band that does not exist, so without this check a
+/// wrong band number looks like an empty raster.
+pub(crate) fn validated_band(
+    args: &ToolArgs,
+    key: &str,
+    raster: &Raster,
+) -> Result<isize, ToolError> {
+    let band = band_index(args, key)?;
+    if band as usize >= raster.bands {
+        return Err(ToolError::Validation(format!(
+            "'{key}' {} is out of range; the raster has {} band(s)",
+            band + 1,
+            raster.bands
+        )));
+    }
+    Ok(band)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wbcore::{AllowAllCapabilities, ProgressSink, Tool, ToolContext};
+    use wbraster::{memory_store, CrsInfo, DataType, RasterConfig};
+    use wbvector::{Coord, Geometry, GeometryType, Layer};
+
+    struct NullProgress;
+    impl ProgressSink for NullProgress {}
+
+    /// A 6x6 raster of ones with 2 bands.
+    fn two_bands() -> Raster {
+        let mut r = Raster::new(RasterConfig {
+            cols: 6,
+            rows: 6,
+            bands: 2,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: CrsInfo::default(),
+            metadata: Vec::new(),
+        });
+        for b in 0..2 {
+            for i in 0..36 {
+                r.set(b, i / 6, i % 6, 1.0).unwrap();
+            }
+        }
+        r
+    }
+
+    fn layer(kind: GeometryType, geom: Geometry) -> String {
+        let mut l = Layer::new("l");
+        l.geom_type = Some(kind);
+        l.add_feature(Some(geom), &[]).unwrap();
+        let id = wbvector::memory_store::put_vector(l);
+        wbvector::memory_store::make_vector_memory_path(&id)
+    }
+
+    #[test]
+    fn validated_band_checks_the_band_count() {
+        let r = two_bands();
+        let band = |v: Value| {
+            let args: ToolArgs = serde_json::from_value(json!({ "band": v })).unwrap();
+            validated_band(&args, "band", &r)
+        };
+        assert_eq!(band(Value::Null).unwrap(), 0);
+        assert_eq!(band(json!(2)).unwrap(), 1);
+        assert!(band(json!(0)).is_err());
+        let err = band(json!(3)).unwrap_err().to_string();
+        assert!(err.contains("2 band(s)"), "{err}");
+    }
+
+    /// `Raster::get` returns no-data for a missing band, so a tool that does
+    /// not check the band reports an empty result instead of the mistake.
+    #[test]
+    fn tools_reject_a_band_the_raster_does_not_have() {
+        let id = memory_store::put_raster(two_bands());
+        let r = memory_store::make_raster_memory_path(&id);
+        let point = layer(GeometryType::Point, Geometry::point(3.0, 3.0));
+        let cs = [(1.0, 1.0), (5.0, 1.0), (5.0, 5.0), (1.0, 5.0)];
+        let cs: Vec<Coord> = cs.iter().map(|(x, y)| Coord::xy(*x, *y)).collect();
+        let line = layer(
+            GeometryType::LineString,
+            Geometry::LineString(cs[..2].to_vec()),
+        );
+        let polygon = layer(GeometryType::Polygon, Geometry::polygon(cs, vec![]));
+
+        let cases: Vec<(Box<dyn Tool>, Value)> = vec![
+            (
+                Box::new(crate::contour_list::ContourListTool),
+                json!({ "input": r, "contour_values": "1", "band": 3 }),
+            ),
+            (
+                Box::new(crate::detect_bright_ocean_objects::DetectBrightOceanObjectsTool),
+                json!({ "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::detect_dark_ocean_areas::DetectDarkOceanAreasTool),
+                json!({ "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::extract_water_sar::ExtractWaterSarTool),
+                json!({ "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::extrude_between::ExtrudeBetweenTool),
+                json!({ "input": polygon, "surface_upper": r, "surface_lower": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::fence_diagram::FenceDiagramTool),
+                json!({ "input": line, "surfaces": r, "floor_height": 0, "band": 3 }),
+            ),
+            (
+                Box::new(crate::intersect_3d_line_with_surface::Intersect3dLineWithSurfaceTool),
+                json!({ "input": line, "surface": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::observer_points::ObserverPointsTool),
+                json!({ "input": r, "observers": point, "band": 3 }),
+            ),
+            (
+                Box::new(crate::radiometric_terrain_flattening::RadiometricTerrainFlatteningTool),
+                json!({ "input": r, "dem": r, "incidence_angle": 35, "band": 3 }),
+            ),
+            (
+                Box::new(crate::raster_domain::RasterDomainTool),
+                json!({ "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::raster_to_weighted_points::RasterToWeightedPointsTool),
+                json!({ "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::remove_thermal_noise::RemoveThermalNoiseTool),
+                json!({ "input": r, "noise_constant": 0.1, "band": 3 }),
+            ),
+            (
+                Box::new(crate::surface_difference::SurfaceDifferenceTool),
+                json!({ "input": r, "reference": "0", "band": 3 }),
+            ),
+            (
+                Box::new(crate::surface_difference::SurfaceDifferenceTool),
+                json!({ "input": r, "reference": r, "reference_band": 3 }),
+            ),
+            (
+                Box::new(crate::validate_flow_direction::ValidateFlowDirectionTool),
+                json!({ "input": r, "band": 3 }),
+            ),
+        ];
+        let ctx = ToolContext {
+            progress: &NullProgress,
+            capabilities: &AllowAllCapabilities,
+        };
+        let mut unchecked = Vec::new();
+        for (tool, args) in cases {
+            let args: ToolArgs = serde_json::from_value(args).unwrap();
+            let result = tool.run(&args, &ctx).map(|_| "no error".to_string());
+            let message = result.unwrap_or_else(|e| e.to_string());
+            if !message.contains("3 is out of range; the raster has 2 band(s)") {
+                unchecked.push(format!("{}: {message}", tool.metadata().id));
+            }
+        }
+        assert!(unchecked.is_empty(), "{unchecked:#?}");
     }
 }

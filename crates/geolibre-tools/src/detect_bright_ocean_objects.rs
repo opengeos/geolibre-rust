@@ -52,7 +52,7 @@ use wbcore::{
 use wbraster::Raster;
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
-use crate::args_common::{band_index, choice_or, f64_or, opt_f64, req_str, usize_or};
+use crate::args_common::{choice_or, f64_or, opt_f64, req_str, usize_or, validated_band};
 use crate::common::{load_input_raster, parse_optional_output};
 use crate::sar_common::{
     connected_regions, power_to_db, rasterize_mask, regions_to_geometries, MaskSide, Region,
@@ -159,10 +159,10 @@ impl Tool for DetectBrightOceanObjectsTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = req_str(args, "input")?.to_string();
         let prm = parse_params(args)?;
-        let band = band_index(args, "band")?;
         let output = parse_optional_output(args, "output")?;
 
         let raster = load_input_raster(&input_path)?;
+        let band = validated_band(args, "band", &raster)?;
         let (rows, cols) = (raster.rows, raster.cols);
 
         // Linear power, NaN where invalid.

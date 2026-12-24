@@ -141,7 +141,7 @@ pub(crate) fn band_index(args: &ToolArgs, key: &str) -> Result<isize, ToolError>
         Some(0) => Err(ToolError::Validation(format!(
             "'{key}' is 1-based; use 1 for the first band"
         ))),
-        Some(b) => Ok(b as isize - 1),
+        Some(b) => Ok((b - 1) as isize),
     }
 }
 
@@ -157,7 +157,7 @@ pub(crate) fn validated_band(
     if band as usize >= raster.bands {
         return Err(ToolError::Validation(format!(
             "'{key}' {} is out of range; the raster has {} band(s)",
-            band + 1,
+            band as usize + 1,
             raster.bands
         )));
     }
@@ -175,12 +175,12 @@ mod tests {
     struct NullProgress;
     impl ProgressSink for NullProgress {}
 
-    /// A 6x6 raster of ones with 2 bands.
-    fn two_bands() -> Raster {
+    /// A 6x6 raster of ones.
+    fn raster(bands: usize) -> Raster {
         let mut r = Raster::new(RasterConfig {
             cols: 6,
             rows: 6,
-            bands: 2,
+            bands,
             x_min: 0.0,
             y_min: 0.0,
             cell_size: 1.0,
@@ -190,9 +190,9 @@ mod tests {
             crs: CrsInfo::default(),
             metadata: Vec::new(),
         });
-        for b in 0..2 {
+        for b in 0..bands {
             for i in 0..36 {
-                r.set(b, i / 6, i % 6, 1.0).unwrap();
+                r.set(b as isize, i / 6, i % 6, 1.0).unwrap();
             }
         }
         r
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn validated_band_checks_the_band_count() {
-        let r = two_bands();
+        let r = raster(2);
         let band = |v: Value| {
             let args: ToolArgs = serde_json::from_value(json!({ "band": v })).unwrap();
             validated_band(&args, "band", &r)
@@ -218,14 +218,20 @@ mod tests {
         assert!(band(json!(0)).is_err());
         let err = band(json!(3)).unwrap_err().to_string();
         assert!(err.contains("2 band(s)"), "{err}");
+        let err = band(json!(1u64 << 63)).unwrap_err().to_string();
+        assert!(err.contains("'band' 9223372036854775808 is out"), "{err}");
     }
 
     /// `Raster::get` returns no-data for a missing band, so a tool that does
     /// not check the band reports an empty result instead of the mistake.
     #[test]
     fn tools_reject_a_band_the_raster_does_not_have() {
-        let id = memory_store::put_raster(two_bands());
-        let r = memory_store::make_raster_memory_path(&id);
+        let path = |bands| {
+            let id = memory_store::put_raster(raster(bands));
+            memory_store::make_raster_memory_path(&id)
+        };
+        // A tool that takes several surfaces must check all of them.
+        let (r, three_bands) = (path(2), path(3));
         let point = layer(GeometryType::Point, Geometry::point(3.0, 3.0));
         let cs = [(1.0, 1.0), (5.0, 1.0), (5.0, 5.0), (1.0, 5.0)];
         let cs: Vec<Coord> = cs.iter().map(|(x, y)| Coord::xy(*x, *y)).collect();
@@ -254,11 +260,15 @@ mod tests {
             ),
             (
                 Box::new(crate::extrude_between::ExtrudeBetweenTool),
-                json!({ "input": polygon, "surface_upper": r, "surface_lower": r, "band": 3 }),
+                json!({ "input": polygon, "surface_upper": r, "surface_lower": three_bands, "band": 3 }),
+            ),
+            (
+                Box::new(crate::extrude_between::ExtrudeBetweenTool),
+                json!({ "input": polygon, "surface_upper": three_bands, "surface_lower": r, "band": 3 }),
             ),
             (
                 Box::new(crate::fence_diagram::FenceDiagramTool),
-                json!({ "input": line, "surfaces": r, "floor_height": 0, "band": 3 }),
+                json!({ "input": line, "surfaces": format!("{three_bands},{r}"), "band": 3 }),
             ),
             (
                 Box::new(crate::intersect_3d_line_with_surface::Intersect3dLineWithSurfaceTool),

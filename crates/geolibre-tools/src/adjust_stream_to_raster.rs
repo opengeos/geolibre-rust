@@ -44,12 +44,21 @@ use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, L
 use crate::common::{load_input_raster, raster_like_with_data, write_or_store_output};
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
-/// D8 offsets, indexed by pointer code 0..7.
+/// D8 offsets as (row, col) steps. The internal pointer grid holds an index
+/// into this array.
 const D8: [(isize, isize); 8] = [
     (-1, -1), (-1, 0), (-1, 1),
     (0, 1),   (1, 1),  (1, 0),
     (1, -1),  (0, -1),
 ];
+
+/// Whitebox D8 pointer code of each `D8` entry, the encoding `d8_pointer` writes
+/// and the other hydrology tools read by default. A cell with no lower
+/// neighbour is 0.
+const D8_CODES: [f64; 8] = [64.0, 128.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+
+/// NoData value of the flow direction raster; not a valid D8 code.
+const POINTER_NODATA: f64 = -32768.0;
 
 pub struct AdjustStreamToRasterTool;
 
@@ -99,7 +108,7 @@ impl Tool for AdjustStreamToRasterTool {
                 },
                 ToolParamSpec {
                     name: "output_flow_direction",
-                    description: "Optional D8 pointer raster derived from the DEM.",
+                    description: "Optional D8 pointer raster derived from the DEM, in Whitebox encoding (1=NE, 2=E, 4=SE, 8=S, 16=SW, 32=W, 64=NW, 128=N, 0=no lower neighbour).",
                     required: false,
                 },
                 ToolParamSpec {
@@ -321,9 +330,14 @@ impl Tool for AdjustStreamToRasterTool {
             let p = parse_optional_str(args, "output_flow_direction")?;
             let data: Vec<f64> = pointer
                 .iter()
-                .map(|&d| if d < 0 { -1.0 } else { d as f64 })
+                .zip(&accum)
+                .map(|(&d, &a)| match usize::try_from(d) {
+                    Ok(k) => D8_CODES[k],
+                    Err(_) if a > 0.0 => 0.0,
+                    Err(_) => POINTER_NODATA,
+                })
                 .collect();
-            let r = raster_like_with_data(&dem, data, -1.0, DataType::F32)?;
+            let r = raster_like_with_data(&dem, data, POINTER_NODATA, DataType::F32)?;
             outputs.insert(
                 "output_flow_direction".to_string(),
                 json!(write_or_store_output(r, p)?),
@@ -372,7 +386,8 @@ fn emit(
 
 // ── Flow derivation ─────────────────────────────────────────────────────────
 
-/// D8 pointer (index into `D8`, or -1 for none) plus flow accumulation in cells.
+/// D8 pointer (index into `D8`, or -1 for none) plus flow accumulation in
+/// cells. Accumulation counts the cell itself, so it is 0 only on NoData.
 fn d8_pointer_and_accumulation(dem: &Raster) -> (Vec<i8>, Vec<f64>) {
     let rows = dem.rows;
     let cols = dem.cols;
@@ -399,11 +414,7 @@ fn d8_pointer_and_accumulation(dem: &Raster) -> (Vec<i8>, Vec<f64>) {
                 if nz == nodata || !nz.is_finite() {
                     continue;
                 }
-                let run = if *dr != 0 && *dc != 0 {
-                    dem.cell_size_x.hypot(dem.cell_size_y)
-                } else {
-                    dem.cell_size_x.min(dem.cell_size_y)
-                };
+                let run = (*dc as f64 * dem.cell_size_x).hypot(*dr as f64 * dem.cell_size_y);
                 let slope = (z - nz) / run;
                 if slope > best.0 {
                     best = (slope, k as i8);
@@ -415,7 +426,10 @@ fn d8_pointer_and_accumulation(dem: &Raster) -> (Vec<i8>, Vec<f64>) {
 
     // Accumulate from high to low so every cell is settled before it drains.
     order.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut accum = vec![1.0_f64; rows * cols];
+    let mut accum = vec![0.0_f64; rows * cols];
+    for &(_, idx) in &order {
+        accum[idx] = 1.0;
+    }
     for &(_, idx) in &order {
         let p = pointer[idx];
         if p < 0 {
@@ -434,7 +448,7 @@ fn d8_pointer_and_accumulation(dem: &Raster) -> (Vec<i8>, Vec<f64>) {
 }
 
 /// Snaps a map coordinate to the **nearest** channelised cell within `radius`,
-/// returning the cell and how far it moved.
+/// returning the cell and how far it moved. NoData cells are never chosen.
 ///
 /// Nearest-above-threshold, not highest-accumulation: accumulation grows
 /// monotonically downstream, so maximising it over the window would drag every
@@ -469,6 +483,9 @@ fn snap_to_flow(
                 continue;
             }
             let a = accum[r as usize * cols + c as usize];
+            if a <= 0.0 {
+                continue; // NoData
+            }
             if strongest.is_none_or(|(_, _, ba, bd)| a > ba || (a == ba && d < bd)) {
                 strongest = Some((r as usize, c as usize, a, d));
             }
@@ -841,6 +858,78 @@ mod tests {
             .count();
         assert!(marked > 0, "no stream cells marked");
         assert!(out.outputs.contains_key("output_flow_direction"));
+    }
+
+    /// A raster over (0,0) with `cx` by `cy` cells, from row-major values.
+    fn grid(cols: usize, cx: f64, cy: f64, vals: &[f64]) -> Raster {
+        let rows = vals.len() / cols;
+        let mut r = Raster::new(RasterConfig {
+            cols,
+            rows,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: cx,
+            cell_size_y: Some(cy),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: Default::default(),
+            metadata: Default::default(),
+        });
+        for (i, v) in vals.iter().enumerate() {
+            r.set(0, (i / cols) as isize, (i % cols) as isize, *v)
+                .unwrap();
+        }
+        r
+    }
+
+    #[test]
+    fn flow_direction_uses_whitebox_codes() {
+        // The valley floor falls to the east, its north side drains south and
+        // its south side north. The last floor cell has no lower neighbour.
+        let mut z = Vec::new();
+        for row in 0..40 {
+            for col in 0..40 {
+                z.push(100.0 - col as f64 * 0.5 + (row - 20_i32).abs() as f64 * 2.0);
+            }
+        }
+        z[0] = -9999.0;
+        let r = grid(40, 1.0, 1.0, &z);
+        let id = wbraster::memory_store::put_raster(r);
+        let (out, _) = run(json!({
+            "input": stream(0.0),
+            "dem": wbraster::memory_store::make_raster_memory_path(&id),
+            "output_flow_direction": ""
+        }));
+        let fd = load_input_raster(out.outputs["output_flow_direction"].as_str().unwrap()).unwrap();
+        assert_eq!(fd.get(0, 20, 10), 2.0, "floor flows east");
+        assert_eq!(fd.get(0, 10, 39), 8.0, "north side flows south");
+        assert_eq!(fd.get(0, 30, 39), 128.0, "south side flows north");
+        assert_eq!(fd.get(0, 20, 39), 0.0, "outlet has no lower neighbour");
+        assert_eq!(fd.get(0, 0, 0), fd.nodata, "NoData stays NoData");
+    }
+
+    #[test]
+    fn slope_uses_the_cell_size_of_its_own_axis() {
+        // Cells are 10 wide and 1 tall. The drop is 5 to the east and 2 to the
+        // south, so the slopes are 0.5 and 2.
+        let dem = grid(2, 10.0, 1.0, &[10.0, 5.0, 8.0, 9.0]);
+        let (pointer, _) = d8_pointer_and_accumulation(&dem);
+        assert_eq!(D8[pointer[0] as usize], (1, 0));
+    }
+
+    #[test]
+    fn nodata_cells_are_never_snapped_to() {
+        let nd = -9999.0;
+        let dem = grid(5, 1.0, 1.0, &[nd, nd, nd, 5.0, 4.0]);
+        let (_, accum) = d8_pointer_and_accumulation(&dem);
+        assert_eq!(accum, vec![0.0, 0.0, 0.0, 1.0, 2.0]);
+        // Only NoData in reach: nothing to snap to, even with a threshold of 0.
+        assert!(snap_to_flow(&dem, &accum, 0.5, 0.5, 1.5, 0.0).is_none());
+        // A real cell in reach wins over the NoData cell the point is on.
+        let (r, c, moved) = snap_to_flow(&dem, &accum, 2.5, 0.5, 1.0, 1.0).unwrap();
+        assert_eq!((r, c), (0, 3));
+        assert_eq!(moved, 1.0);
     }
 
     #[test]

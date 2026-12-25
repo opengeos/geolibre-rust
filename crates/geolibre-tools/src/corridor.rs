@@ -250,7 +250,6 @@ fn accumulate_cost(friction: &Raster, source: &Raster, band: isize) -> Vec<Optio
 
     let cx = friction.cell_size_x;
     let cy = friction.cell_size_y;
-    let d_orth = cx.min(cy);
     let d_diag = (cx * cx + cy * cy).sqrt();
 
     let mut dist = vec![f64::INFINITY; n];
@@ -266,10 +265,10 @@ fn accumulate_cost(friction: &Raster, source: &Raster, band: isize) -> Vec<Optio
 
     // 8-neighbour offsets with their base geometric distance.
     let neigh: [(isize, isize, f64); 8] = [
-        (-1, 0, d_orth),
-        (1, 0, d_orth),
-        (0, -1, d_orth),
-        (0, 1, d_orth),
+        (-1, 0, cy),
+        (1, 0, cy),
+        (0, -1, cx),
+        (0, 1, cx),
         (-1, -1, d_diag),
         (-1, 1, d_diag),
         (1, -1, d_diag),
@@ -459,6 +458,17 @@ mod tests {
     }
 
     fn raster_from(cols: usize, rows: usize, data: Vec<f64>, nodata: f64) -> String {
+        raster_with_cells(cols, rows, data, nodata, None)
+    }
+
+    /// As `raster_from`, with cells 1 wide and `cell_size_y` tall.
+    fn raster_with_cells(
+        cols: usize,
+        rows: usize,
+        data: Vec<f64>,
+        nodata: f64,
+        cell_size_y: Option<f64>,
+    ) -> String {
         let mut r = Raster::new(RasterConfig {
             cols,
             rows,
@@ -466,7 +476,7 @@ mod tests {
             x_min: 0.0,
             y_min: 0.0,
             cell_size: 1.0,
-            cell_size_y: None,
+            cell_size_y,
             nodata,
             data_type: DataType::F32,
             crs: CrsInfo {
@@ -491,6 +501,16 @@ mod tests {
         let out = CorridorTool.run(&args, &ctx()).unwrap();
         let r = load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
         (out, r)
+    }
+
+    #[test]
+    fn each_axis_uses_its_own_cell_size() {
+        // Cells are 1 wide and 3 tall, source in the top-left corner.
+        let grid =
+            |v: Vec<f64>| load_input_raster(&raster_with_cells(2, 2, v, -1.0, Some(3.0))).unwrap();
+        let dist = accumulate_cost(&grid(vec![1.0; 4]), &grid(vec![1.0, 0.0, 0.0, 0.0]), 0);
+        assert_eq!(dist[1], Some(1.0), "east");
+        assert_eq!(dist[2], Some(3.0), "south");
     }
 
     /// Direct mode: corridor = cost1 + cost2, min at the meeting point.

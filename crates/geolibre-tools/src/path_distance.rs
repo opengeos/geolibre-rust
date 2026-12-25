@@ -187,13 +187,12 @@ impl Tool for PathDistanceTool {
 
         let cx = source.cell_size_x;
         let cy = source.cell_size_y;
-        let d_orth = cx.min(cy);
         let d_diag = (cx * cx + cy * cy).sqrt();
         let neigh: [(isize, isize, f64); 8] = [
-            (-1, 0, d_orth),
-            (1, 0, d_orth),
-            (0, -1, d_orth),
-            (0, 1, d_orth),
+            (-1, 0, cy),
+            (1, 0, cy),
+            (0, -1, cx),
+            (0, 1, cx),
             (-1, -1, d_diag),
             (-1, 1, d_diag),
             (1, -1, d_diag),
@@ -419,6 +418,17 @@ mod tests {
     }
 
     fn raster_of(rows: usize, cols: usize, vals: &[f64], nodata: f64) -> String {
+        raster_with_cells(rows, cols, vals, nodata, None)
+    }
+
+    /// As `raster_of`, with cells 1 wide and `cell_size_y` tall.
+    fn raster_with_cells(
+        rows: usize,
+        cols: usize,
+        vals: &[f64],
+        nodata: f64,
+        cell_size_y: Option<f64>,
+    ) -> String {
         let mut r = Raster::new(RasterConfig {
             cols,
             rows,
@@ -426,7 +436,7 @@ mod tests {
             x_min: 0.0,
             y_min: 0.0,
             cell_size: 1.0,
-            cell_size_y: None,
+            cell_size_y,
             nodata,
             data_type: DataType::F32,
             crs: CrsInfo {
@@ -462,6 +472,16 @@ mod tests {
         let out = PathDistanceTool.run(&args, &ctx()).unwrap();
         let (v, _, _) = read(out.outputs["output"].as_str().unwrap());
         (out, v)
+    }
+
+    #[test]
+    fn each_axis_uses_its_own_cell_size() {
+        // Cells are 1 wide and 3 tall, source in the top-left corner.
+        let src = raster_with_cells(2, 2, &[1.0, 0.0, 0.0, 0.0], -1.0, Some(3.0));
+        let (_, v) = run(json!({ "source": src }));
+        let k = (3.5 * 0.05_f64).exp(); // Tobler factor on flat ground
+        assert!((v[1] - k).abs() < 1e-6, "east: {}", v[1]);
+        assert!((v[2] - 3.0 * k).abs() < 1e-6, "south: {}", v[2]);
     }
 
     /// Flat surface, uniform friction, no DEM: planar cost distance from the

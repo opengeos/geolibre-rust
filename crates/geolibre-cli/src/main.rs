@@ -126,6 +126,7 @@ fn run(argv: &[String]) -> ExitCode {
 fn run_tool(tool_id: &str, flags: &[String]) -> ExitCode {
     let mut args = parse_args(flags);
     let registry = build_registry();
+    infer_args(&mut args, || text_keys(&registry, tool_id));
     decode_json_args(&mut args, || json_default_keys(&registry, tool_id));
 
     let progress = StdoutProgress::default();
@@ -154,11 +155,9 @@ fn run_tool(tool_id: &str, flags: &[String]) -> ExitCode {
 /// Parses `--key=value`, `--key value`, and bare `--flag` tokens into
 /// [`ToolArgs`].
 ///
-/// Values are type-inferred to match the JSON shapes tools expect: `true`/`false`
-/// become booleans, integers and floats become numbers, and everything else
-/// (including file paths) stays a string. A bare `--flag` with no value is
-/// treated as `true`. JSON lists and objects are decoded afterwards by
-/// [`decode_json_args`], which needs the tool's manifest.
+/// Values are kept as text; a bare `--flag` with no value is treated as `true`.
+/// [`infer_args`] and [`decode_json_args`] then type them, which needs the tool's
+/// manifest.
 fn parse_args(flags: &[String]) -> ToolArgs {
     let mut args: BTreeMap<String, Value> = BTreeMap::new();
     let mut i = 0;
@@ -170,10 +169,10 @@ fn parse_args(flags: &[String]) -> ToolArgs {
         };
 
         if let Some((key, value)) = stripped.split_once('=') {
-            args.insert(key.to_string(), infer_value(value));
+            args.insert(key.to_string(), Value::from(value));
             i += 1;
         } else if i + 1 < flags.len() && !flags[i + 1].starts_with("--") {
-            args.insert(stripped.to_string(), infer_value(&flags[i + 1]));
+            args.insert(stripped.to_string(), Value::from(flags[i + 1].as_str()));
             i += 2;
         } else {
             // Bare flag, e.g. `--zero-background`.
@@ -182,6 +181,34 @@ fn parse_args(flags: &[String]) -> ToolArgs {
         }
     }
     args
+}
+
+/// Types the values in `args` to match the JSON shapes tools expect: `true`/`false`
+/// become booleans, integers and floats become numbers, and everything else
+/// (including file paths) stays a string.
+///
+/// Parameters that take text keep it as typed, so a column named `2020` or `001`
+/// reaches the tool by its name. `text_keys` runs only when some value looks like a
+/// boolean or a number.
+///
+/// Args:
+///     args: Parsed CLI arguments, updated in place.
+///     text_keys: Returns the names of parameters that take text.
+fn infer_args(args: &mut ToolArgs, text_keys: impl FnOnce() -> HashSet<String>) {
+    let candidates: Vec<(String, Value)> = args
+        .iter()
+        .filter_map(|(key, value)| Some((key.clone(), infer_value(value.as_str()?))))
+        .filter(|(_, inferred)| !inferred.is_string())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let text_keys = text_keys();
+    for (key, inferred) in candidates {
+        if !text_keys.contains(&key) {
+            args.insert(key, inferred);
+        }
+    }
 }
 
 /// Infers a JSON value from a raw CLI string.
@@ -260,6 +287,54 @@ fn json_default_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> 
         .unwrap_or_default()
 }
 
+/// Last words of the names of parameters that take text whatever it looks like.
+const TEXT_NAMES: [&str; 8] = [
+    "field",
+    "fields",
+    "attribute",
+    "attributes",
+    "expression",
+    "statement",
+    "prefix",
+    "suffix",
+];
+
+/// Names of `tool_id`'s parameters that take text.
+///
+/// A `string` schema alone doesn't say so: it is also what a parameter gets when
+/// nothing more specific could be inferred, and some of those are numbers. The name
+/// has to be one of [`TEXT_NAMES`], or the manifest's own values for it strings.
+fn text_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> {
+    let Some(manifest) = manifest_json(registry, tool_id) else {
+        return HashSet::new();
+    };
+    let examples = manifest["examples"].as_array().into_iter().flatten();
+    let documented: Vec<&Value> = std::iter::once(&manifest["defaults"])
+        .chain(examples.map(|example| &example["args"]))
+        .collect();
+    let has_text_values = |name: &str| {
+        let mut values = documented.iter().filter_map(|v| v.get(name)).peekable();
+        values.peek().is_some() && values.all(Value::is_string)
+    };
+    manifest["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|param| {
+            let name = param["name"].as_str()?;
+            let kind = param["schema"]["kind"].as_str()?;
+            let last_word = name.rsplit('_').next().unwrap_or(name);
+            let is_text = match kind {
+                "bool" | "scalar" => false,
+                _ if TEXT_NAMES.contains(&last_word) => true,
+                "string" => has_text_values(name),
+                _ => false,
+            };
+            is_text.then(|| name.to_string())
+        })
+        .collect()
+}
+
 /// Progress sink that forwards tool messages to stdout (captured by the WASI
 /// shim and surfaced to JS). Per-percent progress is dropped to keep stdout
 /// quiet; flip `EMIT_PROGRESS` if you want it.
@@ -300,6 +375,49 @@ mod tests {
             infer_value("/work/dem.tif"),
             Value::String("/work/dem.tif".to_string())
         );
+    }
+
+    #[test]
+    fn text_parameters_keep_numeric_looking_values() {
+        let mut args = parse_args(&[
+            "--value_field=2020".to_string(),
+            "--prefix".to_string(),
+            "001".to_string(),
+            "--grid_size=64".to_string(),
+            "--sea=true".to_string(),
+            "--flag".to_string(),
+        ]);
+        infer_args(&mut args, || keys(&["value_field", "prefix"]));
+        assert_eq!(args["value_field"], Value::from("2020"));
+        assert_eq!(args["prefix"], Value::from("001"));
+        assert_eq!(args["grid_size"], Value::from(64));
+        assert_eq!(args["sea"], Value::Bool(true));
+        assert_eq!(args["flag"], Value::Bool(true));
+    }
+
+    #[test]
+    fn text_keys_come_from_the_manifest() {
+        let registry = build_registry();
+        for (tool, name) in [
+            ("dissolve", "dissolve_field"),
+            ("contiguous_cartogram", "value_field"),
+            ("transfer_attributes", "prefix"),
+            ("obia_pipeline_basic", "output_prefix"),
+        ] {
+            assert!(text_keys(&registry, tool).contains(name), "{tool} {name}");
+        }
+        for (tool, name) in [
+            ("dissolve", "snap_tolerance"),
+            ("contiguous_cartogram", "grid_size"),
+            // Its schema is `string`, but it is a number.
+            ("anisotropic_diffusion_filter", "lambda"),
+            // Flags, in spite of their names.
+            ("feature_to_line", "attributes"),
+            ("minimum_bounding_volume", "mbv_fields"),
+        ] {
+            assert!(!text_keys(&registry, tool).contains(name), "{tool} {name}");
+        }
+        assert!(text_keys(&registry, "no_such_tool").is_empty());
     }
 
     fn keys(names: &[&str]) -> HashSet<String> {

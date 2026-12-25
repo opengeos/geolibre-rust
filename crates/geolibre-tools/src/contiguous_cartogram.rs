@@ -343,6 +343,7 @@ impl Tool for ContiguousCartogramTool {
         // elementwise multiplication by exp(-k^2 t) in frequency space, so the
         // whole time evolution is one forward transform, a scaling per step,
         // and one inverse transform per step.
+        let rho_min = rho.iter().copied().fold(f64::INFINITY, f64::min);
         let mut spec: Vec<Cpx> = rho.iter().map(|v| (*v, 0.0)).collect();
         fft2(&mut spec, n, n, false);
 
@@ -377,24 +378,22 @@ impl Tool for ContiguousCartogramTool {
                 }
             }
             fft2(&mut work, n, n, true);
-            let rho_t: Vec<f64> = work.iter().map(|v| v.0).collect();
 
-            // v = -grad(rho)/rho, evaluated by central differences.
+            // v = -grad(rho)/rho = -grad(ln(rho)), by central differences. Taking
+            // the logarithm first keeps the velocity bounded beside a cell that
+            // is almost empty. Diffusion never goes below the initial minimum, so
+            // anything lower is round-off of the transform.
+            let ln_rho: Vec<f64> = work.iter().map(|v| v.0.max(rho_min).ln()).collect();
             let mut vx = vec![0.0_f64; n * n];
             let mut vy = vec![0.0_f64; n * n];
             for r in 0..n {
                 for c in 0..n {
-                    let rp = rho_t[r * n + c];
-                    // As diffusion proceeds rho tends to 1, but an early cell
-                    // can sit at zero; without a floor the velocity is infinite
-                    // and every vertex downstream becomes NaN.
-                    let denom = rp.max(1e-9);
                     let (cl, cr) = ((c + n - 1) % n, (c + 1) % n);
                     let (ru, rd) = ((r + n - 1) % n, (r + 1) % n);
-                    let dx = (rho_t[r * n + cr] - rho_t[r * n + cl]) * to_map;
-                    let dy = (rho_t[rd * n + c] - rho_t[ru * n + c]) * to_map;
-                    vx[r * n + c] = -dx / denom;
-                    vy[r * n + c] = -dy / denom;
+                    let dx = (ln_rho[r * n + cr] - ln_rho[r * n + cl]) * to_map;
+                    let dy = (ln_rho[rd * n + c] - ln_rho[ru * n + c]) * to_map;
+                    vx[r * n + c] = -dx;
+                    vy[r * n + c] = -dy;
                 }
             }
 
@@ -1046,6 +1045,19 @@ mod tests {
                     "scale {scale}, grid {grid_size}: ratio {ratio}, error {err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn very_unequal_values_keep_the_map_no_larger_than_the_grid() {
+        // Two unit squares side by side: the grid is 2 wide plus 0.5 on each side.
+        for sea in ["mean", "min"] {
+            let (out, _) = run(json!({
+                "input": two_squares(1e-3, 1e3), "value_field": "pop", "grid_size": 64,
+                "sea_density": sea,
+            }));
+            let (x0, y0, x1, y1) = layer_bounds(&out).unwrap();
+            assert!(x1 - x0 < 3.0 && y1 - y0 < 3.0, "{sea}: {x0} {y0} {x1} {y1}");
         }
     }
 

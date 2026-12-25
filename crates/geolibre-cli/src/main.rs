@@ -288,13 +288,14 @@ fn json_default_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> 
 }
 
 /// Last words of the names of parameters that take text whatever it looks like.
-const TEXT_NAMES: [&str; 8] = [
+const TEXT_NAMES: [&str; 9] = [
     "field",
     "fields",
     "attribute",
     "attributes",
     "expression",
     "statement",
+    "name",
     "prefix",
     "suffix",
 ];
@@ -303,7 +304,8 @@ const TEXT_NAMES: [&str; 8] = [
 ///
 /// A `string` schema alone doesn't say so: it is also what a parameter gets when
 /// nothing more specific could be inferred, and some of those are numbers. The name
-/// has to be one of [`TEXT_NAMES`], or the manifest's own values for it strings.
+/// has to end in one of [`TEXT_NAMES`], or the manifest's defaults and examples for
+/// it have to be strings.
 fn text_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> {
     let Some(manifest) = manifest_json(registry, tool_id) else {
         return HashSet::new();
@@ -323,7 +325,11 @@ fn text_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> {
         .filter_map(|param| {
             let name = param["name"].as_str()?;
             let kind = param["schema"]["kind"].as_str()?;
-            let last_word = name.rsplit('_').next().unwrap_or(name);
+            // `field1` and `field2` are fields too.
+            let last_word = name
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .rsplit('_')
+                .next()?;
             let is_text = match kind {
                 "bool" | "scalar" => false,
                 _ if TEXT_NAMES.contains(&last_word) => true,
@@ -402,6 +408,8 @@ mod tests {
             ("dissolve", "dissolve_field"),
             ("contiguous_cartogram", "value_field"),
             ("transfer_attributes", "prefix"),
+            ("local_bivariate_relationships", "field1"),
+            ("vector_to_pmtiles", "layer_name"),
             ("obia_pipeline_basic", "output_prefix"),
         ] {
             assert!(text_keys(&registry, tool).contains(name), "{tool} {name}");

@@ -150,22 +150,8 @@ impl Tool for WarpRasterTool {
         // or 3 an edge can bow outward between its corners.
         let w = raster.cols as f64;
         let h = raster.rows as f64;
-        let across = (0..=raster.cols).flat_map(|c| [(c as f64, 0.0), (c as f64, h)]);
-        let down = (0..=raster.rows).flat_map(|r| [(0.0, r as f64), (w, r as f64)]);
-        let (mut xmin, mut ymin, mut xmax, mut ymax) = (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        );
-        for (c, r) in across.chain(down) {
-            let x = fwd_x.eval(c, r);
-            let y = fwd_y.eval(c, r);
-            xmin = xmin.min(x);
-            xmax = xmax.max(x);
-            ymin = ymin.min(y);
-            ymax = ymax.max(y);
-        }
+        let (xmin, xmax) = edge_range(&fwd_x, w, h);
+        let (mut ymin, ymax) = edge_range(&fwd_y, w, h);
         let cell = prm.cell_size.unwrap_or(((xmax - xmin) / w).abs().max(1e-9));
         // The tolerance keeps rounding noise in the fit from adding a cell.
         let cells = |span: f64| ((span / cell - 1e-6).ceil() as usize).max(1);
@@ -318,6 +304,41 @@ impl Poly {
             .map(|(d, c)| d * c)
             .sum()
     }
+}
+
+/// Smallest and largest value of `p` along the four edges of a `w` by `h` image.
+///
+/// Along an edge `p` is a polynomial of degree 3 at most, so its extremes are at
+/// the corners or where its derivative, a quadratic, is zero.
+fn edge_range(p: &Poly, w: f64, h: f64) -> (f64, f64) {
+    let edges = [
+        ((0.0, 0.0), (w, 0.0)),
+        ((0.0, h), (w, h)),
+        ((0.0, 0.0), (0.0, h)),
+        ((w, 0.0), (w, h)),
+    ];
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for ((c0, r0), (c1, r1)) in edges {
+        let at = |t: f64| p.eval(c0 + (c1 - c0) * t, r0 + (r1 - r0) * t);
+        // Forward differences at t = 0, 1/3, 2/3 and 1 give the cubic, and so
+        // the derivative `a*t^2 + b*t + c`.
+        let v = [at(0.0), at(1.0 / 3.0), at(2.0 / 3.0), at(1.0)];
+        let d1 = v[1] - v[0];
+        let d2 = v[2] - 2.0 * v[1] + v[0];
+        let d3 = v[3] - 3.0 * v[2] + 3.0 * v[1] - v[0];
+        let a = 13.5 * d3;
+        let b = 9.0 * (d2 - d3);
+        let c = 3.0 * d1 - 1.5 * d2 + d3;
+        // This form of the quadratic formula still works when `a` is zero.
+        let q = -0.5 * (b + (b * b - 4.0 * a * c).max(0.0).sqrt().copysign(b));
+        for t in [0.0, 1.0, q / a, c / q] {
+            if (0.0..=1.0).contains(&t) {
+                lo = lo.min(at(t));
+                hi = hi.max(at(t));
+            }
+        }
+    }
+    (lo, hi)
 }
 
 struct Scale {
@@ -742,6 +763,37 @@ mod tests {
             .map(|(row, col)| r.get(0, row, col))
             .collect();
         assert!(values.contains(&3.0) && values.contains(&4.0));
+    }
+
+    /// The highest point of an edge can lie between two pixel corners.
+    #[test]
+    fn extent_covers_the_peak_of_an_edge() {
+        let input = ramp_raster(3, 3);
+        for (transform, peak_col, f) in [
+            ("poly2", 1.5, (|u| 4.0 * u * (1.0 - u)) as fn(f64) -> f64),
+            ("poly3", 1.25, |u| {
+                // Zero slope at u = 5/12 and u = 1.
+                u * u * u / 3.0 - 17.0 / 24.0 * u * u + 5.0 / 12.0 * u
+            }),
+        ] {
+            let mut gcps = Vec::new();
+            for i in 0..=6 {
+                for j in 0..=6 {
+                    let (c, r) = (i as f64 / 2.0, j as f64 / 2.0);
+                    gcps.push(format!("{c},{r},{c},{}", 3.0 - r + f(c / 3.0)));
+                }
+            }
+            let (r, _) = run(json!({
+                "input": input, "gcps": gcps.join(";"),
+                "transform": transform, "cell_size": 0.01,
+            }));
+            let top = r.y_min + r.rows as f64 * r.cell_size_y;
+            let expected = 3.0 + f(peak_col / 3.0);
+            assert!(
+                (top - expected).abs() < 1e-6,
+                "{transform}: top is {top}, expected {expected}"
+            );
+        }
     }
 
     /// The world-to-pixel fit must hold for UTM coordinates of a 1000 px scan.

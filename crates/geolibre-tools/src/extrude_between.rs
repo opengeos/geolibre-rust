@@ -43,7 +43,7 @@ use wbcore::{
 use wbraster::Raster;
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
-use crate::args_common::{band_index, opt_positive_f64, req_str};
+use crate::args_common::{band_index, opt_positive_f64, req_str, validated_band};
 use crate::common::load_input_raster;
 use crate::inside_3d::Tri;
 use crate::mesh3d::{mesh_volume, topology, triangles_to_geometry};
@@ -113,7 +113,8 @@ impl Tool for ExtrudeBetweenTool {
         let upper = load_input_raster(req_str(args, "surface_upper")?)?;
         let lower = load_input_raster(req_str(args, "surface_lower")?)?;
         check_alignment_refs(&[&upper, &lower])?;
-        let band = band_index(args, "band")?;
+        let band = validated_band(args, "band", &upper)?;
+        validated_band(args, "band", &lower)?;
         let output = parse_optional_str(args, "output")?;
         let spacing = match opt_positive_f64(args, "sample_distance")? {
             Some(v) => v,

@@ -45,7 +45,7 @@ use wbcore::{
 };
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
-use crate::args_common::{band_index, bool_or, choice_or, opt_f64, req_str, usize_or};
+use crate::args_common::{bool_or, choice_or, opt_f64, req_str, usize_or, validated_band};
 use crate::common::{load_input_raster, parse_optional_output};
 use crate::vector_common::write_or_store_layer;
 
@@ -117,10 +117,10 @@ impl Tool for RasterToWeightedPointsTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = req_str(args, "input")?.to_string();
         let prm = parse_params(args)?;
-        let band = band_index(args, "band")?;
         let output = parse_optional_output(args, "output")?;
 
         let raster = load_input_raster(&input_path)?;
+        let band = validated_band(args, "band", &raster)?;
         let (rows, cols) = (raster.rows, raster.cols);
 
         // Eligible cells and their weights.

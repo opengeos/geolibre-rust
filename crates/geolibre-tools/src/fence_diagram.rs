@@ -37,7 +37,7 @@ use wbcore::{
 use wbraster::Raster;
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
-use crate::args_common::{band_index, opt_f64, opt_positive_f64, req_str};
+use crate::args_common::{band_index, opt_f64, opt_positive_f64, req_str, validated_band};
 use crate::common::load_input_raster;
 use crate::mesh3d::{tri_area, triangles_to_geometry};
 use crate::raster_stack::check_alignment;
@@ -141,6 +141,9 @@ impl Tool for FenceDiagramTool {
             .iter()
             .map(|p| load_input_raster(p))
             .collect::<Result<_, _>>()?;
+        for r in &rasters {
+            validated_band(args, "band", r)?;
+        }
         if rasters.len() > 1 {
             check_alignment(&rasters)?;
         }

@@ -45,7 +45,7 @@ use wbcore::{
 use wbraster::{DataType, Raster};
 use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Layer};
 
-use crate::args_common::{band_index, bool_or, choice_or, f64_or, opt_f64, req_str};
+use crate::args_common::{bool_or, choice_or, f64_or, opt_f64, req_str, validated_band};
 use crate::common::{
     load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
 };
@@ -149,12 +149,12 @@ impl Tool for ObserverPointsTool {
         let dem_path = req_str(args, "input")?.to_string();
         let obs_path = req_str(args, "observers")?.to_string();
         let prm = parse_params(args)?;
-        let band = band_index(args, "band")?;
         let output = parse_optional_output(args, "output")?;
         let out_agl = parse_optional_output(args, "output_agl")?;
         let out_table = parse_optional_output(args, "output_table")?;
 
         let dem = load_input_raster(&dem_path)?;
+        let band = validated_band(args, "band", &dem)?;
         let (rows, cols) = (dem.rows, dem.cols);
         let mut z = vec![f64::NAN; rows * cols];
         for r in 0..rows {

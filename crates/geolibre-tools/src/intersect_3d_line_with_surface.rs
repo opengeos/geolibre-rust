@@ -46,7 +46,7 @@ use wbcore::{
 use wbraster::Raster;
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
-use crate::args_common::{band_index, bool_or, opt_positive_f64, req_str};
+use crate::args_common::{band_index, bool_or, opt_positive_f64, req_str, validated_band};
 use crate::common::{load_input_raster, parse_optional_output};
 use crate::inside_3d::{collect_triangles, Tri};
 use crate::mesh3d::segment_triangle;
@@ -163,6 +163,9 @@ impl Tool for Intersect3dLineWithSurfaceTool {
             Some(p) if !p.trim().is_empty() => Some(load_input_raster(p.trim())?),
             _ => None,
         };
+        if let Some(r) = &surface {
+            validated_band(args, "band", r)?;
+        }
         let mesh = match args.get("multipatch").and_then(Value::as_str) {
             Some(p) if !p.trim().is_empty() => Some(layer_triangles(&load_input_layer(p.trim())?)),
             _ => None,

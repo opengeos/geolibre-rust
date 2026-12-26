@@ -490,7 +490,8 @@ geolibre <tool> [--k=v ...]   # run a tool over /work
 
 `--key=value`, `--key value`, and bare `--flag` are all accepted. Values are
 type-inferred: `true`/`false` -> bool, numbers -> number, everything else
-(including `/work/...` paths) -> string.
+(including `/work/...` paths) -> string. Parameters that take text, such as field
+names, prefixes and expressions, keep the value as typed (`--field=2020`).
 
 ### Native runner
 

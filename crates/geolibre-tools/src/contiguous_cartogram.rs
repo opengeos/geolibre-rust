@@ -67,6 +67,11 @@ use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_
 /// overflowing under debug overflow checks.
 const MAX_GRID: usize = 4096;
 
+const DEFAULT_ITERATIONS: usize = 20;
+/// Diffusion time reached by the default number of steps, in the unit box. The
+/// slowest wave has decayed to `exp(-4 * pi^2 * 0.1)`, about 2%, by then.
+const DEFAULT_TIME: f64 = 0.1;
+
 const SEA_MODES: [&str; 2] = ["mean", "min"];
 
 /// Blur is a Gaussian sigma in grid cells; beyond the grid itself it is
@@ -106,7 +111,7 @@ impl Tool for ContiguousCartogramTool {
                 },
                 ToolParamSpec {
                     name: "iterations",
-                    description: "Diffusion steps (default 20). More steps equalize density further at the cost of more distortion.",
+                    description: "Diffusion steps (default 20). Fewer steps stop early, which distorts the map less but leaves larger area errors; more than the default changes little.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -151,7 +156,7 @@ impl Tool for ContiguousCartogramTool {
                  {hi}"
             )));
         }
-        if usize_or(args, "iterations", 20)? == 0 {
+        if usize_or(args, "iterations", DEFAULT_ITERATIONS)? == 0 {
             return Err(ToolError::Validation(
                 "'iterations' must be at least 1".to_string(),
             ));
@@ -209,7 +214,7 @@ impl Tool for ContiguousCartogramTool {
                 "'grid_size' must be a power of two between 16 and {MAX_GRID}"
             )));
         }
-        let iterations = usize_or(args, "iterations", 20)?.max(1);
+        let iterations = usize_or(args, "iterations", DEFAULT_ITERATIONS)?.max(1);
         let blur = opt_f64(args, "blur")?.unwrap_or(0.5);
         let sea_mode = args
             .get("sea_density")
@@ -338,22 +343,29 @@ impl Tool for ContiguousCartogramTool {
         // elementwise multiplication by exp(-k^2 t) in frequency space, so the
         // whole time evolution is one forward transform, a scaling per step,
         // and one inverse transform per step.
+        let rho_min = rho.iter().copied().fold(f64::INFINITY, f64::min);
         let mut spec: Vec<Cpx> = rho.iter().map(|v| (*v, 0.0)).collect();
         fft2(&mut spec, n, n, false);
 
-        // Total diffusion time, scaled so the result is insensitive to grid
-        // resolution: k is measured in cycles per grid, so t is in grid units.
-        let t_total = 0.1 * iterations as f64;
-        let steps = iterations;
-        let dt = t_total / steps as f64;
+        // The diffusion runs in a unit box, the whole grid being 1 by 1, so its
+        // time and the resulting shape do not depend on the grid resolution or
+        // the map units. The flow is fastest at the start, so the steps start
+        // short and grow.
+        let time_at =
+            |step: usize| DEFAULT_TIME * (step as f64 / DEFAULT_ITERATIONS as f64).powi(3);
+        // Central difference in the unit box, converted to map units.
+        let to_map = 0.5 * n as f64 * span;
 
         // Vertex displacement is integrated over the diffusion, so vertices are
         // carried along with the flow rather than displaced once at the end.
         let mut pts = collect_vertices(&layer, densify_spacing * cell);
         let mut work: Vec<Cpx> = vec![(0.0, 0.0); n * n];
 
-        for step in 0..steps {
-            let t = (step + 1) as f64 * dt;
+        for step in 0..iterations {
+            let dt = time_at(step + 1) - time_at(step);
+            // One field per step, taken halfway through it to go with the
+            // midpoint rule below.
+            let t = time_at(step) + 0.5 * dt;
             // rho(t) from the original spectrum.
             for r in 0..n {
                 for c in 0..n {
@@ -366,24 +378,22 @@ impl Tool for ContiguousCartogramTool {
                 }
             }
             fft2(&mut work, n, n, true);
-            let rho_t: Vec<f64> = work.iter().map(|v| v.0).collect();
 
-            // v = -grad(rho)/rho, evaluated by central differences.
+            // v = -grad(rho)/rho = -grad(ln(rho)), by central differences. Taking
+            // the logarithm first keeps the velocity bounded beside a cell that
+            // is almost empty. Diffusion never goes below the initial minimum, so
+            // anything lower is round-off of the transform.
+            let ln_rho: Vec<f64> = work.iter().map(|v| v.0.max(rho_min).ln()).collect();
             let mut vx = vec![0.0_f64; n * n];
             let mut vy = vec![0.0_f64; n * n];
             for r in 0..n {
                 for c in 0..n {
-                    let rp = rho_t[r * n + c];
-                    // As diffusion proceeds rho tends to 1, but an early cell
-                    // can sit at zero; without a floor the velocity is infinite
-                    // and every vertex downstream becomes NaN.
-                    let denom = rp.max(1e-9);
                     let (cl, cr) = ((c + n - 1) % n, (c + 1) % n);
                     let (ru, rd) = ((r + n - 1) % n, (r + 1) % n);
-                    let dx = (rho_t[r * n + cr] - rho_t[r * n + cl]) / (2.0 * cell);
-                    let dy = (rho_t[rd * n + c] - rho_t[ru * n + c]) / (2.0 * cell);
-                    vx[r * n + c] = -dx / denom;
-                    vy[r * n + c] = -dy / denom;
+                    let dx = (ln_rho[r * n + cr] - ln_rho[r * n + cl]) * to_map;
+                    let dy = (ln_rho[rd * n + c] - ln_rho[ru * n + c]) * to_map;
+                    vx[r * n + c] = -dx;
+                    vy[r * n + c] = -dy;
                 }
             }
 
@@ -401,7 +411,8 @@ impl Tool for ContiguousCartogramTool {
                     p.1 = ny;
                 }
             }
-            ctx.progress.progress((step as f64 + 1.0) / steps as f64);
+            ctx.progress
+                .progress((step as f64 + 1.0) / iterations as f64);
         }
 
         // Rebuild the layer with displaced vertices, in the same order the
@@ -524,12 +535,12 @@ impl Tool for ContiguousCartogramTool {
     }
 }
 
-/// Signed frequency index for an FFT bin, in cycles per grid.
+/// Signed frequency of an FFT bin, in cycles per grid width.
 fn freq(i: usize, n: usize) -> f64 {
     if i <= n / 2 {
-        i as f64 / n as f64
+        i as f64
     } else {
-        (i as f64 - n as f64) / n as f64
+        i as f64 - n as f64
     }
 }
 
@@ -1008,6 +1019,46 @@ mod tests {
         let few = ratio(3);
         let many = ratio(30);
         assert!(many > few, "ratio did not improve: {few} -> {many}");
+    }
+
+    #[test]
+    fn areas_match_the_values_at_any_map_scale_and_grid_size() {
+        // The same map in degrees and in metres, scaled about the origin.
+        for scale in [1e-3, 1.0, 1e6] {
+            for grid_size in [128, 256] {
+                let mut l = Layer::new("cells").with_geom_type(GeometryType::Polygon);
+                l.add_field(FieldDef::new("pop", FieldType::Float));
+                for (x, pop) in [(0.0, 1.0), (1.0, 4.0)] {
+                    l.add_feature(
+                        Some(rect(x * scale, 0.0, (x + 1.0) * scale, scale)),
+                        &[("pop", pop.into())],
+                    )
+                    .unwrap();
+                }
+                let (out, res) = run(json!({
+                    "input": store(l), "value_field": "pop", "grid_size": grid_size,
+                }));
+                let ratio = area_of(&out, 1) / area_of(&out, 0);
+                let err = res.outputs["mean_area_error"].as_f64().unwrap();
+                assert!(
+                    (3.4..4.6).contains(&ratio) && err < 0.1,
+                    "scale {scale}, grid {grid_size}: ratio {ratio}, error {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn very_unequal_values_keep_the_map_no_larger_than_the_grid() {
+        // Two unit squares side by side: the grid is 2 wide plus 0.5 on each side.
+        for sea in ["mean", "min"] {
+            let (out, _) = run(json!({
+                "input": two_squares(1e-3, 1e3), "value_field": "pop", "grid_size": 64,
+                "sea_density": sea,
+            }));
+            let (x0, y0, x1, y1) = layer_bounds(&out).unwrap();
+            assert!(x1 - x0 < 3.0 && y1 - y0 < 3.0, "{sea}: {x0} {y0} {x1} {y1}");
+        }
     }
 
     #[test]

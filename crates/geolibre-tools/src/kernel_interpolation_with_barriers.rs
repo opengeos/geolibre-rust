@@ -148,7 +148,7 @@ impl Tool for KernelInterpolationWithBarriersTool {
                 },
                 ToolParamSpec {
                     name: "ridge",
-                    description: "Ridge parameter stabilising the local least-squares fit where a neighbourhood is degenerate (default 1e-6).",
+                    description: "Ridge parameter stabilising the local least-squares fit where a neighbourhood is degenerate (default 1e-6). It flattens the slope and leaves the local level alone; offsets are measured in bandwidths, so it does not depend on the CRS units.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -443,14 +443,17 @@ fn local_fit(
         return Some((mean, var.max(0.0).sqrt()));
     }
 
-    // Order 1: fit z = a + b*(x - cx) + c*(y - cy) by weighted least squares.
+    // Order 1: fit z = a + b*u + c*v by weighted least squares, with u and v the
+    // offsets from the cell in bandwidths. That and weights summing to 1 make
+    // the ridge mean the same for metres and degrees.
     // Normal equations are 3x3, small enough to solve directly — no linear
     // algebra crate needed, which matters for the no-heavy-deps constraint.
     let mut ata = [[0.0_f64; 3]; 3];
     let mut atb = [0.0_f64; 3];
     for ((oi, _), w) in near.iter().zip(&weights) {
         let (x, y, z) = obs[*oi];
-        let basis = [1.0, x - cx, y - cy];
+        let w = w / wsum;
+        let basis = [1.0, (x - cx) / bandwidth, (y - cy) / bandwidth];
         for i in 0..3 {
             for j in 0..3 {
                 ata[i][j] += w * basis[i] * basis[j];
@@ -459,10 +462,10 @@ fn local_fit(
         }
     }
     // Ridge on the diagonal keeps a degenerate (e.g. collinear) neighbourhood
-    // solvable instead of producing a wild fit.
-    for (i, row) in ata.iter_mut().enumerate() {
-        row[i] += ridge * wsum;
-    }
+    // solvable instead of producing a wild fit. It applies to the slopes only: on
+    // the constant it would pull every value toward zero.
+    ata[1][1] += ridge;
+    ata[2][2] += ridge;
 
     let coef = solve3(ata, atb)?;
     // The fit is centred on the cell, so the value there is just the constant.
@@ -473,7 +476,7 @@ fn local_fit(
         .zip(&weights)
         .map(|((oi, _), w)| {
             let (x, y, z) = obs[*oi];
-            let fitted = coef[0] + coef[1] * (x - cx) + coef[2] * (y - cy);
+            let fitted = coef[0] + coef[1] * (x - cx) / bandwidth + coef[2] * (y - cy) / bandwidth;
             let r = z - fitted;
             w * r * r
         })
@@ -889,9 +892,6 @@ mod tests {
             "input": pts, "z_field": "z", "cell_size": 1.0, "bandwidth": 20.0
         }));
         let v = out.get(0, 5, 5);
-        // The ridge term shrinks the fit toward zero very slightly, so the
-        // tolerance is scaled to the default ridge (1e-6) rather than to
-        // machine epsilon.
         assert!(
             (v - 7.0).abs() < 1e-3,
             "constant field must interpolate to ~7, got {v}"
@@ -925,6 +925,54 @@ mod tests {
             (v - x).abs() < 0.5,
             "planar trend should give ~{x} at that cell, got {v}"
         );
+    }
+
+    /// The ridge may flatten the slope but must not pull the level to zero.
+    #[test]
+    fn ridge_leaves_a_constant_field_alone() {
+        let pts = points(&[
+            (0.0, 0.0, 700.0),
+            (10.0, 0.0, 700.0),
+            (0.0, 10.0, 700.0),
+            (10.0, 10.0, 700.0),
+            (5.0, 4.0, 700.0),
+        ]);
+        let (out, res) = run(json!({
+            "input": pts, "z_field": "z", "cell_size": 1.0, "bandwidth": 20.0, "ridge": 0.5
+        }));
+        let err = load_input_raster(res.outputs["output_error"].as_str().unwrap()).unwrap();
+        for (row, col) in [(0, 0), (5, 5), (10, 3)] {
+            let v = out.get(0, row, col);
+            assert!((v - 700.0).abs() < 1e-3, "cell ({row},{col}) is {v}");
+            assert!(err.get(0, row, col) < 1e-3);
+        }
+    }
+
+    /// The same data in metres and in degrees must give the same surface.
+    #[test]
+    fn result_does_not_depend_on_the_coordinate_units() {
+        let surface = |unit: f64| {
+            let mut pts = Vec::new();
+            for i in 0..=5 {
+                for j in 0..=5 {
+                    let z = 100.0 + 3.0 * i as f64 - 2.0 * j as f64;
+                    pts.push((i as f64 * unit, j as f64 * unit, z));
+                }
+            }
+            let path = points(&pts);
+            run(json!({
+                "input": path, "z_field": "z", "cell_size": 0.5 * unit, "bandwidth": 2.25 * unit
+            }))
+            .0
+        };
+        let (metres, degrees) = (surface(1024.0), surface(1.0 / 1024.0));
+        assert_eq!((metres.rows, metres.cols), (degrees.rows, degrees.cols));
+        for row in 0..metres.rows as isize {
+            for col in 0..metres.cols as isize {
+                let (m, d) = (metres.get(0, row, col), degrees.get(0, row, col));
+                assert!((m - d).abs() < 1e-3, "cell ({row},{col}): {m} vs {d}");
+            }
+        }
     }
 
     /// The whole point of the tool: a barrier changes the result. Two

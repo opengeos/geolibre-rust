@@ -27,6 +27,7 @@ use wbcore::{
 };
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
+use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 pub struct ReconstructTracksTool;
@@ -373,44 +374,7 @@ fn haversine(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> f64 {
     2.0 * R * a.sqrt().asin()
 }
 
-// ── Time / value parsing ─────────────────────────────────────────────────────
-
-fn parse_time_value(fv: &FieldValue) -> Option<f64> {
-    if let Some(n) = fv.as_f64() {
-        return Some(n);
-    }
-    fv.as_str().and_then(parse_iso8601_seconds)
-}
-
-fn parse_iso8601_seconds(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    let b = s.as_bytes();
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    if b[4] != b'-' {
-        return None;
-    }
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    if s.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
-        hh = s.get(11..13)?.parse().ok()?;
-        mm = s.get(14..16)?.parse().ok()?;
-        ss = s.get(17..19)?.parse().ok()?;
-    }
-    Some((days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss) as f64)
-}
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
+// ── Value helpers ────────────────────────────────────────────────────────────
 
 fn point_xy(geom: &Geometry) -> Option<(f64, f64)> {
     match geom {
@@ -633,6 +597,7 @@ mod tests {
 
     #[test]
     fn parses_iso_time() {
+        use crate::time_common::parse_iso8601_seconds;
         assert_eq!(
             parse_iso8601_seconds("2024-06-01T09:00:00.000Z"),
             Some(1_717_232_400.0)

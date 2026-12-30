@@ -13,42 +13,36 @@ jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-wasip1, wasm32-unknown-unknown
+          components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - uses: ./.github/actions/setup-wasm-toolchain
 
-      - name: Install binaryen (wasm-opt)
-        # Pinned release, not apt: Ubuntu 24.04's binaryen 108 points the
-        # `__wbindgen_externrefs` export at the funcref table when it optimizes
-        # wasm-bindgen >= 0.2.130 output, so the library fails to initialize.
-        run: |
-          ver=133
-          sha=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-          tgz="$RUNNER_TEMP/binaryen.tar.gz"
-          curl -fsSL -o "$tgz" "https://github.com/WebAssembly/binaryen/releases/download/version_${ver}/binaryen-version_${ver}-x86_64-linux.tar.gz"
-          echo "$sha  $tgz" | sha256sum -c -
-          sudo tar xzf "$tgz" -C /opt
-          echo "/opt/binaryen-version_${ver}/bin" >> "$GITHUB_PATH"
-
-      - name: Install wasi-sdk (C toolchain so zstd-sys builds for wasm32-wasip1)
-        run: |
-          ver=33.0
-          curl -sL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-${ver}-x86_64-linux.tar.gz" | sudo tar xz -C /opt
-          sdk=/opt/wasi-sdk-${ver}-x86_64-linux
-          echo "CC_wasm32_wasip1=$sdk/bin/clang" >> "$GITHUB_ENV"
-          echo "AR_wasm32_wasip1=$sdk/bin/llvm-ar" >> "$GITHUB_ENV"
-          echo "CFLAGS_wasm32_wasip1=--sysroot=$sdk/share/wasi-sysroot" >> "$GITHUB_ENV"
-
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
+
+      - name: Version sync check
+        run: python3 scripts/check_version_sync.py
+
+      - name: Check geolibre-wasm without default features
+        run: cargo check -p geolibre-wasm --no-default-features
+
+      # Enforce Clippy on clean crates today; widen to `--workspace --all-targets
+      # -- -D warnings` once the sibling #680 clippy cleanup PRs merge.
+      - name: Clippy check
+        run: cargo clippy -p geolibre-pmtiles --all-targets --no-deps -- -D warnings
+
+      - name: JS unit tests (npm/test/tools.test.mjs)
+        run: node --test npm/test/tools.test.mjs
 
       - name: Host tests
         run: cargo test -p geolibre-cli -p geolibre-tools -p geolibre-pmtiles -p geolibre-wasm
@@ -62,7 +56,7 @@ jobs:
           npm install --no-save @bjorn3/browser_wasi_shim@^0.4.2
           node ../examples/node-demo.mjs
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
@@ -78,7 +72,7 @@ jobs:
   licenses:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
@@ -86,6 +80,8 @@ jobs:
           tool: cargo-deny,cargo-about
       - name: Dependency licenses
         run: cargo deny --locked check licenses
+      - name: Dependency security advisories
+        run: cargo deny --locked check advisories
       - name: Third-party notices
         run: python3 scripts/third_party_notices.py "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
 
@@ -98,13 +94,13 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build the runner
         run: cargo build -p geolibre-cli

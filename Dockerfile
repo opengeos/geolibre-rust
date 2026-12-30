@@ -23,8 +23,14 @@ FROM rust:1-bookworm AS builder
 RUN rustup target add wasm32-unknown-unknown wasm32-wasip1 \
  && apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates clang llvm lld \
- && rm -rf /var/lib/apt/lists/* \
- && curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+ && rm -rf /var/lib/apt/lists/*
+
+ENV WASM_PACK_VERSION=0.15.2
+ARG WASM_PACK_SHA256=2de6f571dc0dcaa5e141930310b2ac63be16d93712f74897c110399a16203adf
+RUN curl -fsSL -o /tmp/wasm-pack.tar.gz "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+ && echo "${WASM_PACK_SHA256}  /tmp/wasm-pack.tar.gz" | sha256sum -c - \
+ && tar xzf /tmp/wasm-pack.tar.gz -C /usr/local/bin --strip-components=1 "wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl/wasm-pack" \
+ && rm /tmp/wasm-pack.tar.gz
 
 ENV BINARYEN_VERSION=133
 ARG BINARYEN_SHA256=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
@@ -35,8 +41,11 @@ RUN curl -fsSL -o /tmp/binaryen.tar.gz "https://github.com/WebAssembly/binaryen/
 ENV PATH=/opt/binaryen-version_${BINARYEN_VERSION}/bin:${PATH}
 
 ENV WASI_SDK_VERSION=33.0
-RUN curl -sL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
-      | tar xz -C /opt
+ARG WASI_SDK_SHA256=0ba8b5bfaeb2adf3f29bab5841d76cf5318ab8e1642ea195f88baba1abd47bce
+RUN curl -fsSL -o /tmp/wasi-sdk.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
+ && echo "${WASI_SDK_SHA256}  /tmp/wasi-sdk.tar.gz" | sha256sum -c - \
+ && tar xzf /tmp/wasi-sdk.tar.gz -C /opt \
+ && rm /tmp/wasi-sdk.tar.gz
 ENV WASI_SDK=/opt/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux \
     CC_wasm32_wasip1=/opt/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux/bin/clang \
     AR_wasm32_wasip1=/opt/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux/bin/llvm-ar \
@@ -44,8 +53,11 @@ ENV WASI_SDK=/opt/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux \
 
 # cargo-about renders the site's THIRD-PARTY-NOTICES.txt.
 ENV CARGO_ABOUT_VERSION=0.9.3
-RUN curl -sL "https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-      | tar xz -C /usr/local/bin --strip-components=1 "cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl/cargo-about"
+ARG CARGO_ABOUT_SHA256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+RUN curl -fsSL -o /tmp/cargo-about.tar.gz "https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+ && echo "${CARGO_ABOUT_SHA256}  /tmp/cargo-about.tar.gz" | sha256sum -c - \
+ && tar xzf /tmp/cargo-about.tar.gz -C /usr/local/bin --strip-components=1 "cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl/cargo-about" \
+ && rm /tmp/cargo-about.tar.gz
 
 WORKDIR /src
 COPY . .
@@ -64,6 +76,7 @@ RUN ./build.sh \
  && cp npm/geolibre_wasm_bg.wasm site/geolibre_wasm_bg.wasm \
  && cp examples/sample.tif       site/sample.tif \
  && cp LICENSE                   site/LICENSE.txt \
+ && bash scripts/vendor_wasi_shim.sh site/vendor/browser_wasi_shim \
  && python3 scripts/third_party_notices.py site/THIRD-PARTY-NOTICES.txt \
  && sed -i "s/__BUILD__/${BUILD_REF}/g" site/index.html site/benchmark.html
 

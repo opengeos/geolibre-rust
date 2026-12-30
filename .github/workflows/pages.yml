@@ -2,21 +2,6 @@ name: Deploy demo to Pages
 
 # Production deploy of the browser demo, served from the org custom domain
 # (opengeos.github.io inherits opengeos.org) at https://opengeos.org/geolibre-rust/.
-#
-# This uses the native GitHub Pages deployment: the assembled site is uploaded as
-# a workflow artifact and served straight from it. Nothing is committed to the
-# repo. That matters here because each deploy carries ~25 MB of WASM
-# (geolibre-cli.wasm + geolibre_wasm_bg.wasm) which does not delta-compress, so
-# the previous branch-based deploy grew `gh-pages` by ~25 MB *per push to main* —
-# 467 MB of permanent history in its first four days. Artifacts expire instead
-# (retention-days defaults to 1 for Pages artifacts).
-#
-# One-time setup (repo admin): Settings -> Pages -> Build and deployment ->
-# Source = "GitHub Actions". The old "Deploy from a branch" / gh-pages source
-# must be switched over or this workflow's deploy step will fail.
-#
-# No .nojekyll needed: the native deployment serves the artifact verbatim and
-# never runs Jekyll.
 
 on:
   push:
@@ -24,14 +9,10 @@ on:
   workflow_dispatch:
 
 # Least privilege by default. The grants that can actually publish a site
-# (pages: write and the OIDC token) are scoped to the deploy job below, so the
-# build job — which runs build.sh, a piped wasm-pack installer and a downloaded
-# wasi-sdk — never holds a token that can deploy.
+# (pages: write and the OIDC token) are scoped to the deploy job below.
 permissions:
   contents: read
 
-# Do not cancel a deploy that is already publishing — let it finish and queue the
-# next one behind it, so main never lands on a half-swapped site.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -43,42 +24,19 @@ jobs:
       contents: read # checkout
       pages: read # configure-pages reads the site's URL metadata
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-wasip1, wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-
-      - name: Install binaryen (wasm-opt)
-        # Pinned release, not apt: Ubuntu 24.04's binaryen 108 points the
-        # `__wbindgen_externrefs` export at the funcref table when it optimizes
-        # wasm-bindgen >= 0.2.130 output, so the library fails to initialize.
-        run: |
-          ver=133
-          sha=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-          tgz="$RUNNER_TEMP/binaryen.tar.gz"
-          curl -fsSL -o "$tgz" "https://github.com/WebAssembly/binaryen/releases/download/version_${ver}/binaryen-version_${ver}-x86_64-linux.tar.gz"
-          echo "$sha  $tgz" | sha256sum -c -
-          sudo tar xzf "$tgz" -C /opt
-          echo "/opt/binaryen-version_${ver}/bin" >> "$GITHUB_PATH"
-
-      - name: Install wasi-sdk (C toolchain so zstd-sys builds for wasm32-wasip1)
-        run: |
-          ver=33.0
-          curl -sL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-${ver}-x86_64-linux.tar.gz" | sudo tar xz -C /opt
-          sdk=/opt/wasi-sdk-${ver}-x86_64-linux
-          echo "CC_wasm32_wasip1=$sdk/bin/clang" >> "$GITHUB_ENV"
-          echo "AR_wasm32_wasip1=$sdk/bin/llvm-ar" >> "$GITHUB_ENV"
-          echo "CFLAGS_wasm32_wasip1=--sysroot=$sdk/share/wasi-sysroot" >> "$GITHUB_ENV"
-
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: ./.github/actions/setup-wasm-toolchain
         with:
-          tool: cargo-about
+          install-cargo-about: "true"
 
       - name: Build both WASM artifacts and assemble the site
         run: |
@@ -92,14 +50,15 @@ jobs:
           cp npm/geolibre_wasm_bg.wasm site/geolibre_wasm_bg.wasm
           cp examples/sample.tif       site/sample.tif
           cp LICENSE                   site/LICENSE.txt
+          bash scripts/vendor_wasi_shim.sh site/vendor/browser_wasi_shim
           python3 scripts/third_party_notices.py site/THIRD-PARTY-NOTICES.txt
           # cache-bust the glue + wasm together so returning visitors never mix
           # an old cached loader with a freshly built module
           sed -i "s/__BUILD__/${GITHUB_SHA}/g" site/index.html site/benchmark.html
 
-      - uses: actions/configure-pages@v6
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
 
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: ./site
 
@@ -115,4 +74,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

@@ -8,6 +8,16 @@
 all-features = true
 exclude-dev = true
 
+[advisories]
+# Fail on security vulnerabilities and unsoundness across the full graph;
+# scope unmaintained notices to direct workspace dependencies so transitive
+# upstream crates (such as bincode via wbtools_oss) do not break CI.
+# Add time-bounded `{ id = "RUSTSEC-...", reason = "..." }` entries to `ignore`
+# if an upstream advisory needs a documented temporary waiver.
+unmaintained = "workspace"
+yanked = "warn"
+ignore = []
+
 [licenses]
 confidence-threshold = 0.8
 allow = [

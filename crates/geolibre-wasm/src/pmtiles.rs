@@ -150,6 +150,10 @@ pub fn pmtiles_info(data: &[u8]) -> Result<String, JsValue> {
 
 /// Fetch one tile `(z, x, y)` from an in-memory PMTiles v3 archive. Returns
 /// `undefined` when the tile is not present.
+///
+/// Tile bytes are returned verbatim as stored in the archive (they may still be
+/// compressed according to the `tile_compression` field reported by
+/// [`pmtiles_info`]).
 #[wasm_bindgen]
 pub fn pmtiles_get_tile(data: &[u8], z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, JsValue> {
     pmtiles_get_tile_impl(data, z, x, y).map_err(|e| JsValue::from_str(&e))
@@ -161,6 +165,7 @@ pub fn pmtiles_get_tile(data: &[u8], z: u8, x: u32, y: u32) -> Result<Option<Vec
 pub struct PmtilesWriter {
     tile_type: u8,
     tiles: Vec<Tile>,
+    seen_coords: std::collections::HashSet<(u8, u32, u32)>,
     bounds: Option<LonLatBounds>,
     metadata_json: Option<String>,
 }
@@ -182,6 +187,7 @@ impl PmtilesWriter {
         Ok(PmtilesWriter {
             tile_type: tt,
             tiles: Vec::new(),
+            seen_coords: std::collections::HashSet::new(),
             bounds: None,
             metadata_json: None,
         })
@@ -215,14 +221,46 @@ impl PmtilesWriter {
         Ok(())
     }
 
-    /// Optional JSON metadata string (used for MVT archives).
-    pub fn set_metadata(&mut self, metadata_json: &str) {
-        self.metadata_json = Some(metadata_json.to_string());
+    /// Optional JSON metadata string (used for MVT archives). Validated as JSON
+    /// immediately so malformed metadata fails before `finish()`.
+    pub fn set_metadata(&mut self, metadata_json: &str) -> Result<(), JsValue> {
+        self.set_metadata_impl(metadata_json)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
-    /// Add one tile at `(z, x, y)`.
+    /// Add one tile at `(z, x, y)`. Rejects out-of-range or duplicate `(z, x, y)`
+    /// coordinates immediately.
     pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> Result<(), JsValue> {
-        check_zxy(z, x, y).map_err(|e| JsValue::from_str(&e))?;
+        self.add_tile_impl(z, x, y, data)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Number of tiles buffered so far.
+    #[wasm_bindgen(getter)]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Assemble and return the complete `.pmtiles` archive bytes. Preserves
+    /// buffered tiles if assembly fails so callers can inspect or retry.
+    pub fn finish(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.finish_impl().map_err(|e| JsValue::from_str(&e))
+    }
+}
+
+impl PmtilesWriter {
+    fn set_metadata_impl(&mut self, metadata_json: &str) -> Result<(), String> {
+        serde_json::from_str::<serde_json::Value>(metadata_json)
+            .map_err(|e| format!("invalid metadata JSON: {e}"))?;
+        self.metadata_json = Some(metadata_json.to_string());
+        Ok(())
+    }
+
+    fn add_tile_impl(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> Result<(), String> {
+        check_zxy(z, x, y)?;
+        if !self.seen_coords.insert((z, x, y)) {
+            return Err(format!("duplicate tile coordinate ({z}, {x}, {y})"));
+        }
         self.tiles.push(Tile {
             z,
             x,
@@ -232,19 +270,6 @@ impl PmtilesWriter {
         Ok(())
     }
 
-    /// Number of tiles buffered so far.
-    #[wasm_bindgen(getter)]
-    pub fn tile_count(&self) -> usize {
-        self.tiles.len()
-    }
-
-    /// Assemble and return the complete `.pmtiles` archive bytes.
-    pub fn finish(&mut self) -> Result<Vec<u8>, JsValue> {
-        self.finish_impl().map_err(|e| JsValue::from_str(&e))
-    }
-}
-
-impl PmtilesWriter {
     fn finish_impl(&mut self) -> Result<Vec<u8>, String> {
         if self.tiles.is_empty() {
             return Err("PmtilesWriter: no tiles added".to_string());
@@ -257,16 +282,29 @@ impl PmtilesWriter {
             max_lon: 180.0,
             max_lat: 85.051_128_78,
         });
-        let tiles = std::mem::take(&mut self.tiles);
-        match self.tile_type {
-            TILETYPE_PNG => build_png(tiles, &bounds, min_zoom, max_zoom),
+        let tiles: Vec<Tile> = self
+            .tiles
+            .iter()
+            .map(|t| Tile {
+                z: t.z,
+                x: t.x,
+                y: t.y,
+                data: t.data.clone(),
+            })
+            .collect();
+        let archive = match self.tile_type {
+            TILETYPE_PNG => build_png(tiles, &bounds, min_zoom, max_zoom)
+                .map_err(|e| format!("pmtiles write: {e}"))?,
             TILETYPE_MVT => {
                 let meta = self.metadata_json.as_deref().unwrap_or("{}");
                 build_mvt(tiles, &bounds, min_zoom, max_zoom, meta.as_bytes())
+                    .map_err(|e| format!("pmtiles write: {e}"))?
             }
-            _ => unreachable!(),
-        }
-        .map_err(|e| format!("pmtiles write: {e}"))
+            other => return Err(format!("unsupported tile_type code: {other}")),
+        };
+        self.tiles.clear();
+        self.seen_coords.clear();
+        Ok(archive)
     }
 }
 
@@ -510,6 +548,7 @@ mod tests {
         let mut writer = PmtilesWriter {
             tile_type: TILETYPE_PNG,
             tiles: Vec::new(),
+            seen_coords: std::collections::HashSet::new(),
             bounds: Some(LonLatBounds {
                 min_lon: -10.0,
                 min_lat: -10.0,
@@ -518,19 +557,17 @@ mod tests {
             }),
             metadata_json: None,
         };
-        writer.tiles.push(Tile {
-            z: 0,
-            x: 0,
-            y: 0,
-            data: b"tile-z0".to_vec(),
-        });
-        writer.tiles.push(Tile {
-            z: 1,
-            x: 1,
-            y: 0,
-            data: b"tile-z1".to_vec(),
-        });
+        writer.add_tile_impl(0, 0, 0, b"tile-z0").unwrap();
+        writer.add_tile_impl(1, 1, 0, b"tile-z1").unwrap();
+        // Duplicate tile rejected immediately.
+        assert!(writer.add_tile_impl(0, 0, 0, b"dup").is_err());
+        // Invalid metadata JSON rejected immediately.
+        assert!(writer.set_metadata_impl("{not valid json").is_err());
+        writer.set_metadata_impl("{\"name\":\"demo\"}").unwrap();
+        assert_eq!(writer.tile_count(), 2);
+
         let bytes = writer.finish_impl().unwrap();
+        assert_eq!(writer.tile_count(), 0);
 
         let info = pmtiles_info_impl(&bytes).unwrap();
         assert!(info.contains("\"ok\":true"), "{info}");
@@ -547,5 +584,20 @@ mod tests {
             Some(b"tile-z1".to_vec())
         );
         assert_eq!(pmtiles_get_tile_impl(&bytes, 1, 0, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn pmtiles_writer_preserves_tiles_on_failed_finish() {
+        let mut writer = PmtilesWriter {
+            tile_type: 255, // invalid tile_type returns Err instead of panicking
+            tiles: Vec::new(),
+            seen_coords: std::collections::HashSet::new(),
+            bounds: None,
+            metadata_json: None,
+        };
+        writer.add_tile_impl(0, 0, 0, b"tile-z0").unwrap();
+        assert!(writer.finish_impl().is_err());
+        // Buffered tiles must still be intact after a failed finish.
+        assert_eq!(writer.tile_count(), 1);
     }
 }

@@ -3,6 +3,14 @@ name: PR preview (GitHub Pages)
 # Builds the browser demo for every pull request and publishes it to the shared
 # preview host, opengeos/pages-preview, under geolibre-rust/pr-<N>/. A sticky
 # comment carries the URL; the preview is deleted when the PR closes.
+#
+# WHY pull_request AND NOT pull_request_target:
+# A preview compiles the PR's own Rust and runs build.sh. Under
+# pull_request_target that code would run with PREVIEW_DEPLOY_TOKEN in scope.
+# Running on pull_request ensures fork PRs get no secrets and are skipped below.
+#
+# SETUP: PREVIEW_DEPLOY_TOKEN is a fine-grained PAT scoped to
+# opengeos/pages-preview ONLY with Contents: Read and write + Pages: Read.
 
 on:
   pull_request:

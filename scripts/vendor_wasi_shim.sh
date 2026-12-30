@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download and verify @bjorn3/browser_wasi_shim and copy its ES-module dist/
-# files into the target directory so demo/index.html works offline (Docker and
-# static hosting) without relying on esm.sh.
+# files and license files into the target directory so demo/index.html works
+# offline (Docker and static hosting) without relying on esm.sh.
 set -euo pipefail
 
 DEST="${1:-site/vendor/browser_wasi_shim}"
@@ -15,7 +15,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 TGZ="$TMP_DIR/browser_wasi_shim.tgz"
 curl -fsSL -o "$TGZ" "$URL"
 echo "${SHA256}  ${TGZ}" | sha256sum -c -
-tar -xzf "$TGZ" -C "$TMP_DIR" package/dist
+tar -xzf "$TGZ" -C "$TMP_DIR" package/dist package/LICENSE-MIT package/LICENSE-APACHE
 
 mkdir -p "$DEST"
-cp "$TMP_DIR"/package/dist/*.js "$DEST/"
+cp -R "$TMP_DIR"/package/dist/. "$DEST/"
+cp "$TMP_DIR"/package/LICENSE-MIT "$TMP_DIR"/package/LICENSE-APACHE "$DEST/"

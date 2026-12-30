@@ -470,6 +470,17 @@ def test_download_osm_vector_fetches_chunks_and_validates_profile(
     assert bad.exit_code == 1
     assert any("unsupported overpass_profile" in line for line in bad.stdout)
 
+    # 1b. Rejects stray positional tokens cleanly (matching Rust CLI).
+    stray = geolibre_wasm.run_tool(
+        "download_osm_vector",
+        args=["--west=-1", "--south=-1", "--east=1", "--north=1", "stray"],
+    )
+    assert stray.exit_code == 1
+    assert any("unexpected argument" in line for line in stray.stdout)
+
+    # 1c. Preserves non-ASCII OSM tag filters verbatim (no \uXXXX escaping).
+    assert _core._osm_filters({"include_key_values": "name=Café"}) == ['["name"="Café"]']
+
     # 2. Rejects non-HTTPS or credentialed endpoint.
     bad_url = geolibre_wasm.run_tool(
         "download_osm_vector",

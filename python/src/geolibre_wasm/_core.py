@@ -32,6 +32,8 @@ from ._pmtiles import DEFAULT_MAX_TILES, _RANGE_OPENER, extract_pmtiles_url
 
 #: Maximum uncompressed Overpass JSON bytes read per chunk (64 MiB).
 _MAX_OVERPASS_RESPONSE_BYTES = 64 * 1024 * 1024
+#: Maximum aggregate Overpass JSON bytes held across all chunks in one run (256 MiB).
+_MAX_OVERPASS_TOTAL_BYTES = 256 * 1024 * 1024
 
 #: Magic header of every WebAssembly module ("\0asm").
 _WASM_MAGIC = b"\x00asm"
@@ -462,11 +464,14 @@ def _parse_flag_args(args: Sequence[str]) -> dict[str, Union[str, bool]]:
     while i < n:
         token = args[i]
         if not token.startswith("--"):
-            i += 1
-            continue
+            raise ValueError(f"unexpected argument (expected --key=value): {token}")
         stripped = token[2:]
+        if not stripped:
+            raise ValueError("empty flag name '--' is not allowed")
         if "=" in stripped:
             key, val = stripped.split("=", 1)
+            if not key:
+                raise ValueError(f"missing flag name in argument: {token}")
             out[key] = val
             i += 1
         elif i + 1 < n and not args[i + 1].startswith("--"):
@@ -539,19 +544,21 @@ def _osm_filters(flags: Mapping[str, Union[str, bool]]) -> list[str]:
 
     explicit: list[str] = []
     for key in tags:
-        explicit.append(f"[{json.dumps(key)}]")
+        explicit.append(f"[{json.dumps(key, ensure_ascii=False)}]")
     for pair in pairs:
         if "=" in pair:
             key, val = pair.split("=", 1)
             key = key.strip()
             if not key:
                 raise ValueError("Overpass tag filters require a non-empty key")
-            explicit.append(f"[{json.dumps(key)}={json.dumps(val.strip())}]")
+            explicit.append(
+                f"[{json.dumps(key, ensure_ascii=False)}={json.dumps(val.strip(), ensure_ascii=False)}]"
+            )
         else:
             key = pair.strip()
             if not key:
                 raise ValueError("Overpass tag filters require a non-empty key")
-            explicit.append(f"[{json.dumps(key)}]")
+            explicit.append(f"[{json.dumps(key, ensure_ascii=False)}]")
     return sorted(set(explicit))
 
 
@@ -654,10 +661,10 @@ def _run_osm_download_tool(
     inputs: Optional[Mapping[str, InputSource]],
     wasm_path: Optional[PathLike],
 ) -> ToolResult:
-    flags = _parse_flag_args(args)
-    if "overpass_response_prefix" in flags:
-        return _exec(["download_osm_vector", *args], inputs=inputs, wasm_path=wasm_path)
     try:
+        flags = _parse_flag_args(args)
+        if "overpass_response_prefix" in flags:
+            return _exec(["download_osm_vector", *args], inputs=inputs, wasm_path=wasm_path)
         raw_bbox = []
         for key in ("west", "south", "east", "north"):
             val = flags.get(key)
@@ -709,13 +716,28 @@ def _run_osm_download_tool(
         )
         queries = [_osm_query(chunk, flags) for chunk in chunks]
 
-        responses: list[bytes]
+        responses: list[bytes] = []
+        total_bytes = 0
         if concurrency <= 1:
-            responses = [_http_post_overpass(endpoint, q, timeout) for q in queries]
+            for q in queries:
+                body = _http_post_overpass(endpoint, q, timeout)
+                total_bytes += len(body)
+                if total_bytes > _MAX_OVERPASS_TOTAL_BYTES:
+                    raise RuntimeError(
+                        f"aggregate Overpass responses exceeded {_MAX_OVERPASS_TOTAL_BYTES}-byte limit"
+                    )
+                responses.append(body)
         else:
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futs = [pool.submit(_http_post_overpass, endpoint, q, timeout) for q in queries]
-                responses = [fut.result() for fut in futs]
+                for fut in futs:
+                    body = fut.result()
+                    total_bytes += len(body)
+                    if total_bytes > _MAX_OVERPASS_TOTAL_BYTES:
+                        raise RuntimeError(
+                            f"aggregate Overpass responses exceeded {_MAX_OVERPASS_TOTAL_BYTES}-byte limit"
+                        )
+                    responses.append(body)
 
         merged_inputs: dict[str, InputSource] = dict(inputs or {})
         for idx, body in enumerate(responses):
@@ -757,8 +779,8 @@ def _parse_optional_zoom(raw: Any, default: Optional[int]) -> Optional[int]:
 
 
 def _run_pmtiles_extract_url(args: Sequence[str]) -> ToolResult:
-    flags = _parse_flag_args(args)
     try:
+        flags = _parse_flag_args(args)
         raw_url = flags.get("url")
         raw_input = flags.get("input")
         has_input = raw_input is not None and not isinstance(raw_input, bool) and bool(str(raw_input).strip())
@@ -862,7 +884,10 @@ def run_tool(
     if tool == "download_osm_vector":
         return _run_osm_download_tool(arg_list, input, wasm_path)
     if tool == "pmtiles_extract":
-        flags = _parse_flag_args(arg_list)
+        try:
+            flags = _parse_flag_args(arg_list)
+        except ValueError as exc:
+            return ToolResult(exit_code=1, stdout=[str(exc)], files={})
         if "url" in flags:
             return _run_pmtiles_extract_url(arg_list)
     return _exec([tool, *arg_list], inputs=input, wasm_path=wasm_path)

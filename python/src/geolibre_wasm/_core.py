@@ -204,6 +204,7 @@ def _cache_path() -> Path:
 
 def _parse_sha256sums(text: str, filename: str) -> Optional[str]:
     """Extract the expected lowercase 64-hex SHA-256 digest for ``filename``."""
+    found: Optional[str] = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -216,13 +217,17 @@ def _parse_sha256sums(text: str, filename: str) -> Optional[str]:
             raw_name = raw_name[1:]
         if raw_name.startswith("./"):
             raw_name = raw_name[2:]
-        if raw_name == filename or Path(raw_name).name == filename:
-            if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
-                return digest
-            raise RuntimeError(
-                f"malformed SHA-256 digest for {filename} in {_CHECKSUMS_URL}"
-            )
-    return None
+        if raw_name == filename:
+            if not (len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)):
+                raise RuntimeError(
+                    f"malformed SHA-256 digest for {filename} in {_CHECKSUMS_URL}"
+                )
+            if found is not None and found != digest:
+                raise RuntimeError(
+                    f"conflicting SHA-256 entries for {filename} in {_CHECKSUMS_URL}"
+                )
+            found = digest
+    return found
 
 
 def _verify_runtime_checksum(data: bytes, checksums_text: str) -> None:
@@ -728,7 +733,8 @@ def _run_osm_download_tool(
                     )
                 responses.append(body)
         else:
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            pool = ThreadPoolExecutor(max_workers=concurrency)
+            try:
                 futs = [pool.submit(_http_post_overpass, endpoint, q, timeout) for q in queries]
                 for fut in futs:
                     body = fut.result()
@@ -738,6 +744,11 @@ def _run_osm_download_tool(
                             f"aggregate Overpass responses exceeded {_MAX_OVERPASS_TOTAL_BYTES}-byte limit"
                         )
                     responses.append(body)
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         merged_inputs: dict[str, InputSource] = dict(inputs or {})
         for idx, body in enumerate(responses):

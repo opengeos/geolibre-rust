@@ -25,6 +25,7 @@ DEFAULT_MAX_TILES = 2_000_000
 DEFAULT_CONCURRENCY = 6
 COALESCE_GAP_BYTES = 64 * 1024
 COALESCE_MAX_BYTES = 4 * 1024 * 1024
+MAX_EXTRACT_BYTES = 512 * 1024 * 1024
 
 COMPRESSION_UNKNOWN = 0
 COMPRESSION_NONE = 1
@@ -591,6 +592,12 @@ def extract_pmtiles_url(
     # Deduplicate source tile spans and fetch them in coalesced Range requests.
     unique_spans = sorted({(header.tile_data_offset + e.offset, e.length) for e in matched})
     coalesced = _coalesce_spans(unique_spans)
+    total_fetch_bytes = sum(length for _, length in coalesced)
+    if total_fetch_bytes > MAX_EXTRACT_BYTES:
+        raise ValueError(
+            f"selected PMTiles range download ({total_fetch_bytes} bytes) exceeds "
+            f"{MAX_EXTRACT_BYTES}-byte limit"
+        )
     fetched_chunks: list[tuple[int, bytes]] = []
     if coalesced:
         with ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(coalesced)))) as pool:

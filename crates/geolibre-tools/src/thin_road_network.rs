@@ -330,7 +330,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let min_length = parse_optional_f64(args, "min_length")?.ok_or_else(|| {
+    let min_length = crate::args_common::opt_f64(args, "min_length")?.ok_or_else(|| {
         ToolError::Validation("missing required parameter 'min_length'".to_string())
     })?;
     if !(min_length > 0.0 && min_length.is_finite()) {
@@ -343,7 +343,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         .map(str::to_string)
         .unwrap_or_else(|| "visible".to_string());
     let keep_only = parse_optional_bool(args, "keep_only")?.unwrap_or(false);
-    let snap_tolerance = parse_optional_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
+    let snap_tolerance = crate::args_common::opt_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
     if !(snap_tolerance > 0.0 && snap_tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'snap_tolerance' must be a positive number".to_string(),
@@ -356,22 +356,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         keep_only,
         snap_tolerance,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {

@@ -359,7 +359,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let distance_bands = match parse_optional_f64(args, "distance_bands")? {
+    let distance_bands = match crate::args_common::opt_f64(args, "distance_bands")? {
         None => 10,
         Some(v) if v.fract() == 0.0 && (1.0..=1000.0).contains(&v) => v as usize,
         Some(_) => {
@@ -368,7 +368,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ))
         }
     };
-    let max_distance = parse_optional_f64(args, "max_distance")?;
+    let max_distance = crate::args_common::opt_f64(args, "max_distance")?;
     if let Some(d) = max_distance {
         if !(d > 0.0 && d.is_finite()) {
             return Err(ToolError::Validation(
@@ -376,7 +376,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ));
         }
     }
-    let permutations = match parse_optional_f64(args, "permutations")? {
+    let permutations = match crate::args_common::opt_f64(args, "permutations")? {
         None => 99,
         Some(v) if v.fract() == 0.0 && (0.0..=100_000.0).contains(&v) => v as usize,
         Some(_) => {
@@ -386,7 +386,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     };
     let weight_field = parse_optional_str(args, "weight_field")?.map(str::to_string);
-    let seed = match parse_optional_f64(args, "seed")? {
+    let seed = match crate::args_common::opt_f64(args, "seed")? {
         None => 1,
         Some(v) if v.fract() == 0.0 && v >= 0.0 && v.is_finite() => v as u64,
         Some(_) => {
@@ -402,22 +402,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         weight_field,
         seed,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

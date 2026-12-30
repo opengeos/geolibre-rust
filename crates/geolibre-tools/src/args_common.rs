@@ -201,7 +201,12 @@ mod tests {
     fn layer(kind: GeometryType, geom: Geometry) -> String {
         let mut l = Layer::new("l");
         l.geom_type = Some(kind);
-        l.add_feature(Some(geom), &[]).unwrap();
+        l.add_field(wbvector::FieldDef::new("c", wbvector::FieldType::Text));
+        l.add_feature(
+            Some(geom),
+            &[("c", wbvector::FieldValue::Text("a".to_string()))],
+        )
+        .unwrap();
         let id = wbvector::memory_store::put_vector(l);
         wbvector::memory_store::make_vector_memory_path(&id)
     }
@@ -305,6 +310,67 @@ mod tests {
             (
                 Box::new(crate::validate_flow_direction::ValidateFlowDirectionTool),
                 json!({ "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::add_surface_information::AddSurfaceInformationTool),
+                json!({ "input": point, "surface": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::classification_accuracy_assessment::ClassificationAccuracyAssessmentTool),
+                json!({ "points": point, "class_field": "c", "input": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::corridor::CorridorTool),
+                json!({ "cost1": three_bands, "cost2": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::corridor::CorridorTool),
+                json!({ "cost": three_bands, "source1": three_bands, "source2": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::darcy_flow::DarcyFlowTool),
+                json!({ "input": three_bands, "transmissivity": r, "porosity": three_bands, "band": 3 }),
+            ),
+            (
+                Box::new(crate::darcy_flow::DarcyFlowTool),
+                json!({ "input": three_bands, "transmissivity": three_bands, "porosity": three_bands, "thickness": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::enforce_river_monotonicity::EnforceRiverMonotonicityTool),
+                json!({ "input": line, "surface": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::interpolate_shape::InterpolateShapeTool),
+                json!({ "input": line, "surface": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::line_of_sight::LineOfSightTool),
+                json!({ "dem": r, "observers": point, "targets": point, "band": 3 }),
+            ),
+            (
+                Box::new(crate::path_distance::PathDistanceTool),
+                json!({ "source": three_bands, "cost": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::path_distance::PathDistanceTool),
+                json!({ "source": three_bands, "surface": r, "band": 3 }),
+            ),
+            (
+                Box::new(crate::porous_puff::PorousPuffTool),
+                json!({
+                    "magnitude": three_bands,
+                    "direction": r,
+                    "x": 1.0,
+                    "y": 1.0,
+                    "mass": 10.0,
+                    "porosity": 0.3,
+                    "thickness": 1.0,
+                    "dispersivity_long": 1.0,
+                    "dispersivity_trans": 0.5,
+                    "time": "1",
+                    "output": "out.tif",
+                    "band": 3
+                }),
             ),
         ];
         let ctx = ToolContext {

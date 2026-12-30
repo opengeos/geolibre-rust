@@ -305,11 +305,10 @@ impl Tool for SemivariogramSensitivityTool {
     }
 }
 
+pub(crate) type PointSeries = (Vec<(f64, f64)>, Vec<f64>);
+
 /// Reads point coordinates and, optionally, a numeric field.
-pub(crate) fn load_points(
-    path: &str,
-    field: Option<&str>,
-) -> Result<(Vec<(f64, f64)>, Vec<f64>), ToolError> {
+pub(crate) fn load_points(path: &str, field: Option<&str>) -> Result<PointSeries, ToolError> {
     let layer = load_input_layer(path)?;
     let idx = match field {
         Some(f) => Some(layer.schema.field_index(f).ok_or_else(|| {

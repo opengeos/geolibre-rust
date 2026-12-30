@@ -241,25 +241,25 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(1.0);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(1.0);
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'tolerance' must be a positive number".to_string(),
         ));
     }
-    let diagonal_penalty = parse_optional_f64(args, "diagonal_penalty")?.unwrap_or(1.5);
+    let diagonal_penalty = crate::args_common::opt_f64(args, "diagonal_penalty")?.unwrap_or(1.5);
     if !(diagonal_penalty >= 0.0 && diagonal_penalty.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'diagonal_penalty' must be a non-negative number".to_string(),
         ));
     }
-    let min_radius = parse_optional_f64(args, "min_radius")?.unwrap_or(0.1);
+    let min_radius = crate::args_common::opt_f64(args, "min_radius")?.unwrap_or(0.1);
     if !(min_radius >= 0.0 && min_radius.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'min_radius' must be a non-negative number".to_string(),
         ));
     }
-    let max_radius = parse_optional_f64(args, "max_radius")?;
+    let max_radius = crate::args_common::opt_f64(args, "max_radius")?;
     if let Some(mx) = max_radius {
         if !(mx > min_radius && mx.is_finite()) {
             return Err(ToolError::Validation(
@@ -268,22 +268,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     }
     Ok(Params { method, tolerance, diagonal_penalty, min_radius, max_radius })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s.trim().parse::<f64>().map(Some).map_err(|_| {
-            ToolError::Validation(format!("parameter '{key}' must be a number"))
-        }),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 // ── Geometry dispatch ─────────────────────────────────────────────────────────

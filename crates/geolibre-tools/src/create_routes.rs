@@ -378,20 +378,20 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     };
     let from_measure_field = parse_optional_str(args, "from_measure_field")?.map(str::to_string);
     let to_measure_field = parse_optional_str(args, "to_measure_field")?.map(str::to_string);
-    let measure_factor = parse_optional_f64(args, "measure_factor")?.unwrap_or(1.0);
+    let measure_factor = crate::args_common::opt_f64(args, "measure_factor")?.unwrap_or(1.0);
     if !measure_factor.is_finite() {
         return Err(ToolError::Validation(
             "parameter 'measure_factor' must be a finite number".to_string(),
         ));
     }
-    let measure_offset = parse_optional_f64(args, "measure_offset")?.unwrap_or(0.0);
+    let measure_offset = crate::args_common::opt_f64(args, "measure_offset")?.unwrap_or(0.0);
     if !measure_offset.is_finite() {
         return Err(ToolError::Validation(
             "parameter 'measure_offset' must be a finite number".to_string(),
         ));
     }
     let ignore_gaps = parse_optional_bool(args, "ignore_gaps")?.unwrap_or(false);
-    let snap_tolerance = parse_optional_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
+    let snap_tolerance = crate::args_common::opt_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
     if !(snap_tolerance >= 0.0 && snap_tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'snap_tolerance' must be a non-negative number".to_string(),
@@ -533,22 +533,6 @@ fn field_value_string(v: &FieldValue) -> String {
         FieldValue::Float(f) => f.to_string(),
         FieldValue::Boolean(b) => b.to_string(),
         FieldValue::Null | FieldValue::Blob(_) => String::new(),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
     }
 }
 

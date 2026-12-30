@@ -600,14 +600,10 @@ mod tests {
             .unwrap();
         assert_eq!(out.outputs["class_count"], json!(2));
         let cls = read_band0(out.outputs["output"].as_str().unwrap());
-        for i in 0..n {
+        for (i, &c) in cls.iter().enumerate().take(n) {
             let col = i % cols;
             let expected = if col < 2 { 1.0 } else { 2.0 };
-            assert_eq!(
-                cls[i], expected,
-                "pixel {i} (col {col}) class {} != {expected}",
-                cls[i]
-            );
+            assert_eq!(c, expected, "pixel {i} (col {col}) class {c} != {expected}");
         }
         // Probability raster in [0,1].
         let prob = read_band0(out.outputs["prob_output"].as_str().unwrap());

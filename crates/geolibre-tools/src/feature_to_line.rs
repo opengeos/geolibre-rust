@@ -68,14 +68,14 @@ impl Tool for FeatureToLineTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        parse_optional_f64(args, "cluster_tolerance")?;
+        crate::args_common::opt_f64(args, "cluster_tolerance")?;
         Ok(())
     }
 
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let tol = parse_optional_f64(args, "cluster_tolerance")?
+        let tol = crate::args_common::opt_f64(args, "cluster_tolerance")?
             .unwrap_or(1e-9)
             .max(0.0);
         let attributes = parse_optional_bool(args, "attributes")?.unwrap_or(true);
@@ -266,22 +266,6 @@ fn y_overlap(a: &Seg, b: &Seg, tol: f64) -> bool {
     let (a0, a1) = (a.a.y.min(a.b.y), a.a.y.max(a.b.y));
     let (b0, b1) = (b.a.y.min(b.b.y), b.a.y.max(b.b.y));
     a0 - tol <= b1 && b0 - tol <= a1
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {

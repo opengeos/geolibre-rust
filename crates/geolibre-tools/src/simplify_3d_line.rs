@@ -72,7 +72,7 @@ impl Tool for Simplify3dLineTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        let tol = parse_optional_f64(args, "tolerance")?.ok_or_else(|| {
+        let tol = crate::args_common::opt_f64(args, "tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'tolerance'".to_string())
         })?;
         if !tol.is_finite() || tol <= 0.0 {
@@ -80,7 +80,7 @@ impl Tool for Simplify3dLineTool {
                 "'tolerance' must be greater than 0".to_string(),
             ));
         }
-        if let Some(zf) = parse_optional_f64(args, "z_factor")? {
+        if let Some(zf) = crate::args_common::opt_f64(args, "z_factor")? {
             if !zf.is_finite() || zf < 0.0 {
                 return Err(ToolError::Validation(
                     "'z_factor' must be a non-negative number".to_string(),
@@ -93,10 +93,10 @@ impl Tool for Simplify3dLineTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let tolerance = parse_optional_f64(args, "tolerance")?.ok_or_else(|| {
+        let tolerance = crate::args_common::opt_f64(args, "tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'tolerance'".to_string())
         })?;
-        let z_factor = parse_optional_f64(args, "z_factor")?.unwrap_or(1.0);
+        let z_factor = crate::args_common::opt_f64(args, "z_factor")?.unwrap_or(1.0);
 
         let layer = load_input_layer(input)?;
         let mut out = Layer::new(layer.name.clone());
@@ -269,22 +269,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         Some(s) if !s.trim().is_empty() => Ok(s),
         _ => Err(ToolError::Validation(format!(
             "missing required string parameter '{key}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

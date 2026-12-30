@@ -23,7 +23,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+use wbvector::{FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
@@ -157,7 +157,7 @@ impl Tool for ChangePointDetectionTool {
             };
 
             out.add_feature(
-                Some(Geometry::polygon(cell_polygon_ring(cells[ci]), Vec::new())),
+                Some(Geometry::polygon(crate::h3_common::cell_polygon_ring(cells[ci]), Vec::new())),
                 &[
                     ("h3", cells[ci].to_string().into()),
                     ("n_changes", (cps.len() as i64).into()),
@@ -307,13 +307,6 @@ fn slope_sse(v: &[f64]) -> f64 {
 }
 
 // ── H3 / time helpers ───────────────────────────────────────────────────────
-
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
-}
 
 fn point_lnglat(geom: &Geometry) -> Option<(f64, f64)> {
     match geom {

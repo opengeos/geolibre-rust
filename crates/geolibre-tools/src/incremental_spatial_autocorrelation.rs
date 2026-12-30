@@ -393,7 +393,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let begin_distance = parse_optional_f64(args, "begin_distance")?;
+    let begin_distance = crate::args_common::opt_f64(args, "begin_distance")?;
     if let Some(v) = begin_distance {
         if !(v > 0.0 && v.is_finite()) {
             return Err(ToolError::Validation(
@@ -401,7 +401,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ));
         }
     }
-    let increment = parse_optional_f64(args, "increment")?;
+    let increment = crate::args_common::opt_f64(args, "increment")?;
     if let Some(v) = increment {
         if !(v > 0.0 && v.is_finite()) {
             return Err(ToolError::Validation(
@@ -409,7 +409,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ));
         }
     }
-    let num_bands = match parse_optional_f64(args, "num_bands")? {
+    let num_bands = match crate::args_common::opt_f64(args, "num_bands")? {
         None => 10,
         Some(v) if v.fract() == 0.0 && (2.0..=200.0).contains(&v) => v as usize,
         Some(_) => {
@@ -431,22 +431,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

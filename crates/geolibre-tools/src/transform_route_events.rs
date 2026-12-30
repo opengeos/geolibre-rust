@@ -102,7 +102,7 @@ impl Tool for TransformRouteEventsTool {
                 )));
             }
         }
-        let tol = parse_optional_f64(args, "cluster_tolerance")?.unwrap_or(0.0);
+        let tol = crate::args_common::opt_f64(args, "cluster_tolerance")?.unwrap_or(0.0);
         if tol < 0.0 {
             return Err(ToolError::Validation(
                 "parameter 'cluster_tolerance' must be non-negative".to_string(),
@@ -120,7 +120,7 @@ impl Tool for TransformRouteEventsTool {
         let measure_field = parse_optional_str(args, "measure_field")?.unwrap_or("measure");
         let target_id_field =
             parse_optional_str(args, "target_id_field")?.unwrap_or(route_id_field);
-        let cluster_tolerance = parse_optional_f64(args, "cluster_tolerance")?.unwrap_or(0.0);
+        let cluster_tolerance = crate::args_common::opt_f64(args, "cluster_tolerance")?.unwrap_or(0.0);
 
         let events = load_input_layer(source_events)?;
         let src_routes = load_input_layer(source_routes)?;
@@ -439,24 +439,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::Validation(format!("missing required parameter '{key}'")))
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

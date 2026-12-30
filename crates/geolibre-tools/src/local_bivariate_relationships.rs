@@ -475,19 +475,10 @@ fn centred_range(x: &[f64]) -> (f64, f64) {
 
 fn dist(a: (f64, f64), b: (f64, f64), geographic: bool) -> f64 {
     if geographic {
-        haversine(a.1, a.0, b.1, b.0)
+        crate::common::haversine_m(a.1, a.0, b.1, b.0)
     } else {
         (a.0 - b.0).hypot(a.1 - b.1)
     }
-}
-
-fn haversine(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> f64 {
-    const R: f64 = 6_371_000.0;
-    let (p0, p1) = (lat0.to_radians(), lat1.to_radians());
-    let dphi = (lat1 - lat0).to_radians();
-    let dlmb = (lon1 - lon0).to_radians();
-    let a = (dphi / 2.0).sin().powi(2) + p0.cos() * p1.cos() * (dlmb / 2.0).sin().powi(2);
-    2.0 * R * a.sqrt().asin()
 }
 
 /// In-place Fisher-Yates shuffle with a seeded splitmix64 RNG.

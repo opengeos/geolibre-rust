@@ -75,7 +75,7 @@ impl Tool for VectorToH3Tool {
                 "missing required string parameter 'input'".to_string(),
             ));
         }
-        if let Some(res) = parse_optional_resolution(args)? {
+        if let Some(res) = crate::h3_common::parse_optional_resolution(args)? {
             Resolution::try_from(res).map_err(|_| {
                 ToolError::Validation(format!("'resolution' must be 0-15, got {res}"))
             })?;
@@ -88,7 +88,7 @@ impl Tool for VectorToH3Tool {
             ToolError::Validation("missing required parameter 'input'".to_string())
         })?;
         let output = parse_optional_str(args, "output")?;
-        let res_u8 = parse_optional_resolution(args)?.unwrap_or(DEFAULT_RESOLUTION);
+        let res_u8 = crate::h3_common::parse_optional_resolution(args)?.unwrap_or(DEFAULT_RESOLUTION);
         let resolution = Resolution::try_from(res_u8).map_err(|_| {
             ToolError::Validation(format!("'resolution' must be 0-15, got {res_u8}"))
         })?;
@@ -136,7 +136,7 @@ impl Tool for VectorToH3Tool {
         for (&cell_raw, &count) in &counts {
             let cell = h3o::CellIndex::try_from(cell_raw)
                 .map_err(|e| ToolError::Execution(format!("invalid H3 cell: {e}")))?;
-            let exterior = cell_polygon_ring(cell);
+            let exterior = crate::h3_common::cell_polygon_ring(cell);
             out.add_feature(
                 Some(Geometry::polygon(exterior, Vec::new())),
                 &[
@@ -157,28 +157,6 @@ impl Tool for VectorToH3Tool {
         outputs.insert("feature_count".to_string(), json!(feature_count));
         outputs.insert("skipped".to_string(), json!(skipped));
         Ok(ToolRunResult { outputs })
-    }
-}
-
-/// Parses the optional `resolution` parameter (accepts a JSON number or a
-/// numeric string, as the CLI passes everything as strings).
-fn parse_optional_resolution(args: &ToolArgs) -> Result<Option<u8>, ToolError> {
-    match args.get("resolution") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s.trim().parse::<u8>().map(Some).map_err(|_| {
-            ToolError::Validation(format!("'resolution' must be an integer, got '{s}'"))
-        }),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .filter(|v| *v <= u8::MAX as u64)
-            .map(|v| Some(v as u8))
-            .ok_or_else(|| {
-                ToolError::Validation("'resolution' must be an integer 0-15".to_string())
-            }),
-        Some(_) => Err(ToolError::Validation(
-            "'resolution' must be a number when provided".to_string(),
-        )),
     }
 }
 
@@ -226,15 +204,6 @@ fn accumulate_coords(geom: &Geometry, sx: &mut f64, sy: &mut f64, n: &mut u64) {
             }
         }
     }
-}
-
-/// Builds the exterior ring (lon/lat coordinates) of an H3 cell's boundary.
-/// The ring is stored without the closing duplicate vertex, matching `Ring`.
-fn cell_polygon_ring(cell: h3o::CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use geo::{Centroid, Coord as GeoCoord, LineString, MultiPolygon, Polygon};
+use geo::{Centroid, Coord as GeoCoord, LineString};
 use kdtree::distance::squared_euclidean;
 use kdtree::KdTree;
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
+use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
@@ -277,40 +277,11 @@ fn representative_point(geom: &Geometry) -> Option<(f64, f64)> {
             );
             mls.centroid().map(|p| (p.x(), p.y()))
         }
-        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => to_multipolygon(geom)
+        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => crate::vector_common::to_multipolygon(geom)
             .and_then(|mp| mp.centroid())
             .map(|p| (p.x(), p.y())),
         _ => None,
     }
-}
-
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
 }
 
 // ── Parameters ────────────────────────────────────────────────────────────────
@@ -320,20 +291,6 @@ struct Params {
     closest_count: usize,
     angle: bool,
     location: bool,
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => {
-            Ok(Some(s.trim().parse::<f64>().map_err(|_| {
-                ToolError::Validation(format!("'{key}' must be a number"))
-            })?))
-        }
-        Some(_) => Err(ToolError::Validation(format!("'{key}' must be a number"))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<bool, ToolError> {
@@ -352,7 +309,7 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<bool, ToolError> {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let search_radius = parse_optional_f64(args, "search_radius")?;
+    let search_radius = crate::args_common::opt_f64(args, "search_radius")?;
     if let Some(r) = search_radius {
         if r.is_nan() || r <= 0.0 {
             return Err(ToolError::Validation(

@@ -35,6 +35,7 @@
 //!    - no self-intersection or collinear foldback within the arc;
 //!    - every incident ring keeps at least 3 vertices, non-zero area, and its
 //!      original orientation (no inverted polygons or holes).
+//!
 //!    Whenever a span violates any invariant, it restores its farthest
 //!    Douglas-Peucker split vertex and re-runs Douglas-Peucker on both child
 //!    spans so every omitted vertex stays within `tolerance`, processing only
@@ -487,8 +488,8 @@ pub(crate) fn simplify_line_network(
     for line in &lines {
         let closed = line.len() >= 3 && key(line[0]) == key(*line.last().unwrap());
         let unique_len = if closed { line.len() - 1 } else { line.len() };
-        for i in 0..unique_len {
-            let k = key(line[i]);
+        for (i, &pt) in line.iter().enumerate().take(unique_len) {
+            let k = key(pt);
             let inc = if !closed && (i == 0 || i == unique_len - 1) {
                 1
             } else {
@@ -673,7 +674,7 @@ fn simplify_linestring_coords_raw(coords: &[Coord], tol: f64) -> Vec<Coord> {
     coords
         .iter()
         .zip(&keep)
-        .filter_map(|(c, &k)| k.then(|| c.clone()))
+        .filter(|&(_c, &k)| k).map(|(c, &_k)| c.clone())
         .collect()
 }
 
@@ -699,14 +700,14 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(1.0);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(1.0);
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'tolerance' must be a positive number".to_string(),
         ));
     }
     let simplify_boundary = parse_optional_bool(args, "simplify_boundary")?.unwrap_or(true);
-    let snap_tolerance = parse_optional_f64(args, "snap_tolerance")?.unwrap_or(0.0);
+    let snap_tolerance = crate::args_common::opt_f64(args, "snap_tolerance")?.unwrap_or(0.0);
     if !(snap_tolerance >= 0.0 && snap_tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'snap_tolerance' must be a non-negative number".to_string(),
@@ -717,22 +718,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         simplify_boundary,
         snap_tolerance,
     })
-}
-
-pub(crate) fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 pub(crate) fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {
@@ -1545,8 +1530,7 @@ fn ring_points_with_zm(ring: &Ring, snap: f64) -> (Vec<P>, ZmMap) {
         }
     }
     let zm_map = if has_zm {
-        let mut map: HashMap<Key, Vec<(Option<f64>, Option<f64>)>> =
-            HashMap::with_capacity(pts.len());
+        let mut map: ZmLookup = HashMap::with_capacity(pts.len());
         for (&p, &zm) in pts.iter().zip(&zms) {
             map.entry(key(p)).or_default().push(zm);
         }
@@ -2664,10 +2648,9 @@ fn point_seg_dist(p: P, a: P, b: P) -> f64 {
 
 // ── Recursive geometry rebuild (with Z/M preservation) ───────────────────────
 
-fn pts_to_coords(
-    pts: &[P],
-    zm: Option<&HashMap<Key, Vec<(Option<f64>, Option<f64>)>>>,
-) -> Vec<Coord> {
+type ZmLookup = HashMap<Key, Vec<(Option<f64>, Option<f64>)>>;
+
+fn pts_to_coords(pts: &[P], zm: Option<&ZmLookup>) -> Vec<Coord> {
     let mut seen: HashMap<Key, usize> = HashMap::new();
     pts.iter()
         .map(|&p| {
@@ -2713,7 +2696,7 @@ fn line_indices_to_coords(
         .collect()
 }
 
-fn pts_to_ring(pts: &[P], zm: Option<&HashMap<Key, Vec<(Option<f64>, Option<f64>)>>>) -> Ring {
+fn pts_to_ring(pts: &[P], zm: Option<&ZmLookup>) -> Ring {
     Ring::new(pts_to_coords(pts, zm))
 }
 

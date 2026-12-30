@@ -445,7 +445,9 @@ fn dedup_ring(pts: &mut Vec<Coord>) {
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
-fn polygon_rings(geom: Option<&Geometry>) -> Option<(Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>)> {
+type PolyRings = (Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>);
+
+fn polygon_rings(geom: Option<&Geometry>) -> Option<PolyRings> {
     match geom? {
         Geometry::Polygon {
             exterior,
@@ -553,22 +555,6 @@ struct Params {
     adjacency_distance: f64,
 }
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(Some(n.as_f64().unwrap_or(f64::NAN))),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     let group = parse_optional_str(args, "group")?.map(str::to_string);
     let method = match parse_optional_str(args, "method")?.map(str::trim) {
@@ -580,13 +566,13 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(1.0);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(1.0);
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "'tolerance' must be a positive number".to_string(),
         ));
     }
-    let precision = match parse_optional_f64(args, "precision")? {
+    let precision = match crate::args_common::opt_f64(args, "precision")? {
         None => tolerance,
         Some(v) if v > 0.0 => v,
         Some(_) => {
@@ -595,7 +581,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ))
         }
     };
-    let adjacency_distance = match parse_optional_f64(args, "adjacency_distance")? {
+    let adjacency_distance = match crate::args_common::opt_f64(args, "adjacency_distance")? {
         None => 2.0 * tolerance,
         Some(v) if v > 0.0 => v,
         Some(_) => {

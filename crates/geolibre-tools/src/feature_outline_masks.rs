@@ -156,7 +156,7 @@ impl Tool for FeatureOutlineMasksTool {
                 let masked = load_input_layer(path)?;
                 let mut parts: Vec<Polygon> = Vec::new();
                 for f in masked.features.iter() {
-                    if let Some(mp) = f.geometry.as_ref().and_then(to_multipolygon) {
+                    if let Some(mp) = f.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) {
                         parts.extend(mp.0);
                     }
                 }
@@ -445,24 +445,6 @@ fn to_geo_geometry(g: &Geometry) -> Option<GeoGeometry> {
         Geometry::GeometryCollection(_) => return None,
     };
     Some(geom)
-}
-
-/// Converts a polygonal `wbvector` geometry to a `geo` `MultiPolygon` (for the
-/// masked-layer clip). Non-polygon geometries contribute nothing.
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts
-                .iter()
-                .map(|(ext, ints)| rings_to_polygon(ext, ints))
-                .collect(),
-        )),
-        _ => None,
-    }
 }
 
 fn coords_to_linestring(coords: &[Coord]) -> LineString {

@@ -81,7 +81,7 @@ impl Tool for Near3dTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        if let Some(r) = parse_optional_f64(args, "search_radius")? {
+        if let Some(r) = crate::args_common::opt_f64(args, "search_radius")? {
             if !r.is_finite() || r <= 0.0 {
                 return Err(ToolError::Validation(
                     "'search_radius' must be greater than 0".to_string(),
@@ -98,7 +98,7 @@ impl Tool for Near3dTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let radius = parse_optional_f64(args, "search_radius")?;
+        let radius = crate::args_common::opt_f64(args, "search_radius")?;
         let want_location = parse_optional_bool(args, "location")?.unwrap_or(false);
         let want_angle = parse_optional_bool(args, "angle")?.unwrap_or(false);
         let want_delta = parse_optional_bool(args, "delta")?.unwrap_or(false);
@@ -496,22 +496,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         Some(s) if !s.trim().is_empty() => Ok(s),
         _ => Err(ToolError::Validation(format!(
             "missing required string parameter '{key}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

@@ -231,7 +231,7 @@ fn build_shapes(layer: &Layer) -> Result<(String, usize, usize), ToolError> {
             let mut prev: Option<&Coord> = None;
             for (seq, c) in line.iter().enumerate() {
                 if let Some(p) = prev {
-                    dist += haversine_m(p.y, p.x, c.y, c.x);
+                    dist += crate::common::haversine_m(p.y, p.x, c.y, c.x);
                 }
                 csv.push_str(&csv_field(&id));
                 csv.push(',');
@@ -268,16 +268,6 @@ fn line_parts(geom: &Geometry) -> Vec<Vec<Coord>> {
         Geometry::MultiLineString(ls) => ls.clone(),
         _ => Vec::new(),
     }
-}
-
-/// Great-circle distance between two WGS84 lat/lon points, in metres.
-fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    const R: f64 = 6_371_000.0;
-    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
-    let dphi = (lat2 - lat1).to_radians();
-    let dlam = (lon2 - lon1).to_radians();
-    let a = (dphi / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dlam / 2.0).sin().powi(2);
-    2.0 * R * a.sqrt().asin()
 }
 
 /// Renders a coordinate with enough precision for GTFS (~1 cm) and no trailing

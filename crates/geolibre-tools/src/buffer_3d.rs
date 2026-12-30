@@ -92,7 +92,7 @@ impl Tool for Buffer3dTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        let d = parse_optional_f64(args, "distance")?.ok_or_else(|| {
+        let d = crate::args_common::opt_f64(args, "distance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'distance'".to_string())
         })?;
         if !d.is_finite() || d <= 0.0 {
@@ -100,7 +100,7 @@ impl Tool for Buffer3dTool {
                 "'distance' must be greater than 0".to_string(),
             ));
         }
-        if let Some(q) = parse_optional_f64(args, "quality")? {
+        if let Some(q) = crate::args_common::opt_f64(args, "quality")? {
             if !q.is_finite() || !(4.0..=64.0).contains(&q) {
                 return Err(ToolError::Validation(
                     "'quality' must be between 4 and 64".to_string(),
@@ -114,12 +114,12 @@ impl Tool for Buffer3dTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let default_dist = parse_optional_f64(args, "distance")?.ok_or_else(|| {
+        let default_dist = crate::args_common::opt_f64(args, "distance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'distance'".to_string())
         })?;
         let dist_field = parse_optional_str(args, "distance_field")?.map(String::from);
         let shape = parse_shape(args)?;
-        let quality = parse_optional_f64(args, "quality")?.unwrap_or(12.0) as usize;
+        let quality = crate::args_common::opt_f64(args, "quality")?.unwrap_or(12.0) as usize;
 
         let layer = load_input_layer(input)?;
         if let Some(f) = &dist_field {
@@ -401,22 +401,6 @@ fn parse_shape(args: &ToolArgs) -> Result<Shape, ToolError> {
         Some("flat") => Ok(Shape::Flat),
         Some(o) => Err(ToolError::Validation(format!(
             "'shape' must be round or flat, got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

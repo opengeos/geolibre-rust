@@ -82,7 +82,7 @@ impl Tool for SubsetFeaturesTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        let size = parse_optional_f64(args, "size")?.unwrap_or(50.0);
+        let size = crate::args_common::opt_f64(args, "size")?.unwrap_or(50.0);
         let method = parse_method(args)?;
         if size < 0.0 {
             return Err(ToolError::Validation(
@@ -102,7 +102,7 @@ impl Tool for SubsetFeaturesTool {
         let input = require_str(args, "input")?;
         let out_train = parse_optional_str(args, "output_training")?;
         let out_test = parse_optional_str(args, "output_test")?;
-        let size = parse_optional_f64(args, "size")?.unwrap_or(50.0);
+        let size = crate::args_common::opt_f64(args, "size")?.unwrap_or(50.0);
         let method = parse_method(args)?;
         let seed = parse_optional_u64(args, "seed")?.unwrap_or(DEFAULT_SEED);
         let group_field = parse_optional_str(args, "group_field")?;
@@ -299,24 +299,8 @@ fn parse_method(args: &ToolArgs) -> Result<SizeMethod, ToolError> {
     }
 }
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {
-    Ok(parse_optional_f64(args, key)?.map(|v| v.abs() as u64))
+    Ok(crate::args_common::opt_f64(args, key)?.map(|v| v.abs() as u64))
 }
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {

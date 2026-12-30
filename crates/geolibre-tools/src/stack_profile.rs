@@ -87,7 +87,7 @@ impl Tool for StackProfileTool {
             ));
         }
         parse_method(args)?;
-        if let Some(d) = parse_optional_f64(args, "sample_distance")? {
+        if let Some(d) = crate::args_common::opt_f64(args, "sample_distance")? {
             if d <= 0.0 {
                 return Err(ToolError::Validation(
                     "'sample_distance' must be positive".to_string(),
@@ -132,7 +132,7 @@ impl Tool for StackProfileTool {
                 .info("surfaces do not share a CRS; stations outside a surface will be null");
         }
 
-        let step = match parse_optional_f64(args, "sample_distance")? {
+        let step = match crate::args_common::opt_f64(args, "sample_distance")? {
             Some(d) => d,
             None => surfaces
                 .iter()
@@ -386,22 +386,6 @@ fn key_of(v: Option<&FieldValue>) -> String {
 
 fn split_list(s: &str) -> Vec<String> {
     crate::common::split_path_list(s)
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {

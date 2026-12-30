@@ -154,8 +154,8 @@ struct Params {
 
 impl Params {
     fn parse(args: &ToolArgs) -> Result<Self, ToolError> {
-        let factor = parse_optional_f64(args, "factor")?.unwrap_or(1.0);
-        let offset = parse_optional_f64(args, "offset")?.unwrap_or(0.0);
+        let factor = crate::args_common::opt_f64(args, "factor")?.unwrap_or(1.0);
+        let offset = crate::args_common::opt_f64(args, "offset")?.unwrap_or(0.0);
 
         let from_unit = parse_optional_str(args, "from_unit")?;
         let to_unit = parse_optional_str(args, "to_unit")?;
@@ -202,24 +202,6 @@ fn meters_per_unit(unit: &str) -> Result<f64, ToolError> {
         }
     };
     Ok(m)
-}
-
-/// Parses an optional numeric parameter accepting a JSON number OR a numeric
-/// string (host UIs post scalars as strings). Absent / null / empty -> None.
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 /// Applies `f` to every coordinate in `geom`, mutating it in place.

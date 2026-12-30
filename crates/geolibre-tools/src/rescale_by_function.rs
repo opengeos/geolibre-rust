@@ -317,9 +317,9 @@ fn parse_function(args: &ToolArgs) -> Result<Function, ToolError> {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let from_scale = parse_optional_f64(args, "from_scale")?.unwrap_or(0.0);
-    let to_scale = parse_optional_f64(args, "to_scale")?.unwrap_or(1.0);
-    let band_1 = match parse_optional_f64(args, "band")? {
+    let from_scale = crate::args_common::opt_f64(args, "from_scale")?.unwrap_or(0.0);
+    let to_scale = crate::args_common::opt_f64(args, "to_scale")?.unwrap_or(1.0);
+    let band_1 = match crate::args_common::opt_f64(args, "band")? {
         None => 1,
         Some(v) if v.fract() == 0.0 && v >= 1.0 => v as isize,
         Some(_) => {
@@ -331,30 +331,14 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     Ok(Params {
         from_scale,
         to_scale,
-        param1: parse_optional_f64(args, "param1")?,
-        param2: parse_optional_f64(args, "param2")?,
-        low_threshold: parse_optional_f64(args, "low_threshold")?,
-        high_threshold: parse_optional_f64(args, "high_threshold")?,
-        value_below: parse_optional_f64(args, "value_below")?,
-        value_above: parse_optional_f64(args, "value_above")?,
+        param1: crate::args_common::opt_f64(args, "param1")?,
+        param2: crate::args_common::opt_f64(args, "param2")?,
+        low_threshold: crate::args_common::opt_f64(args, "low_threshold")?,
+        high_threshold: crate::args_common::opt_f64(args, "high_threshold")?,
+        value_below: crate::args_common::opt_f64(args, "value_below")?,
+        value_above: crate::args_common::opt_f64(args, "value_above")?,
         band_0: band_1 - 1,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {

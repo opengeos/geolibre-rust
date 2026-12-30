@@ -71,7 +71,7 @@ impl Tool for GroupByProximityTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
         parse_relationship(args)?;
-        parse_optional_f64(args, "spatial_near_distance")?;
+        crate::args_common::opt_f64(args, "spatial_near_distance")?;
         Ok(())
     }
 
@@ -81,7 +81,7 @@ impl Tool for GroupByProximityTool {
         let rel = parse_relationship(args)?;
         let distance = match rel {
             Relationship::Intersects => 0.0,
-            Relationship::Near => parse_optional_f64(args, "spatial_near_distance")?.unwrap_or(0.0),
+            Relationship::Near => crate::args_common::opt_f64(args, "spatial_near_distance")?.unwrap_or(0.0),
         };
         if distance < 0.0 {
             return Err(ToolError::Validation(
@@ -380,22 +380,6 @@ fn parse_relationship(args: &ToolArgs) -> Result<Relationship, ToolError> {
         Some("intersects") => Ok(Relationship::Intersects),
         Some(o) => Err(ToolError::Validation(format!(
             "'relationship' must be 'near' or 'intersects', got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

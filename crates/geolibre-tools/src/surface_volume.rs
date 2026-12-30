@@ -162,8 +162,9 @@ impl Tool for SurfaceVolumeTool {
         }
         let band = (band_1based - 1) as isize;
 
-        let cell_area = raster.cell_size_x.abs() * raster.cell_size_y.abs();
-        if !cell_area.is_finite() || cell_area <= 0.0 {
+        let (dx_check, dy_check) = crate::common::raster_metric_cell_sizes(&raster);
+        let check_area = dx_check * dy_check;
+        if !check_area.is_finite() || check_area <= 0.0 {
             return Err(ToolError::Execution(
                 "raster has a non-positive cell size; cannot compute areas".to_string(),
             ));
@@ -181,10 +182,10 @@ impl Tool for SurfaceVolumeTool {
         let rows = raster.rows as isize;
         let cols = raster.cols as isize;
         let nodata = raster.nodata;
-        let dx = raster.cell_size_x.abs();
-        let dy = raster.cell_size_y.abs();
 
         for row in 0..rows {
+            let (dx, dy) = crate::common::raster_row_metric_cell_sizes(&raster, row as usize);
+            let cell_area = dx * dy;
             for col in 0..cols {
                 let z = raster.get(band, row, col);
                 if z == nodata || !z.is_finite() {
@@ -240,7 +241,7 @@ impl Tool for SurfaceVolumeTool {
         }
         outputs.insert("reference_plane".to_string(), json!(prm.plane));
         outputs.insert("direction".to_string(), json!(prm.direction.label()));
-        outputs.insert("cell_area".to_string(), json!(cell_area));
+        outputs.insert("cell_area".to_string(), json!(check_area));
 
         Ok(ToolRunResult { outputs })
     }
@@ -315,7 +316,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let plane = parse_optional_f64(args, "reference_plane")?.unwrap_or(0.0);
+    let plane = crate::args_common::opt_f64(args, "reference_plane")?.unwrap_or(0.0);
     if !plane.is_finite() {
         return Err(ToolError::Validation(
             "parameter 'reference_plane' must be finite".to_string(),
@@ -327,7 +328,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         Some(s) => Direction::parse(s)?,
     };
 
-    let band = match parse_optional_f64(args, "band")? {
+    let band = match crate::args_common::opt_f64(args, "band")? {
         None => 1,
         Some(v) if v.fract() == 0.0 && v >= 1.0 => v as u64,
         Some(_) => {
@@ -342,24 +343,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         direction,
         band,
     })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs post scalars as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

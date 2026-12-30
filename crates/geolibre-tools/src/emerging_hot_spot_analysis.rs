@@ -269,7 +269,7 @@ impl Tool for EmergingHotSpotAnalysisTool {
 
             let n_hot = series.iter().filter(|z| **z > Z_CRIT).count() as i64;
             let n_cold = series.iter().filter(|z| **z < -Z_CRIT).count() as i64;
-            let ring = cell_polygon_ring(cells[ci]);
+            let ring = crate::h3_common::cell_polygon_ring(cells[ci]);
             out.add_feature(
                 Some(Geometry::polygon(ring, Vec::new())),
                 &[
@@ -639,13 +639,6 @@ fn accumulate_coords(geom: &Geometry, sx: &mut f64, sy: &mut f64, n: &mut u64) {
             }
         }
     }
-}
-
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
 }
 
 #[cfg(test)]

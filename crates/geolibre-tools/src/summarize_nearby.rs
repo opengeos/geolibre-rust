@@ -176,7 +176,7 @@ impl Tool for SummarizeNearbyTool {
                     })
                     .collect();
                 match kind {
-                    SummaryKind::Polygon => to_multipolygon(geom).map(|poly| {
+                    SummaryKind::Polygon => crate::vector_common::to_multipolygon(geom).map(|poly| {
                         let total = poly.unsigned_area();
                         let bbox = poly.bounding_rect();
                         SummaryFeat {
@@ -518,19 +518,6 @@ fn to_geo_geometry(g: &Geometry) -> Option<GeoGeometry> {
         Geometry::GeometryCollection(_) => return None,
     };
     Some(geom)
-}
-
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
 }
 
 fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {

@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 
 use geo::{
-    Area, BooleanOps, Buffer, Centroid, Contains, Coord as GeoCoord, LineString, MultiPolygon,
+    Area, BooleanOps, Buffer, Centroid, Contains, LineString, MultiPolygon,
     Point, Polygon, Simplify, Validation,
 };
 use serde_json::{json, Value};
@@ -135,7 +135,7 @@ impl Tool for DelineateBuiltUpAreasTool {
         let mut buildings: Vec<Polygon> = Vec::new();
         let mut centroids: Vec<Point> = Vec::new();
         for feature in &layer.features {
-            let Some(mp) = feature.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(mp) = feature.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue;
             };
             if let Some(c) = mp.centroid() {
@@ -238,7 +238,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let grouping_distance = parse_optional_f64(args, "grouping_distance")?.ok_or_else(|| {
+    let grouping_distance = crate::args_common::opt_f64(args, "grouping_distance")?.ok_or_else(|| {
         ToolError::Validation("missing required parameter 'grouping_distance'".to_string())
     })?;
     if !(grouping_distance > 0.0 && grouping_distance.is_finite()) {
@@ -246,7 +246,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             "parameter 'grouping_distance' must be a positive number".to_string(),
         ));
     }
-    let min_building_count = match parse_optional_f64(args, "min_building_count")? {
+    let min_building_count = match crate::args_common::opt_f64(args, "min_building_count")? {
         None => 1,
         Some(v) if v.fract() == 0.0 && v >= 1.0 && v.is_finite() => v as usize,
         Some(_) => {
@@ -255,7 +255,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ))
         }
     };
-    let min_area = parse_optional_f64(args, "min_area")?;
+    let min_area = crate::args_common::opt_f64(args, "min_area")?;
     if let Some(m) = min_area {
         if !(m > 0.0 && m.is_finite()) {
             return Err(ToolError::Validation(
@@ -263,7 +263,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ));
         }
     }
-    let simplify_tolerance = parse_optional_f64(args, "simplify_tolerance")?;
+    let simplify_tolerance = crate::args_common::opt_f64(args, "simplify_tolerance")?;
     if let Some(t) = simplify_tolerance {
         if !(t >= 0.0 && t.is_finite()) {
             return Err(ToolError::Validation(
@@ -279,24 +279,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     })
 }
 
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
 /// Drops interior rings (holes) whose area is below `min_area`, e.g. courtyards
@@ -308,41 +290,6 @@ fn fill_small_holes(poly: Polygon, min_area: f64) -> Polygon {
         .filter(|ring| Polygon::new(ring.clone(), vec![]).unsigned_area() >= min_area)
         .collect();
     Polygon::new(exterior, kept)
-}
-
-/// Converts a polygonal `wbvector` geometry to a `geo` `MultiPolygon`. Returns
-/// `None` for non-polygon geometries (which the tool ignores).
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts
-                .iter()
-                .map(|(ext, ints)| rings_to_polygon(ext, ints))
-                .collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    // `geo` closes rings itself; the missing closing vertex in `Ring` is fine.
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
 }
 
 /// Converts a single `geo` `Polygon` to a `wbvector` `Geometry::Polygon`.
@@ -549,7 +496,7 @@ mod tests {
         );
         assert!(out.outputs["feature_count"].as_i64().unwrap() >= 1);
         for f in &layer.features {
-            let mp = to_multipolygon(f.geometry.as_ref().unwrap()).unwrap();
+            let mp = crate::vector_common::to_multipolygon(f.geometry.as_ref().unwrap()).unwrap();
             assert!(mp.is_valid(), "simplified built-up area must be valid");
         }
     }

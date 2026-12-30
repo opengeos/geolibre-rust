@@ -81,7 +81,7 @@ impl Tool for SimplifyBuildingTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        let tol = parse_optional_f64(args, "tolerance")?.ok_or_else(|| {
+        let tol = crate::args_common::opt_f64(args, "tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'tolerance'".to_string())
         })?;
         if !tol.is_finite() || tol <= 0.0 {
@@ -89,14 +89,14 @@ impl Tool for SimplifyBuildingTool {
                 "'tolerance' must be greater than 0".to_string(),
             ));
         }
-        if let Some(a) = parse_optional_f64(args, "minimum_area")? {
+        if let Some(a) = crate::args_common::opt_f64(args, "minimum_area")? {
             if !a.is_finite() || a < 0.0 {
                 return Err(ToolError::Validation(
                     "'minimum_area' must be zero or greater".to_string(),
                 ));
             }
         }
-        if let Some(c) = parse_optional_f64(args, "corner_tolerance")? {
+        if let Some(c) = crate::args_common::opt_f64(args, "corner_tolerance")? {
             if !c.is_finite() || !(0.0..90.0).contains(&c) {
                 return Err(ToolError::Validation(
                     "'corner_tolerance' must be in [0, 90)".to_string(),
@@ -110,12 +110,12 @@ impl Tool for SimplifyBuildingTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let tolerance = parse_optional_f64(args, "tolerance")?.ok_or_else(|| {
+        let tolerance = crate::args_common::opt_f64(args, "tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'tolerance'".to_string())
         })?;
-        let min_area = parse_optional_f64(args, "minimum_area")?.unwrap_or(0.0);
+        let min_area = crate::args_common::opt_f64(args, "minimum_area")?.unwrap_or(0.0);
         let keep_points = parse_optional_bool(args, "keep_collapsed_points")?.unwrap_or(false);
-        let corner_tol = parse_optional_f64(args, "corner_tolerance")?.unwrap_or(20.0);
+        let corner_tol = crate::args_common::opt_f64(args, "corner_tolerance")?.unwrap_or(20.0);
 
         let layer = load_input_layer(input)?;
 
@@ -142,7 +142,7 @@ impl Tool for SimplifyBuildingTool {
             let Some(geom) = feat.geometry.as_ref() else {
                 continue;
             };
-            let Some(mp) = to_multipolygon(geom) else {
+            let Some(mp) = crate::vector_common::to_multipolygon(geom) else {
                 // Non-areal geometry passes straight through, untouched.
                 let mut fields = base_fields(&layer, feat);
                 fields.push(("collapsed".to_string(), FieldValue::Integer(0)));
@@ -406,35 +406,6 @@ fn count_vertices(geom: &Geometry) -> usize {
     }
 }
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> Geometry {
     Geometry::MultiPolygon(
         mp.0.iter()
@@ -464,22 +435,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, k: &str) -> Result<Option<bool>, ToolError> {

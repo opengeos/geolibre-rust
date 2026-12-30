@@ -367,8 +367,8 @@ fn components_within(recs: &[Rec], idxs: &[usize], radius: f64) -> Vec<Vec<usize
         }
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for li in 0..n {
-        groups.entry(uf.find(li)).or_default().push(idxs[li]);
+    for (li, &idx) in idxs.iter().enumerate().take(n) {
+        groups.entry(uf.find(li)).or_default().push(idx);
     }
     groups.into_values().collect()
 }

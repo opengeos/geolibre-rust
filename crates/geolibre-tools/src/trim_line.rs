@@ -304,7 +304,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let dangle_length = parse_optional_f64(args, "dangle_length")?.ok_or_else(|| {
+    let dangle_length = crate::args_common::opt_f64(args, "dangle_length")?.ok_or_else(|| {
         ToolError::Validation("missing required numeric parameter 'dangle_length'".to_string())
     })?;
     if !(dangle_length > 0.0 && dangle_length.is_finite()) {
@@ -313,7 +313,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         ));
     }
     let keep_short = parse_optional_bool(args, "keep_short")?.unwrap_or(true);
-    let snap_tolerance = parse_optional_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
+    let snap_tolerance = crate::args_common::opt_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
     if !(snap_tolerance > 0.0 && snap_tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'snap_tolerance' must be a positive number".to_string(),
@@ -324,22 +324,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         keep_short,
         snap_tolerance,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {

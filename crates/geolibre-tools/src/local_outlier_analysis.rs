@@ -24,7 +24,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Coord, FieldValue, Geometry, GeometryType, Layer};
+use wbvector::{FieldValue, Geometry, GeometryType, Layer};
 
 use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
@@ -251,7 +251,7 @@ impl Tool for LocalOutlierAnalysisTool {
             let n_out = counts[2] + counts[3];
             total_outliers += n_out;
             let dominant = dominant_label(&counts);
-            let ring = cell_polygon_ring(cells[ci]);
+            let ring = crate::h3_common::cell_polygon_ring(cells[ci]);
             out.add_feature(
                 Some(Geometry::polygon(ring, Vec::new())),
                 &[
@@ -292,13 +292,6 @@ fn dominant_label(counts: &[i64; 4]) -> &'static str {
     } else {
         labels[bi]
     }
-}
-
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
 }
 
 fn point_lnglat(geom: &Geometry) -> Option<(f64, f64)> {

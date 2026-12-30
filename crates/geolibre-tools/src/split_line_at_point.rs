@@ -358,7 +358,7 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
 }
 
 fn parse_radius(args: &ToolArgs) -> Result<f64, ToolError> {
-    let radius = parse_optional_f64(args, "search_radius")?.ok_or_else(|| {
+    let radius = crate::args_common::opt_f64(args, "search_radius")?.ok_or_else(|| {
         ToolError::Validation("required parameter 'search_radius' is missing".into())
     })?;
     if !(radius > 0.0 && radius.is_finite()) {
@@ -367,22 +367,6 @@ fn parse_radius(args: &ToolArgs) -> Result<f64, ToolError> {
         ));
     }
     Ok(radius)
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

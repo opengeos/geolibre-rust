@@ -122,7 +122,7 @@ impl Tool for RemoveOverlapMultipleTool {
             let Some(geom) = feature.geometry.as_ref() else {
                 continue;
             };
-            let Some(mp) = to_multipolygon(geom) else {
+            let Some(mp) = crate::vector_common::to_multipolygon(geom) else {
                 continue;
             };
             if mp.unsigned_area() <= 0.0 {
@@ -500,35 +500,6 @@ fn bbox_overlap(a: &[f64; 4], b: &[f64; 4]) -> bool {
 
 // ── geo <-> wbvector conversion ───────────────────────────────────────────────
 
-fn to_multipolygon(geom: &wbvector::Geometry) -> Option<MultiPolygon> {
-    match geom {
-        wbvector::Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        wbvector::Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> wbvector::Geometry {
     wbvector::Geometry::MultiPolygon(mp.0.iter().map(polygon_to_rings).collect())
 }
@@ -636,7 +607,7 @@ mod tests {
     }
 
     fn geom_area(geom: &Geometry) -> f64 {
-        to_multipolygon(geom)
+        crate::vector_common::to_multipolygon(geom)
             .map(|m| m.unsigned_area())
             .unwrap_or(0.0)
     }
@@ -647,8 +618,8 @@ mod tests {
         let a = square(0.0, 0.0, 10.0);
         let b = square(5.0, 0.0, 10.0);
         let union_area = {
-            let ma = to_multipolygon(&a).unwrap();
-            let mb = to_multipolygon(&b).unwrap();
+            let ma = crate::vector_common::to_multipolygon(&a).unwrap();
+            let mb = crate::vector_common::to_multipolygon(&b).unwrap();
             ma.union(&mb).unsigned_area()
         };
         let input = layer_of(vec![("A", a), ("B", b)]);
@@ -658,7 +629,7 @@ mod tests {
 
         let mps: Vec<MultiPolygon> = layer
             .iter()
-            .map(|f| to_multipolygon(f.geometry.as_ref().unwrap()).unwrap())
+            .map(|f| crate::vector_common::to_multipolygon(f.geometry.as_ref().unwrap()).unwrap())
             .collect();
         let total: f64 = mps.iter().map(|m| m.unsigned_area()).sum();
         assert!(

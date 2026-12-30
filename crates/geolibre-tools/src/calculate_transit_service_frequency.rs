@@ -12,7 +12,8 @@
 //! actually run on a given date, counts arrivals or departures, and can
 //! aggregate to route polylines.
 //!
-//! `input` is a path to an extracted GTFS feed directory. Output is EPSG:4326.
+//! `input` is a path to an extracted GTFS feed directory or a `.zip` GTFS
+//! archive. Output is EPSG:4326.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,6 +24,7 @@ use wbcore::{
 };
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
+use crate::gtfs_common::{parse_gtfs_time, GtfsFeed, Table};
 use crate::vector_common::{parse_optional_str, write_or_store_layer};
 
 pub struct CalculateTransitServiceFrequencyTool;
@@ -38,7 +40,7 @@ impl Tool for CalculateTransitServiceFrequencyTool {
             params: vec![
                 ToolParamSpec {
                     name: "input",
-                    description: "Path to an extracted GTFS feed directory.",
+                    description: "Path to an extracted GTFS feed directory or a .zip GTFS archive.",
                     required: true,
                 },
                 ToolParamSpec {
@@ -103,8 +105,10 @@ impl Tool for CalculateTransitServiceFrequencyTool {
             "departure_time"
         };
 
+        let mut feed = GtfsFeed::open(dir)?;
+
         // trips.txt -> trip -> (service_id, route_id, shape_id)
-        let trips_tbl = read_table(dir, "trips.txt")?;
+        let trips_tbl = feed.read_table("trips.txt")?;
         let t_trip = trips_tbl.col("trip_id")?;
         let t_service = trips_tbl.col("service_id").ok();
         let t_route = trips_tbl.col("route_id").ok();
@@ -123,7 +127,7 @@ impl Tool for CalculateTransitServiceFrequencyTool {
 
         // Active services on `date` (all services if no date given).
         let active: Option<HashSet<String>> = match &date {
-            Some(d) => Some(active_services(dir, d)?),
+            Some(d) => Some(active_services(&mut feed, d)?),
             None => None,
         };
         let is_active = |trip: &str| -> bool {
@@ -140,7 +144,7 @@ impl Tool for CalculateTransitServiceFrequencyTool {
         };
 
         // Count qualifying stop-time events.
-        let st = read_table(dir, "stop_times.txt")?;
+        let st = feed.read_table("stop_times.txt")?;
         let s_trip = st.col("trip_id")?;
         let s_stop = st.col("stop_id")?;
         let s_time = st.col(time_col)?;
@@ -165,9 +169,9 @@ impl Tool for CalculateTransitServiceFrequencyTool {
         }
 
         let (layer, feature_count) = match target {
-            Target::Stops => build_stops(dir, &stop_counts, hours)?,
+            Target::Stops => build_stops(&mut feed, &stop_counts, hours)?,
             Target::Lines => build_lines(
-                dir,
+                &mut feed,
                 &qualifying_trips,
                 &trip_route,
                 &trips_tbl,
@@ -196,11 +200,11 @@ impl Tool for CalculateTransitServiceFrequencyTool {
 
 /// Builds the per-stop point layer with counts and trips-per-hour.
 fn build_stops(
-    dir: &str,
+    feed: &mut GtfsFeed,
     counts: &HashMap<String, u64>,
     hours: f64,
 ) -> Result<(Layer, usize), ToolError> {
-    let stops = read_table(dir, "stops.txt")?;
+    let stops = feed.read_table("stops.txt")?;
     let i_id = stops.col("stop_id")?;
     let i_name = stops.col("stop_name").unwrap_or(usize::MAX);
     let i_lat = stops.col("stop_lat")?;
@@ -247,7 +251,7 @@ fn build_stops(
 /// Builds a per-route polyline layer whose frequency is the number of qualifying
 /// trips on the route within the window.
 fn build_lines(
-    dir: &str,
+    feed: &mut GtfsFeed,
     qualifying_trips: &HashSet<String>,
     trip_route: &HashMap<String, String>,
     trips_tbl: &Table,
@@ -279,11 +283,11 @@ fn build_lines(
     }
 
     // shape_id -> ordered coords.
-    let shapes: HashMap<String, Vec<Coord>> = match read_table(dir, "shapes.txt") {
+    let shapes: HashMap<String, Vec<Coord>> = match feed.read_table("shapes.txt") {
         Ok(tbl) => shape_geometries(&tbl)?,
         Err(_) => HashMap::new(),
     };
-    let route_name = route_names(dir);
+    let route_name = route_names(feed);
 
     let mut layer = Layer::new("transit_frequency_lines")
         .with_geom_type(GeometryType::LineString)
@@ -353,9 +357,9 @@ fn shape_geometries(tbl: &Table) -> Result<HashMap<String, Vec<Coord>>, ToolErro
         .collect())
 }
 
-fn route_names(dir: &str) -> HashMap<String, String> {
+fn route_names(feed: &mut GtfsFeed) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if let Ok(routes) = read_table(dir, "routes.txt") {
+    if let Ok(routes) = feed.read_table("routes.txt") {
         if let Ok(r_id) = routes.col("route_id") {
             let short = routes.col("route_short_name").ok();
             let long = routes.col("route_long_name").ok();
@@ -376,7 +380,7 @@ fn route_names(dir: &str) -> HashMap<String, String> {
 
 /// Resolves the set of service_ids active on `date` (YYYYMMDD) from
 /// `calendar.txt` (weekday + date-range) and `calendar_dates.txt` (exceptions).
-fn active_services(dir: &str, date: &str) -> Result<HashSet<String>, ToolError> {
+fn active_services(feed: &mut GtfsFeed, date: &str) -> Result<HashSet<String>, ToolError> {
     let ymd: i64 = date
         .trim()
         .parse()
@@ -384,7 +388,7 @@ fn active_services(dir: &str, date: &str) -> Result<HashSet<String>, ToolError> 
     let weekday = weekday_of(date)?; // 0=Mon .. 6=Sun
     let mut active: HashSet<String> = HashSet::new();
 
-    if let Ok(cal) = read_table(dir, "calendar.txt") {
+    if let Ok(cal) = feed.read_table("calendar.txt") {
         let c_service = cal.col("service_id")?;
         let day_cols = [
             "monday",
@@ -422,7 +426,7 @@ fn active_services(dir: &str, date: &str) -> Result<HashSet<String>, ToolError> 
         }
     }
 
-    if let Ok(cd) = read_table(dir, "calendar_dates.txt") {
+    if let Ok(cd) = feed.read_table("calendar_dates.txt") {
         if let (Ok(c_service), Ok(c_date), Ok(c_ex)) = (
             cd.col("service_id"),
             cd.col("date"),
@@ -475,90 +479,6 @@ fn weekday_of(date: &str) -> Result<usize, ToolError> {
     Ok(((dow_sun0 + 6) % 7) as usize)
 }
 
-// ── Minimal CSV table (shared shape with gtfs_to_features) ───────────────────
-
-struct Table {
-    header: HashMap<String, usize>,
-    rows: Vec<Vec<String>>,
-}
-
-impl Table {
-    fn col(&self, name: &str) -> Result<usize, ToolError> {
-        self.header
-            .get(name)
-            .copied()
-            .ok_or_else(|| ToolError::Validation(format!("GTFS column '{name}' not found")))
-    }
-}
-
-fn read_table(dir: &str, file: &str) -> Result<Table, ToolError> {
-    let path = std::path::Path::new(dir).join(file);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| ToolError::Execution(format!("failed reading {}: {e}", path.display())))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut lines = text.lines();
-    let header_line = lines
-        .next()
-        .ok_or_else(|| ToolError::Execution(format!("{file} is empty")))?;
-    let header: HashMap<String, usize> = split_csv(header_line)
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| (name.trim().to_string(), i))
-        .collect();
-    let rows: Vec<Vec<String>> = lines
-        .filter(|l| !l.trim().is_empty())
-        .map(split_csv)
-        .collect();
-    Ok(Table { header, rows })
-}
-
-fn split_csv(line: &str) -> Vec<String> {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else {
-            match c {
-                '"' => in_quotes = true,
-                ',' => out.push(std::mem::take(&mut cur)),
-                _ => cur.push(c),
-            }
-        }
-    }
-    out.push(cur);
-    out
-}
-
-fn parse_gtfs_time(s: &str) -> Result<i64, ToolError> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return Err(ToolError::Validation(format!(
-            "time '{s}' must be HH:MM[:SS]"
-        )));
-    }
-    let h: i64 = parts[0].parse().map_err(|_| bad_time(s))?;
-    let m: i64 = parts[1].parse().map_err(|_| bad_time(s))?;
-    let sec: i64 = parts.get(2).map(|p| p.parse().unwrap_or(0)).unwrap_or(0);
-    Ok(h * 3600 + m * 60 + sec)
-}
-
-fn bad_time(s: &str) -> ToolError {
-    ToolError::Validation(format!("time '{s}' must be HH:MM[:SS]"))
-}
-
 // ── Params ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -593,7 +513,7 @@ fn parse_count(args: &ToolArgs) -> Result<CountField, ToolError> {
 }
 
 fn parse_duration_minutes(args: &ToolArgs) -> Result<Option<f64>, ToolError> {
-    let val = parse_optional_f64(args, "duration_minutes")?;
+    let val = crate::args_common::opt_f64(args, "duration_minutes")?;
     if let Some(d) = val {
         if !d.is_finite() || d <= 0.0 {
             return Err(ToolError::Validation(
@@ -602,22 +522,6 @@ fn parse_duration_minutes(args: &ToolArgs) -> Result<Option<f64>, ToolError> {
         }
     }
     Ok(val)
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
@@ -808,5 +712,39 @@ mod tests {
         assert!(validate(json!({ "input": "/d", "duration_minutes": "NaN" })).is_err());
         assert!(validate(json!({ "input": "/d", "duration_minutes": "inf" })).is_err());
         assert!(validate(json!({ "input": "/d", "duration_minutes": 30 })).is_ok());
+    }
+
+    #[test]
+    fn reads_gtfs_frequency_directly_from_zip_archive() {
+        use std::io::Write;
+        let dir = write_feed();
+        let zip_path = dir.join("freq_feed.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in [
+                "stops.txt",
+                "routes.txt",
+                "trips.txt",
+                "shapes.txt",
+                "stop_times.txt",
+                "calendar.txt",
+                "calendar_dates.txt",
+            ] {
+                let p = dir.join(name);
+                if p.exists() {
+                    let bytes = std::fs::read(&p).unwrap();
+                    zw.start_file(name, opts).unwrap();
+                    zw.write_all(&bytes).unwrap();
+                }
+            }
+            zw.finish().unwrap();
+        }
+        let (out, _l) = run(json!({
+            "input": zip_path.to_str().unwrap(),
+            "date": "20200104"
+        }));
+        assert_eq!(out.outputs["qualifying_trips"], json!(1));
     }
 }

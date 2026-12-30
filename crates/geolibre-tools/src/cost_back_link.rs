@@ -21,7 +21,8 @@
 //! ArcGIS's convention, preserved exactly so the output is interchangeable:
 //! `0` marks a source cell, and `1`–`8` give the direction of the **next cell
 //! on the way back to the source**, starting at `1` = east and proceeding
-//! counter-clockwise. Unreachable cells are no-data.
+//! clockwise (`1=E, 2=SE, 3=S, 4=SW, 5=W, 6=NW, 7=N, 8=NE`). Unreachable cells
+//! are no-data.
 //!
 //! ## Surface mode
 //!
@@ -49,18 +50,21 @@ use crate::common::{
 use crate::raster_stack::check_alignment_refs;
 use crate::vector_common::{load_input_layer, parse_optional_str};
 
-/// Neighbour offsets in ArcGIS backlink order: 1 = east, counter-clockwise.
-/// Index `k` here encodes as `k + 1`.
-const NEIGHBOURS: [(isize, isize); 8] = [
+/// Neighbour offsets in ArcGIS backlink order: 1 = east, clockwise
+/// (`1=E, 2=SE, 3=S, 4=SW, 5=W, 6=NW, 7=N, 8=NE`). Index `k` here encodes as
+/// `k + 1`, and opposite directions are 4 apart.
+pub(crate) const BACKLINK_NEIGHBOURS: [(isize, isize); 8] = [
     (0, 1),   // 1 east
-    (-1, 1),  // 2 north-east
-    (-1, 0),  // 3 north
-    (-1, -1), // 4 north-west
+    (1, 1),   // 2 south-east
+    (1, 0),   // 3 south
+    (1, -1),  // 4 south-west
     (0, -1),  // 5 west
-    (1, -1),  // 6 south-west
-    (1, 0),   // 7 south
-    (1, 1),   // 8 south-east
+    (-1, -1), // 6 north-west
+    (-1, 0),  // 7 north
+    (-1, 1),  // 8 north-east
 ];
+
+const NEIGHBOURS: [(isize, isize); 8] = BACKLINK_NEIGHBOURS;
 
 pub struct CostBackLinkTool;
 
@@ -90,7 +94,7 @@ impl Tool for CostBackLinkTool {
                 },
                 ToolParamSpec {
                     name: "output",
-                    description: "Output backlink raster (0 = source, 1-8 = direction toward the source, 1 = east counter-clockwise). If omitted, stored in memory.",
+                    description: "Output backlink raster (0 = source, 1-8 = direction toward the source, 1 = east clockwise: 1=E, 2=SE, 3=S, 4=SW, 5=W, 6=NW, 7=N, 8=NE). If omitted, stored in memory.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -504,13 +508,23 @@ mod tests {
 
     #[test]
     fn diagonal_steps_use_the_diagonal_codes() {
-        // Covers codes 2/4/6/8, which the axis-aligned tests never exercise.
-        // Source at the north-west corner of a 2x2 grid: the opposite corner
-        // steps back north-west, which is code 4.
-        let src = raster(2, 2, &[1.0, 0.0, 0.0, 0.0]);
-        let cost = raster(2, 2, &[1.0, 1.0, 1.0, 1.0]);
+        // Covers ArcGIS clockwise codes around a central source cell:
+        // from (1,1) each neighbour steps back toward (1,1):
+        //   (0,0)->SE(2), (0,1)->S(3),  (0,2)->SW(4),
+        //   (1,0)->E(1),  (1,1)->0,     (1,2)->W(5),
+        //   (2,0)->NE(8), (2,1)->N(7),  (2,2)->NW(6).
+        let src = raster(3, 3, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let cost = raster(3, 3, &[1.0; 9]);
         let (link, _, _) = run(json!({"source": src, "cost": cost}));
-        assert_eq!(link.get(0, 1, 1), 4.0, "expected a north-west backlink");
+        assert_eq!(link.get(0, 0, 0), 2.0, "SE toward centre");
+        assert_eq!(link.get(0, 0, 1), 3.0, "S toward centre");
+        assert_eq!(link.get(0, 0, 2), 4.0, "SW toward centre");
+        assert_eq!(link.get(0, 1, 0), 1.0, "E toward centre");
+        assert_eq!(link.get(0, 1, 1), 0.0, "source cell");
+        assert_eq!(link.get(0, 1, 2), 5.0, "W toward centre");
+        assert_eq!(link.get(0, 2, 0), 8.0, "NE toward centre");
+        assert_eq!(link.get(0, 2, 1), 7.0, "N toward centre");
+        assert_eq!(link.get(0, 2, 2), 6.0, "NW toward centre");
     }
 
     #[test]

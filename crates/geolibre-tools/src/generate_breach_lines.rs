@@ -85,7 +85,7 @@ impl Tool for GenerateBreachLinesTool {
         require_str(args, "input")?;
         require_str(args, "dem")?;
         parse_method(args)?;
-        if let Some(m) = parse_optional_f64(args, "max_length")? {
+        if let Some(m) = crate::args_common::opt_f64(args, "max_length")? {
             if m <= 0.0 {
                 return Err(ToolError::Validation(
                     "'max_length' must be positive".to_string(),
@@ -100,7 +100,7 @@ impl Tool for GenerateBreachLinesTool {
         let dem_path = require_str(args, "dem")?;
         let output = parse_optional_str(args, "output")?;
         let method = parse_method(args)?;
-        let max_length = parse_optional_f64(args, "max_length")?;
+        let max_length = crate::args_common::opt_f64(args, "max_length")?;
 
         let polys = load_input_layer(input)?;
         if polys.features.is_empty() {
@@ -484,22 +484,6 @@ fn parse_method(args: &ToolArgs) -> Result<Method, ToolError> {
         Some(o) => Err(ToolError::Validation(format!(
             "'method' must be 'minimum_breaching_cost', 'shortest_path' or \
              'minimum_elevation_change', got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

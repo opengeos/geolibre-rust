@@ -234,7 +234,7 @@ impl Tool for TimeSeriesClusteringTool {
         let mut cluster_sizes = vec![0usize; prm.num_clusters];
         for ci in 0..n_cells {
             cluster_sizes[assign[ci]] += 1;
-            let ring = cell_polygon_ring(cells[ci]);
+            let ring = crate::h3_common::cell_polygon_ring(cells[ci]);
             out.add_feature(
                 Some(Geometry::polygon(ring, Vec::new())),
                 &[
@@ -396,13 +396,6 @@ fn pearson(a: &[f64], b: &[f64]) -> f64 {
 }
 
 // ── H3 / geometry / time helpers (shared shape with emerging_hot_spot) ────────
-
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
-}
 
 fn representative_lnglat(geom: &Geometry) -> Option<(f64, f64)> {
     let mut sx = 0.0;

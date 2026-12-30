@@ -23,9 +23,10 @@
 //!
 //! The ArcGIS convention that `cost_back_link` writes: `0` marks a source cell
 //! and `1`-`8` give the direction of the **next cell on the way back to the
-//! source**, `1` = east, proceeding counter-clockwise. Unreachable cells are
-//! no-data. This module decodes exactly that; it does not accept the D8 flow
-//! encoding (1,2,4,8,...), which is a different, non-overlapping convention.
+//! source**, `1` = east, proceeding clockwise (`1=E, 2=SE, 3=S, 4=SW, 5=W,
+//! 6=NW, 7=N, 8=NE`). Unreachable cells are no-data. This module decodes
+//! exactly that; it does not accept the D8 flow encoding (1,2,4,8,...), which
+//! is a different, non-overlapping convention.
 //!
 //! ## Path types
 //!
@@ -53,21 +54,9 @@ use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Geomet
 
 use crate::args_common::{choice_or, req_str};
 use crate::common::load_input_raster;
+use crate::cost_back_link::BACKLINK_NEIGHBOURS as NEIGHBOURS;
 use crate::raster_stack::check_alignment_refs;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
-
-/// Neighbour offsets in ArcGIS backlink order: code `k + 1`, 1 = east,
-/// counter-clockwise. Must stay identical to `cost_back_link::NEIGHBOURS`.
-const NEIGHBOURS: [(isize, isize); 8] = [
-    (0, 1),   // 1 east
-    (-1, 1),  // 2 north-east
-    (-1, 0),  // 3 north
-    (-1, -1), // 4 north-west
-    (0, -1),  // 5 west
-    (1, -1),  // 6 south-west
-    (1, 0),   // 7 south
-    (1, 1),   // 8 south-east
-];
 
 const PATH_TYPES: [&str; 3] = ["each_cell", "each_zone", "best_single"];
 
@@ -89,7 +78,7 @@ impl Tool for OptimalPathAsLineTool {
                 },
                 ToolParamSpec {
                     name: "backlink",
-                    description: "Backlink direction raster from cost_back_link (0 = source, 1-8 = direction toward the source, 1 = east counter-clockwise).",
+                    description: "Backlink direction raster from cost_back_link (0 = source, 1-8 = direction toward the source, 1 = east clockwise: 1=E, 2=SE, 3=S, 4=SW, 5=W, 6=NW, 7=N, 8=NE).",
                     required: true,
                 },
                 ToolParamSpec {
@@ -521,8 +510,9 @@ mod tests {
 
     #[test]
     fn a_diagonal_backlink_walks_diagonally() {
-        // 2x2, source at the north-west corner, opposite corner steps NW (4).
-        let backlink = raster(2, 2, &[0.0, 5.0, 3.0, 4.0]);
+        // 2x2, source at the north-west corner, opposite corner steps NW (6)
+        // in ArcGIS clockwise encoding (5=W, 6=NW, 7=N).
+        let backlink = raster(2, 2, &[0.0, 5.0, 7.0, 6.0]);
         let dest = raster(2, 2, &[0.0, 0.0, 0.0, 1.0]);
         let (layer, _) = run(json!({"destination": dest, "backlink": backlink}));
         let Some(Geometry::LineString(coords)) = layer.features[0].geometry.as_ref() else {
@@ -530,6 +520,31 @@ mod tests {
         };
         assert_eq!(coords.len(), 2, "one diagonal hop to the source");
         assert!((coords[1].x - 0.5).abs() < 1e-9 && (coords[1].y - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn round_trips_with_cost_back_link_across_all_directions() {
+        // Central source in a 3x3 grid; all 8 surrounding cells must trace back
+        // to the centre (1.5, 1.5) via cost_back_link's clockwise codes.
+        let src = raster(3, 3, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let cost = raster(3, 3, &[1.0; 9]);
+        let bl_args: ToolArgs =
+            serde_json::from_value(json!({"source": src, "cost": cost})).unwrap();
+        let bl_res = crate::cost_back_link::CostBackLinkTool
+            .run(&bl_args, &ctx())
+            .unwrap();
+        let backlink = bl_res.outputs["output"].as_str().unwrap().to_string();
+        let dest = raster(3, 3, &[1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        let (layer, res) = run(json!({"destination": dest, "backlink": backlink}));
+        assert_eq!(res.outputs["path_count"], json!(8));
+        for feat in &layer.features {
+            let Some(Geometry::LineString(coords)) = feat.geometry.as_ref() else {
+                panic!("expected a LineString");
+            };
+            assert_eq!(coords.len(), 2);
+            let end = coords.last().unwrap();
+            assert!((end.x - 1.5).abs() < 1e-9 && (end.y - 1.5).abs() < 1e-9);
+        }
     }
 
     #[test]

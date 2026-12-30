@@ -172,7 +172,7 @@ impl Tool for ForestBasedForecastTool {
             ("min_leaf_size", 1.0, 1000.0),
             ("max_depth", 1.0, 64.0),
         ] {
-            if let Some(v) = parse_optional_f64(args, k)? {
+            if let Some(v) = crate::args_common::opt_f64(args, k)? {
                 if !v.is_finite() || v < lo || v > hi {
                     return Err(ToolError::Validation(format!(
                         "'{k}' must be between {lo} and {hi}"
@@ -180,7 +180,7 @@ impl Tool for ForestBasedForecastTool {
                 }
             }
         }
-        if let Some(seed) = parse_optional_f64(args, "seed")? {
+        if let Some(seed) = crate::args_common::opt_f64(args, "seed")? {
             if !seed.is_finite() || seed < 0.0 || seed > u64::MAX as f64 {
                 return Err(ToolError::Validation(
                     "'seed' must be a finite unsigned 64-bit value".into(),
@@ -196,13 +196,13 @@ impl Tool for ForestBasedForecastTool {
         let time_field = require_str(args, "time_field")?;
         let value_field = require_str(args, "value_field")?;
         let output = parse_optional_str(args, "output")?;
-        let steps = parse_optional_f64(args, "forecast_steps")?.unwrap_or(3.0) as usize;
-        let window_opt = parse_optional_f64(args, "time_window")?.map(|v| v as usize);
-        let validation = parse_optional_f64(args, "validation_steps")?.unwrap_or(0.0) as usize;
-        let n_trees = parse_optional_f64(args, "n_trees")?.unwrap_or(50.0) as usize;
-        let min_leaf = parse_optional_f64(args, "min_leaf_size")?.unwrap_or(2.0) as usize;
-        let max_depth = parse_optional_f64(args, "max_depth")?.unwrap_or(8.0) as usize;
-        let seed = parse_optional_f64(args, "seed")?.unwrap_or(42.0) as u64;
+        let steps = crate::args_common::opt_f64(args, "forecast_steps")?.unwrap_or(3.0) as usize;
+        let window_opt = crate::args_common::opt_f64(args, "time_window")?.map(|v| v as usize);
+        let validation = crate::args_common::opt_f64(args, "validation_steps")?.unwrap_or(0.0) as usize;
+        let n_trees = crate::args_common::opt_f64(args, "n_trees")?.unwrap_or(50.0) as usize;
+        let min_leaf = crate::args_common::opt_f64(args, "min_leaf_size")?.unwrap_or(2.0) as usize;
+        let max_depth = crate::args_common::opt_f64(args, "max_depth")?.unwrap_or(8.0) as usize;
+        let seed = crate::args_common::opt_f64(args, "seed")?.unwrap_or(42.0) as u64;
 
         let layer = load_input_layer(input)?;
         for f in [loc_field, time_field, value_field] {
@@ -507,22 +507,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

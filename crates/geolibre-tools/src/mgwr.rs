@@ -223,7 +223,7 @@ impl Tool for MgwrTool {
             }
         }
 
-        let data = Data { locs, xs, ys, p };
+        let data = Data::new(locs, xs, ys, p);
         let diag = bbox_diag(&data.locs);
 
         let neighbor_cap = if n > MAX_ADAPTIVE_NEIGHBORS {
@@ -528,6 +528,32 @@ struct Data {
     xs: Vec<Vec<f64>>, // n rows, each length p (intercept first)
     ys: Vec<f64>,
     p: usize,
+    /// Precomputed per-observation neighbor lists `(neighbor_idx, distance)`
+    /// sorted ascending by distance.
+    neighbors: Vec<Vec<(usize, f64)>>,
+}
+
+impl Data {
+    fn new(locs: Vec<(f64, f64)>, xs: Vec<Vec<f64>>, ys: Vec<f64>, p: usize) -> Self {
+        let n = locs.len();
+        let mut neighbors = Vec::with_capacity(n);
+        for &(xi, yi) in &locs {
+            let mut row: Vec<(usize, f64)> = locs
+                .iter()
+                .enumerate()
+                .map(|(j, &(xj, yj))| (j, (xi - xj).hypot(yi - yj)))
+                .collect();
+            row.sort_by(|a, b| a.1.total_cmp(&b.1));
+            neighbors.push(row);
+        }
+        Self {
+            locs,
+            xs,
+            ys,
+            p,
+            neighbors,
+        }
+    }
 }
 
 /// Plain (unweighted) global least squares: `β = (XᵀX)⁻¹ Xᵀy`. Used only to
@@ -547,7 +573,7 @@ fn ols_fit(data: &Data) -> Option<Vec<f64>> {
             rhs[r] += xi[r] * yi;
         }
     }
-    solve(&a, &rhs)
+    crate::common::solve_linear_system(&a, &rhs)
 }
 
 /// Result of a full multivariate local fit at one bandwidth (the warm start).
@@ -578,26 +604,21 @@ fn full_fit(
     let mut trace = 0.0;
 
     for i in 0..n {
-        let (xi, yi) = data.locs[i];
-        let d: Vec<f64> = (0..n)
-            .map(|j| {
-                let (xj, yj) = data.locs[j];
-                ((xi - xj).powi(2) + (yi - yj).powi(2)).sqrt()
-            })
-            .collect();
+        let nbrs = &data.neighbors[i];
         let b = if adaptive {
             let k = (bandwidth.round() as usize).clamp(p + 1, neighbor_cap.min(n));
-            let mut sorted = d.clone();
-            sorted.sort_by(f64::total_cmp);
-            sorted[k - 1].max(f64::MIN_POSITIVE)
+            nbrs[k - 1].1.max(f64::MIN_POSITIVE)
         } else {
             bandwidth
         };
 
         let mut a = vec![vec![0.0; p]; p];
         let mut rhs = vec![0.0; p];
-        for j in 0..n {
-            let w = kernel.weight(d[j], b);
+        for &(j, dj) in nbrs {
+            if kernel == Kernel::Bisquare && dj >= b {
+                break;
+            }
+            let w = kernel.weight(dj, b);
             if w <= 0.0 {
                 continue;
             }
@@ -611,8 +632,9 @@ fn full_fit(
                 rhs[r] += wr * yj;
             }
         }
-        let beta = solve(&a, &rhs)?;
-        let z = solve(&a, &data.xs[i])?;
+        let lu = crate::common::LuFactor::factorize(&a, 1e-12)?;
+        let beta = lu.solve(&rhs)?;
+        let z = lu.solve(&data.xs[i])?;
         let s_ii: f64 = (0..p).map(|c| data.xs[i][c] * z[c]).sum();
         let yhat_i: f64 = (0..p).map(|c| data.xs[i][c] * beta[c]).sum();
         residual[i] = data.ys[i] - yhat_i;
@@ -701,25 +723,20 @@ fn univariate_fit(
     let mut coef = vec![0.0; n];
     let mut trace = 0.0;
     for i in 0..n {
-        let (xi, yi) = data.locs[i];
-        let d: Vec<f64> = (0..n)
-            .map(|j| {
-                let (xj, yj) = data.locs[j];
-                ((xi - xj).powi(2) + (yi - yj).powi(2)).sqrt()
-            })
-            .collect();
+        let nbrs = &data.neighbors[i];
         let bw = if adaptive {
             let k = (b.round() as usize).clamp(2, neighbor_cap.min(n));
-            let mut sorted = d.clone();
-            sorted.sort_by(f64::total_cmp);
-            sorted[k - 1].max(f64::MIN_POSITIVE)
+            nbrs[k - 1].1.max(f64::MIN_POSITIVE)
         } else {
             b
         };
         let mut sxx = 0.0;
         let mut sxy = 0.0;
-        for j in 0..n {
-            let w = kernel.weight(d[j], bw);
+        for &(j, dj) in nbrs {
+            if kernel == Kernel::Bisquare && dj >= bw {
+                break;
+            }
+            let w = kernel.weight(dj, bw);
             if w <= 0.0 {
                 continue;
             }
@@ -759,25 +776,20 @@ fn local_diagnostics(
     let mut local_r2 = vec![0.0; n];
     let mut condition_number = vec![f64::NAN; n];
     for i in 0..n {
-        let (xi, yi) = data.locs[i];
-        let d: Vec<f64> = (0..n)
-            .map(|j| {
-                let (xj, yj) = data.locs[j];
-                ((xi - xj).powi(2) + (yi - yj).powi(2)).sqrt()
-            })
-            .collect();
+        let nbrs = &data.neighbors[i];
         let bw = if adaptive {
             let k = (reference_bandwidth.round() as usize).clamp(p + 1, neighbor_cap.min(n));
-            let mut sorted = d.clone();
-            sorted.sort_by(f64::total_cmp);
-            sorted[k - 1].max(f64::MIN_POSITIVE)
+            nbrs[k - 1].1.max(f64::MIN_POSITIVE)
         } else {
             reference_bandwidth
         };
         let (mut sw, mut swy, mut swy2, mut rss_w) = (0.0, 0.0, 0.0, 0.0);
         let mut a = vec![vec![0.0; p]; p];
-        for j in 0..n {
-            let w = kernel.weight(d[j], bw);
+        for &(j, dj) in nbrs {
+            if kernel == Kernel::Bisquare && dj >= bw {
+                break;
+            }
+            let w = kernel.weight(dj, bw);
             if w <= 0.0 {
                 continue;
             }
@@ -807,23 +819,25 @@ fn local_diagnostics(
 }
 
 /// 1-norm condition number estimate `||A||₁ · ||A⁻¹||₁` of a small dense
-/// matrix (`A⁻¹` built column-by-column by solving `A x = e_k`).
+/// matrix (`A⁻¹` built column-by-column by reusing a single LU factorization).
 fn condition_number_1norm(a: &[Vec<f64>]) -> f64 {
     let p = a.len();
-    let mut ainv_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+    let Some(lu) = crate::common::LuFactor::factorize(a, 1e-12) else {
+        return f64::INFINITY;
+    };
+    let mut norm1_ainv = 0.0_f64;
+    let mut e = vec![0.0; p];
     for k in 0..p {
-        let mut e = vec![0.0; p];
         e[k] = 1.0;
-        match solve(a, &e) {
-            Some(col) => ainv_cols.push(col),
-            None => return f64::INFINITY,
-        }
+        let Some(col) = lu.solve(&e) else {
+            return f64::INFINITY;
+        };
+        e[k] = 0.0;
+        let col_sum: f64 = col.iter().map(|v| v.abs()).sum();
+        norm1_ainv = norm1_ainv.max(col_sum);
     }
     let norm1_a = (0..p)
         .map(|j| (0..p).map(|i| a[i][j].abs()).sum::<f64>())
-        .fold(0.0_f64, f64::max);
-    let norm1_ainv = (0..p)
-        .map(|j| (0..p).map(|i| ainv_cols[j][i].abs()).sum::<f64>())
         .fold(0.0_f64, f64::max);
     norm1_a * norm1_ainv
 }
@@ -982,50 +996,6 @@ fn bbox_diag(locs: &[(f64, f64)]) -> f64 {
     ((maxx - minx).powi(2) + (maxy - miny).powi(2)).sqrt()
 }
 
-/// Solves the small dense system `a x = b` (Gaussian elimination with partial
-/// pivoting). Returns `None` if `a` is singular.
-#[allow(clippy::needless_range_loop)]
-fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
-    let n = b_in.len();
-    let mut a: Vec<Vec<f64>> = a_in.to_vec();
-    let mut b = b_in.to_vec();
-    for col in 0..n {
-        let mut piv = col;
-        let mut best = a[col][col].abs();
-        for r in col + 1..n {
-            if a[r][col].abs() > best {
-                best = a[r][col].abs();
-                piv = r;
-            }
-        }
-        if !best.is_finite() || best < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        let d = a[col][col];
-        for r in col + 1..n {
-            let f = a[r][col] / d;
-            if f == 0.0 {
-                continue;
-            }
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for c in i + 1..n {
-            s -= a[i][c] * x[c];
-        }
-        x[i] = s / a[i][i];
-    }
-    Some(x)
-}
-
 // ── Kernel ───────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1128,7 +1098,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(1e-3);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(1e-3);
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'tolerance' must be a positive number".to_string(),
@@ -1146,22 +1116,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         tolerance,
         max_iterations: max_iterations as usize,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {
@@ -1389,7 +1343,7 @@ mod tests {
         locs.push((1000.0, 1000.0));
         xs.push(vec![1.0, 0.0]);
         ys.push(5.0);
-        let data = Data { locs, xs, ys, p: 2 };
+        let data = Data::new(locs, xs, ys, 2);
 
         assert!(
             full_fit(&data, 3.0, Kernel::Bisquare, false, 100).is_none(),

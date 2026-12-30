@@ -129,7 +129,9 @@ impl Tool for ClassificationAccuracyAssessmentTool {
         let dem = match raster_path {
             Some(path) => {
                 ctx.progress.info("reading classified raster");
-                Some(load_input_raster(path)?)
+                let r = load_input_raster(path)?;
+                crate::args_common::validated_band(args, "band", &r)?;
+                Some(r)
             }
             None => None,
         };

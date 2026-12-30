@@ -129,7 +129,7 @@ impl Tool for AggregatePolygonsTool {
         let mut polys: Vec<Polygon> = Vec::new();
         let mut reps: Vec<Point> = Vec::new();
         for feature in &layer.features {
-            let Some(mp) = feature.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(mp) = feature.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue;
             };
             for poly in &mp.0 {
@@ -222,7 +222,7 @@ struct Params {
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     let aggregation_distance =
-        parse_optional_f64(args, "aggregation_distance")?.ok_or_else(|| {
+        crate::args_common::opt_f64(args, "aggregation_distance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'aggregation_distance'".to_string())
         })?;
     if !(aggregation_distance > 0.0 && aggregation_distance.is_finite()) {
@@ -242,7 +242,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
 }
 
 fn parse_positive_opt(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    let v = parse_optional_f64(args, key)?;
+    let v = crate::args_common::opt_f64(args, key)?;
     if let Some(m) = v {
         if !(m > 0.0 && m.is_finite()) {
             return Err(ToolError::Validation(format!(
@@ -251,24 +251,6 @@ fn parse_positive_opt(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolErr
         }
     }
     Ok(v)
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
@@ -289,7 +271,7 @@ fn load_barrier(path: &str, radius: f64) -> Result<MultiPolygon, ToolError> {
                 lines.extend(parts.iter().map(|c| coords_to_linestring(c)))
             }
             Some(g) => {
-                if let Some(mp) = to_multipolygon(g) {
+                if let Some(mp) = crate::vector_common::to_multipolygon(g) {
                     polys.extend(mp.0);
                 }
             }
@@ -326,40 +308,6 @@ fn fill_small_holes(poly: Polygon, min_hole_size: f64) -> Polygon {
         .filter(|ring| Polygon::new(ring.clone(), vec![]).unsigned_area() >= min_hole_size)
         .collect();
     Polygon::new(exterior, kept)
-}
-
-/// Converts a polygonal `wbvector` geometry to a `geo` `MultiPolygon`. Returns
-/// `None` for non-polygon geometries (which the tool ignores).
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts
-                .iter()
-                .map(|(ext, ints)| rings_to_polygon(ext, ints))
-                .collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
 }
 
 /// Converts a single `geo` `Polygon` to a `wbvector` `Geometry::Polygon`.

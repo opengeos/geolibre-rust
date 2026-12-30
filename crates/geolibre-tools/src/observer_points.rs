@@ -192,19 +192,23 @@ impl Tool for ObserverPointsTool {
         let nodata = -9999.0_f64;
         let mut mask = vec![0.0f64; rows * cols];
         let mut freq = vec![0.0f64; rows * cols];
+        let (csx, csy) = crate::common::raster_metric_cell_sizes(&dem);
         let mut agl = vec![f64::INFINITY; rows * cols];
         let mut per_observer = vec![0usize; observers.len()];
 
+        // Scratch buffers reused across observers for O(rows * cols) radial
+        // sweep viewshed.
+        let mut best_err = vec![f64::INFINITY; rows * cols];
+        let mut best_req = vec![f64::NAN; rows * cols];
+
         for (k, obs) in observers.iter().enumerate() {
             // With a range limit, only the cells inside that radius can be
-            // visible, so scanning the whole grid is wasted work — the full
-            // sweep is O(observers x rows x cols x max(rows, cols)) and a
-            // routine DEM makes the tool look hung.
+            // visible, so scanning outside that box is wasted work.
             let (r0, r1, c0, c1) = match prm.max_distance {
                 None => (0, rows, 0, cols),
                 Some(d) => {
-                    let dr = (d / dem.cell_size_y).ceil() as usize + 1;
-                    let dc = (d / dem.cell_size_x).ceil() as usize + 1;
+                    let dr = (d / csy).ceil() as usize + 1;
+                    let dc = (d / csx).ceil() as usize + 1;
                     (
                         obs.row.saturating_sub(dr),
                         (obs.row + dr + 1).min(rows),
@@ -213,24 +217,35 @@ impl Tool for ObserverPointsTool {
                     )
                 }
             };
-            let scanned_rows = r1.saturating_sub(r0).max(1);
             for r in r0..r1 {
-                // Report inside the pass as well as between passes, so a long
-                // single-observer sweep stays observable.
-                if r % 64 == 0 {
-                    ctx.progress.progress(
-                        (k as f64 + (r - r0) as f64 / scanned_rows as f64)
-                            / observers.len() as f64,
-                    );
-                }
+                let base = r * cols;
                 for c in c0..c1 {
-                    let i = r * cols + c;
-                    if !z[i].is_finite() {
+                    best_err[base + c] = f64::INFINITY;
+                    best_req[base + c] = f64::NAN;
+                }
+            }
+
+            sweep_observer_viewshed(
+                &z,
+                rows,
+                cols,
+                csx,
+                csy,
+                obs,
+                (r0, r1, c0, c1),
+                &prm,
+                &mut best_err,
+                &mut best_req,
+            );
+
+            for r in r0..r1 {
+                let base = r * cols;
+                for c in c0..c1 {
+                    let i = base + c;
+                    let req = best_req[i];
+                    if !req.is_finite() {
                         continue;
                     }
-                    let Some(req) = required_height(&z, rows, cols, &dem, obs, r, c, &prm) else {
-                        continue;
-                    };
                     if req <= 0.0 {
                         mask[i] += (1u64 << k) as f64;
                         freq[i] += 1.0;
@@ -276,7 +291,7 @@ impl Tool for ObserverPointsTool {
             out_agl,
         )?;
 
-        let cell_area = dem.cell_size_x * dem.cell_size_y;
+        let cell_area = csx * csy;
         let table = observer_table(&observers, &per_observer, cell_area)?;
         let table_path = write_or_store_layer(table, out_table)?;
 
@@ -368,46 +383,34 @@ fn collect_observers(
     Ok(out)
 }
 
-/// How much a target at `(tr, tc)` must be raised to be visible from `obs`.
+/// Radial-sweep viewshed for a single observer across bounding box
+/// `(r0..r1, c0..c1)`.
 ///
-/// Returns `0.0` when the ground itself is already visible, a positive height
-/// when it is not, or `None` when the cell is out of range or unusable.
-///
-/// The ray is walked in equal steps of about one cell, sampling the terrain
-/// underneath and tracking the largest elevation angle seen so far. A target is
-/// visible exactly when its own angle clears that horizon.
+/// Traces one ray from `(obs.row, obs.col)` to every cell on the perimeter of
+/// the bounding box, tracking the running maximum elevation angle along each
+/// ray. Because adjacent perimeter rays are at most 1 cell apart at the
+/// perimeter (and strictly closer inside), every cell in the bounding box is
+/// visited in `O(rows * cols)` total steps. When multiple rays pass through
+/// the same cell near the observer, the ray passing closest to the cell's
+/// centre wins.
 #[allow(clippy::too_many_arguments)]
-fn required_height(
+fn sweep_observer_viewshed(
     z: &[f64],
     rows: usize,
     cols: usize,
-    dem: &Raster,
+    csx: f64,
+    csy: f64,
     obs: &Observer,
-    tr: usize,
-    tc: usize,
+    bounds: (usize, usize, usize, usize),
     prm: &Params,
-) -> Option<f64> {
-    let (csx, csy) = (dem.cell_size_x, dem.cell_size_y);
-    let dx = (tc as f64 - obs.col as f64) * csx;
-    let dy = (tr as f64 - obs.row as f64) * csy;
-    let dist = (dx * dx + dy * dy).sqrt();
-
-    if let Some(max) = prm.max_distance {
-        if dist > max {
-            return None;
-        }
-    }
-    let target_ground = z[tr * cols + tc];
-    if !target_ground.is_finite() {
-        return None;
-    }
-    // The observer's own cell is trivially visible.
-    if dist == 0.0 {
-        return Some(0.0);
+    best_err: &mut [f64],
+    best_req: &mut [f64],
+) {
+    let (r0, r1, c0, c1) = bounds;
+    if r0 >= r1 || c0 >= c1 {
+        return;
     }
 
-    // Apparent drop from curvature, offset by refraction bending the ray back
-    // down toward the surface.
     let drop = |d: f64| -> f64 {
         if prm.curvature {
             (1.0 - prm.refractivity) * d * d / (2.0 * EARTH_RADIUS)
@@ -416,46 +419,87 @@ fn required_height(
         }
     };
 
-    // Step along the ray at roughly one cell at a time.
-    let steps = ((tr as f64 - obs.row as f64)
-        .abs()
-        .max((tc as f64 - obs.col as f64).abs())
-        .ceil() as usize)
-        .max(1);
-
-    let mut horizon = f64::NEG_INFINITY;
-    for s in 1..steps {
-        let t = s as f64 / steps as f64;
-        let rr = obs.row as f64 + t * (tr as f64 - obs.row as f64);
-        let cc = obs.col as f64 + t * (tc as f64 - obs.col as f64);
-        let ri = rr.round() as isize;
-        let ci = cc.round() as isize;
-        if ri < 0 || ci < 0 || ri as usize >= rows || ci as usize >= cols {
-            continue;
-        }
-        let zi = z[ri as usize * cols + ci as usize];
-        if !zi.is_finite() {
-            // A no-data gap blocks nothing; treating it as ground height zero
-            // would invent a valley that lets the ray through.
-            continue;
-        }
-        let d = t * dist;
-        if d <= 0.0 {
-            continue;
-        }
-        let angle = (zi - drop(d) - obs.eye) / d;
-        if angle > horizon {
-            horizon = angle;
-        }
+    // Observer's own cell is trivially visible when valid.
+    let obs_idx = obs.row * cols + obs.col;
+    if z[obs_idx].is_finite() {
+        best_err[obs_idx] = -1.0;
+        best_req[obs_idx] = 0.0;
     }
 
-    // Elevation the target must reach for its angle to clear the horizon.
-    let needed_z = obs.eye + horizon.max(f64::NEG_INFINITY) * dist + drop(dist);
-    let have = target_ground + prm.target_offset;
-    if horizon == f64::NEG_INFINITY || have >= needed_z {
-        Some(0.0)
-    } else {
-        Some(needed_z - have)
+    let mut trace_ray = |pr: usize, pc: usize| {
+        let dr = pr as f64 - obs.row as f64;
+        let dc = pc as f64 - obs.col as f64;
+        let steps = dr.abs().max(dc.abs()).round() as usize;
+        if steps == 0 {
+            return;
+        }
+        let inv_steps = 1.0 / steps as f64;
+        let mut horizon = f64::NEG_INFINITY;
+        for s in 1..=steps {
+            let t = s as f64 * inv_steps;
+            let rr = obs.row as f64 + t * dr;
+            let cc = obs.col as f64 + t * dc;
+            let ri = rr.round() as isize;
+            let ci = cc.round() as isize;
+            if ri < 0 || ci < 0 || ri as usize >= rows || ci as usize >= cols {
+                continue;
+            }
+            let ru = ri as usize;
+            let cu = ci as usize;
+            let idx = ru * cols + cu;
+            let zi = z[idx];
+            if !zi.is_finite() {
+                // No-data gaps do not block sightlines.
+                continue;
+            }
+            let dx = (cu as f64 - obs.col as f64) * csx;
+            let dy = (ru as f64 - obs.row as f64) * csy;
+            let d = dx.hypot(dy);
+            if d <= 0.0 {
+                continue;
+            }
+            if let Some(max) = prm.max_distance {
+                if d > max {
+                    break;
+                }
+            }
+            let drop_d = drop(d);
+            let err = (rr - ru as f64).hypot(cc - cu as f64);
+            if err < best_err[idx] {
+                let req = if horizon == f64::NEG_INFINITY {
+                    0.0
+                } else {
+                    let needed_z = obs.eye + horizon * d + drop_d;
+                    let have = zi + prm.target_offset;
+                    if have >= needed_z {
+                        0.0
+                    } else {
+                        needed_z - have
+                    }
+                };
+                best_err[idx] = err;
+                best_req[idx] = req;
+            }
+            let angle = (zi - drop_d - obs.eye) / d;
+            if angle > horizon {
+                horizon = angle;
+            }
+        }
+    };
+
+    // Top and bottom rows of the bounding box.
+    for c in c0..c1 {
+        trace_ray(r0, c);
+        if r1 - 1 > r0 {
+            trace_ray(r1 - 1, c);
+        }
+    }
+    // Left and right edges (excluding corners already traced).
+    for r in (r0 + 1)..(r1.saturating_sub(1)) {
+        trace_ray(r, c0);
+        if c1 - 1 > c0 {
+            trace_ray(r, c1 - 1);
+        }
     }
 }
 

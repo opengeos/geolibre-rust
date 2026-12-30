@@ -271,8 +271,8 @@ impl GridThinner {
     /// Survivors in a stable order (cell row-major, best point first within a
     /// cell) so output is reproducible.
     fn into_points(self) -> Vec<PointRecord> {
-        let mut cells: Vec<((i64, i64), Vec<(f64, PointRecord)>)> =
-            self.cells.into_iter().collect();
+        type CellBucket = ((i64, i64), Vec<(f64, PointRecord)>);
+        let mut cells: Vec<CellBucket> = self.cells.into_iter().collect();
         cells.sort_unstable_by_key(|(k, _)| (k.1, k.0));
         // Exact capacity avoids a doubling reallocation (a transient 1.5-2x peak),
         // and each cell's Vec is freed as it is drained, so total memory stays
@@ -410,16 +410,19 @@ mod tests {
     }
 
     fn pt(x: f64, y: f64, z: f64) -> PointRecord {
-        let mut p = PointRecord::default();
-        p.x = x;
-        p.y = y;
-        p.z = z;
-        p
+        PointRecord {
+            x,
+            y,
+            z,
+            ..Default::default()
+        }
     }
 
     fn cloud_path(pts: &[PointRecord]) -> String {
-        let mut cloud = PointCloud::default();
-        cloud.points = pts.to_vec();
+        let cloud = PointCloud {
+            points: pts.to_vec(),
+            ..Default::default()
+        };
         memory_store::make_lidar_memory_path(&memory_store::put_lidar(cloud))
     }
 
@@ -492,11 +495,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("in.las");
         let dst = dir.join("out.las");
-        let mut cloud = PointCloud::default();
-        cloud.crs = Some(wblidar::Crs {
-            epsg: Some(32610),
-            wkt: None,
-        });
+        let mut cloud = PointCloud {
+            crs: Some(wblidar::Crs {
+                epsg: Some(32610),
+                wkt: None,
+            }),
+            ..Default::default()
+        };
         for i in 0..100 {
             cloud.points.push(pt(i as f64 * 0.1, 0.5, i as f64));
         }
@@ -603,11 +608,13 @@ mod tests {
         for name in ["in.laz", "in.copc.laz"] {
             let src = dir.join(name);
             let dst = dir.join(format!("out_{name}.las"));
-            let mut cloud = PointCloud::default();
-            cloud.crs = Some(wblidar::Crs {
-                epsg: Some(32610),
-                wkt: None,
-            });
+            let mut cloud = PointCloud {
+                crs: Some(wblidar::Crs {
+                    epsg: Some(32610),
+                    wkt: None,
+                }),
+                ..Default::default()
+            };
             for i in 0..50 {
                 cloud
                     .points
@@ -635,8 +642,10 @@ mod tests {
         let src = dir.join("in.las");
         let mut w = pt(1.0, 1.0, 100.0);
         w.flags = 0x04;
-        let mut cloud = PointCloud::default();
-        cloud.points = vec![w, pt(2.0, 2.0, 4.0), pt(3.0, 3.0, 5.0)];
+        let cloud = PointCloud {
+            points: vec![w, pt(2.0, 2.0, 4.0), pt(3.0, 3.0, 5.0)],
+            ..Default::default()
+        };
         cloud.write(&src).unwrap();
         let args: ToolArgs = serde_json::from_value(json!({
             "input": src.to_str().unwrap(), "cell_size": 10.0, "method": "highest"

@@ -116,9 +116,11 @@ impl Tool for CorridorTool {
                 ctx.progress.info("reading accumulated-cost rasters");
                 let r1 = load_input_raster(cost1)?;
                 let r2 = load_input_raster(cost2)?;
+                let band = crate::args_common::validated_band(args, "band", &r1)?;
+                crate::args_common::validated_band(args, "band", &r2)?;
                 check_same_grid(&r1, &r2)?;
-                let a1 = to_option_vec(&r1, prm.band);
-                let a2 = to_option_vec(&r2, prm.band);
+                let a1 = to_option_vec(&r1, band);
+                let a2 = to_option_vec(&r2, band);
                 (a1, a2, r1)
             }
             Mode::Convenience {
@@ -130,12 +132,15 @@ impl Tool for CorridorTool {
                 let friction = load_input_raster(cost)?;
                 let s1 = load_input_raster(source1)?;
                 let s2 = load_input_raster(source2)?;
+                let band = crate::args_common::validated_band(args, "band", &friction)?;
+                crate::args_common::validated_band(args, "band", &s1)?;
+                crate::args_common::validated_band(args, "band", &s2)?;
                 check_same_grid(&friction, &s1)?;
                 check_same_grid(&friction, &s2)?;
                 ctx.progress
                     .info("accumulating cost distance from each source");
-                let a1 = accumulate_cost(&friction, &s1, prm.band);
-                let a2 = accumulate_cost(&friction, &s2, prm.band);
+                let a1 = accumulate_cost(&friction, &s1, band);
+                let a2 = accumulate_cost(&friction, &s2, band);
                 (a1, a2, friction)
             }
         };
@@ -248,8 +253,7 @@ fn accumulate_cost(friction: &Raster, source: &Raster, band: isize) -> Vec<Optio
     let src = band_to_vec(source, band);
     let s_nodata = source.nodata;
 
-    let cx = friction.cell_size_x;
-    let cy = friction.cell_size_y;
+    let (cx, cy) = crate::common::raster_metric_cell_sizes(friction);
     let d_diag = (cx * cx + cy * cy).sqrt();
 
     let mut dist = vec![f64::INFINITY; n];
@@ -369,7 +373,6 @@ struct Params {
     mode: Mode,
     threshold: Option<f64>,
     percent: Option<f64>,
-    band: isize,
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
@@ -406,15 +409,11 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ));
         }
     }
-    let band_1based = opt_f64(args, "band")?.map(|v| v as i64).unwrap_or(1);
-    if band_1based < 1 {
-        return Err(ToolError::Validation("'band' must be >= 1".to_string()));
-    }
+    let _ = crate::args_common::band_index(args, "band")?;
     Ok(Params {
         mode,
         threshold,
         percent,
-        band: (band_1based - 1) as isize,
     })
 }
 

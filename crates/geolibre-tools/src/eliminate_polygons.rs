@@ -141,7 +141,7 @@ impl Tool for EliminatePolygonsTool {
         let mut host_acc: BTreeMap<usize, MultiPolygon> = BTreeMap::new();
         let mut candidate_order: Vec<usize> = Vec::new();
         for (idx, feature) in layer.features.iter().enumerate() {
-            let Some(mp) = feature.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(mp) = feature.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue; // non-polygon: pass through untouched
             };
             let excluded = prm
@@ -332,7 +332,7 @@ impl Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let max_area = parse_optional_f64(args, "max_area")?;
+    let max_area = crate::args_common::opt_f64(args, "max_area")?;
     if let Some(m) = max_area {
         if !(m > 0.0 && m.is_finite()) {
             return Err(ToolError::Validation(
@@ -363,7 +363,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(1e-6);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(1e-6);
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'tolerance' must be a positive number".to_string(),
@@ -376,24 +376,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         strategy,
         tolerance,
     })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 // ── Attribute condition (FIELD OP VALUE) ───────────────────────────────────────
@@ -627,41 +609,6 @@ fn collinear_overlap(p1: GeoCoord, p2: GeoCoord, q1: GeoCoord, q2: GeoCoord, tol
 
 // ── geo <-> wbvector geometry conversion ───────────────────────────────────
 
-/// Converts a polygonal `wbvector` geometry to a `geo` `MultiPolygon`. Returns
-/// `None` for non-polygon geometries (which the tool passes through untouched).
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts
-                .iter()
-                .map(|(ext, ints)| rings_to_polygon(ext, ints))
-                .collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    // `geo` closes rings itself; the missing closing vertex in `Ring` is fine.
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 /// Converts a `geo` `MultiPolygon` back to a `wbvector` geometry: a single part
 /// becomes a `Polygon`, multiple parts a `MultiPolygon`.
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> Geometry {
@@ -725,7 +672,7 @@ mod tests {
     }
 
     fn area_of(geom: &Geometry) -> f64 {
-        to_multipolygon(geom)
+        crate::vector_common::to_multipolygon(geom)
             .map(|mp| mp.unsigned_area())
             .unwrap_or(0.0)
     }

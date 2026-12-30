@@ -505,7 +505,7 @@ fn fit_logistic(xs: &[Vec<f64>], ys: &[f64], p: usize) -> Option<Vec<f64>> {
                 rhs[r] += wr * z;
             }
         }
-        let new_beta = solve(&a, &rhs)?;
+        let new_beta = crate::common::solve_linear_system(&a, &rhs)?;
         let mut delta = 0.0;
         for i in 0..n {
             let e: f64 = (0..p).map(|c| xs[i][c] * new_beta[c]).sum();
@@ -547,54 +547,7 @@ fn fit_ols(xs: &[Vec<f64>], ys: &[f64], p: usize) -> Option<Vec<f64>> {
             rhs[r] += xi[r] * ys[i];
         }
     }
-    solve(&a, &rhs)
-}
-
-/// Solves the small dense system `a x = b` by Gaussian elimination with
-/// partial pivoting. Returns `None` if `a` is singular.
-#[allow(clippy::needless_range_loop)]
-fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
-    let n = b_in.len();
-    let mut a: Vec<Vec<f64>> = a_in.to_vec();
-    let mut b = b_in.to_vec();
-    for col in 0..n {
-        let mut piv = col;
-        let mut best = a[col][col].abs();
-        for r in col + 1..n {
-            if a[r][col].abs() > best {
-                best = a[r][col].abs();
-                piv = r;
-            }
-        }
-        if !best.is_finite() || best < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        let d = a[col][col];
-        for r in col + 1..n {
-            let f = a[r][col] / d;
-            if f == 0.0 {
-                continue;
-            }
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for c in i + 1..n {
-            s -= a[i][c] * x[c];
-        }
-        x[i] = s / a[i][i];
-        if !x[i].is_finite() {
-            return None;
-        }
-    }
-    Some(x)
+    crate::common::solve_linear_system(&a, &rhs)
 }
 
 // ── Effect estimators ───────────────────────────────────────────────────────────
@@ -977,22 +930,6 @@ fn to_numeric_treatment(v: &FieldValue) -> Option<f64> {
     }
 }
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1056,7 +993,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     };
     let add_spatial_confounders =
         parse_optional_bool(args, "add_spatial_confounders")?.unwrap_or(false);
-    let balance_threshold = parse_optional_f64(args, "balance_threshold")?.unwrap_or(0.1);
+    let balance_threshold = crate::args_common::opt_f64(args, "balance_threshold")?.unwrap_or(0.1);
     if !balance_threshold.is_finite() || balance_threshold <= 0.0 {
         return Err(ToolError::Validation(
             "'balance_threshold' must be positive".to_string(),
@@ -1448,7 +1385,7 @@ mod tests {
     fn solve_rejects_nan_and_truncate_weights_handles_non_finite() {
         let a = vec![vec![f64::NAN, 1.0], vec![1.0, 2.0]];
         let b = vec![1.0, 2.0];
-        assert!(solve(&a, &b).is_none());
+        assert!(crate::common::solve_linear_system(&a, &b).is_none());
 
         let truncated = truncate_weights(&[1.0, f64::NAN, 2.0, 3.0], 0.01);
         assert_eq!(truncated.len(), 4);

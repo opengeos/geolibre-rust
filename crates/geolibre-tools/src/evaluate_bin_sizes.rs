@@ -98,7 +98,7 @@ impl Tool for EvaluateBinSizesTool {
                 ));
             }
         }
-        if let Some(n) = parse_optional_f64(args, "steps")? {
+        if let Some(n) = crate::args_common::opt_f64(args, "steps")? {
             if !n.is_finite() || !(1.0..=64.0).contains(&n) {
                 return Err(ToolError::Validation(
                     "'steps' must be between 1 and 64".to_string(),
@@ -112,7 +112,7 @@ impl Tool for EvaluateBinSizesTool {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
         let shape = parse_shape(args)?;
-        let steps = parse_optional_f64(args, "steps")?.unwrap_or(8.0) as usize;
+        let steps = crate::args_common::opt_f64(args, "steps")?.unwrap_or(8.0) as usize;
         let analysis_field = parse_optional_str(args, "analysis_field")?.map(String::from);
 
         let layer = load_input_layer(input)?;
@@ -389,22 +389,6 @@ fn parse_shape(args: &ToolArgs) -> Result<BinShape, ToolError> {
         Some("square") => Ok(BinShape::Square),
         Some(o) => Err(ToolError::Validation(format!(
             "'bin_shape' must be hexagon or square, got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

@@ -89,8 +89,8 @@ impl Tool for HotSpotAnalysisComparisonTool {
         require_str(args, "input1")?;
         require_str(args, "input2")?;
         require_str(args, "bin_field")?;
-        parse_optional_f64(args, "significance")?;
-        parse_optional_f64(args, "tolerance")?;
+        crate::args_common::opt_f64(args, "significance")?;
+        crate::args_common::opt_f64(args, "tolerance")?;
         Ok(())
     }
 
@@ -98,11 +98,11 @@ impl Tool for HotSpotAnalysisComparisonTool {
         let input1 = require_str(args, "input1")?;
         let input2 = require_str(args, "input2")?;
         let bin_field = require_str(args, "bin_field")?;
-        let significance = parse_optional_f64(args, "significance")?
+        let significance = crate::args_common::opt_f64(args, "significance")?
             .unwrap_or(0.0)
             .abs();
         let match_field = parse_optional_str(args, "match_field")?;
-        let tolerance = parse_optional_f64(args, "tolerance")?;
+        let tolerance = crate::args_common::opt_f64(args, "tolerance")?;
         let permutations = parse_optional_usize(args, "permutations")?.unwrap_or(499);
         let seed = parse_optional_u64(args, "seed")?.unwrap_or(1);
         let output = parse_optional_str(args, "output")?;
@@ -354,24 +354,8 @@ fn shuffle<T>(v: &mut [T], rng: &mut SplitMix64) {
 
 // ── Params ──────────────────────────────────────────────────────────────────
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 fn parse_optional_usize(args: &ToolArgs, key: &str) -> Result<Option<usize>, ToolError> {
-    Ok(parse_optional_f64(args, key)?.and_then(|v| {
+    Ok(crate::args_common::opt_f64(args, key)?.and_then(|v| {
         if v.fract() == 0.0 && v >= 0.0 {
             Some(v as usize)
         } else {
@@ -381,7 +365,7 @@ fn parse_optional_usize(args: &ToolArgs, key: &str) -> Result<Option<usize>, Too
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {
-    Ok(parse_optional_f64(args, key)?.and_then(|v| {
+    Ok(crate::args_common::opt_f64(args, key)?.and_then(|v| {
         if v.fract() == 0.0 && v >= 0.0 {
             Some(v as u64)
         } else {

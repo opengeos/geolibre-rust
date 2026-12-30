@@ -366,28 +366,28 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         },
     };
 
-    let azimuth = parse_optional_f64(args, "azimuth")?.unwrap_or(0.0);
+    let azimuth = crate::args_common::opt_f64(args, "azimuth")?.unwrap_or(0.0);
     if !azimuth.is_finite() {
         return Err(ToolError::Validation(
             "'azimuth' must be a finite number".to_string(),
         ));
     }
 
-    let beamwidth = parse_optional_f64(args, "beamwidth")?.unwrap_or(65.0);
+    let beamwidth = crate::args_common::opt_f64(args, "beamwidth")?.unwrap_or(65.0);
     if !(beamwidth > 0.0 && beamwidth <= 360.0) {
         return Err(ToolError::Validation(
             "'beamwidth' must be in the range (0, 360]".to_string(),
         ));
     }
 
-    let radius = parse_optional_f64(args, "radius")?.unwrap_or(1000.0);
+    let radius = crate::args_common::opt_f64(args, "radius")?.unwrap_or(1000.0);
     if !(radius > 0.0 && radius.is_finite()) {
         return Err(ToolError::Validation(
             "'radius' must be a positive number".to_string(),
         ));
     }
 
-    let segments = match parse_optional_f64(args, "segments")? {
+    let segments = match crate::args_common::opt_f64(args, "segments")? {
         None => 16,
         Some(v) => {
             if !(1.0..=4096.0).contains(&v) {
@@ -409,22 +409,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         radius,
         segments,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

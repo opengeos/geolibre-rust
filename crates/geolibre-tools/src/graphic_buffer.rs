@@ -306,7 +306,7 @@ impl Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let distance = parse_optional_f64(args, "distance")?.ok_or_else(|| {
+    let distance = crate::args_common::opt_f64(args, "distance")?.ok_or_else(|| {
         ToolError::Validation("missing required numeric parameter 'distance'".to_string())
     })?;
     if !(distance > 0.0 && distance.is_finite()) {
@@ -340,7 +340,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let miter_limit = parse_optional_f64(args, "miter_limit")?.unwrap_or(10.0);
+    let miter_limit = crate::args_common::opt_f64(args, "miter_limit")?.unwrap_or(10.0);
     if !(miter_limit >= 1.0 && miter_limit.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'miter_limit' must be a number >= 1".to_string(),
@@ -354,24 +354,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         miter_limit,
         dissolve,
     })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 /// Parses an optional boolean parameter, accepting a JSON bool or the strings

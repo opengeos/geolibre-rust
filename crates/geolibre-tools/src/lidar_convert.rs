@@ -24,9 +24,9 @@ use crate::lidar_common::{load_input_cloud, write_or_store_cloud};
 /// bytes and a wasm32 allocation tops out at 2 GB, so 5M points (1.7 GB) is the
 /// most one `Vec<PointRecord>` can hold with room left for the writer.
 #[cfg(target_pointer_width = "32")]
-const MAX_POINTS: u64 = 5_000_000;
+const MAX_POINTS: Option<u64> = Some(5_000_000);
 #[cfg(not(target_pointer_width = "32"))]
-const MAX_POINTS: u64 = u64::MAX;
+const MAX_POINTS: Option<u64> = None;
 
 const OUTPUT_EXTENSIONS: [&str; 3] = [".las", ".laz", ".copc.laz"];
 
@@ -72,10 +72,12 @@ impl Tool for LidarConvertTool {
             let count = wblidar::frontend::read_point_count(input).map_err(|e| {
                 ToolError::Execution(format!("failed reading input lidar header: {e}"))
             })?;
-            if count > MAX_POINTS {
-                return Err(ToolError::Execution(format!(
-                    "{count} points is more than this build can convert in memory (at most {MAX_POINTS}); thin the cloud first, e.g. with lidar_grid_thin"
-                )));
+            if let Some(limit) = MAX_POINTS {
+                if count > limit {
+                    return Err(ToolError::Execution(format!(
+                        "{count} points is more than this build can convert in memory (at most {limit}); thin the cloud first, e.g. with lidar_grid_thin"
+                    )));
+                }
             }
         }
 
@@ -141,17 +143,18 @@ mod tests {
     }
 
     fn cloud_path(n: usize) -> String {
-        let mut cloud = PointCloud::default();
-        cloud.points = (0..n)
-            .map(|i| {
-                let mut p = PointRecord::default();
-                p.x = 500_000.0 + i as f64;
-                p.y = 4_000_000.0 + (i % 7) as f64;
-                p.z = 100.0 + (i % 13) as f64;
-                p.classification = 2;
-                p
-            })
-            .collect();
+        let cloud = PointCloud {
+            points: (0..n)
+                .map(|i| PointRecord {
+                    x: 500_000.0 + i as f64,
+                    y: 4_000_000.0 + (i % 7) as f64,
+                    z: 100.0 + (i % 13) as f64,
+                    classification: 2,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         memory_store::make_lidar_memory_path(&memory_store::put_lidar(cloud))
     }
 

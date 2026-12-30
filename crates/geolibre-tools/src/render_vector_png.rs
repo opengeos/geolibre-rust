@@ -129,7 +129,7 @@ impl Canvas {
     fn new(w: i64, h: i64, background: Rgba) -> Self {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         if background[3] != 0 {
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&background);
             }
         }

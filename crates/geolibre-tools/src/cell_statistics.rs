@@ -334,7 +334,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
 
     let ignore_nodata = parse_optional_bool(args, "ignore_nodata")?.unwrap_or(true);
 
-    let percentile_value = match parse_optional_f64(args, "percentile_value")? {
+    let percentile_value = match crate::args_common::opt_f64(args, "percentile_value")? {
         None => 50.0,
         Some(p) if (0.0..=100.0).contains(&p) => p,
         Some(_) => {
@@ -366,22 +366,6 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
         Some(Value::Number(n)) => Ok(Some(n.as_f64().unwrap_or(0.0) != 0.0)),
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(Some(n.as_f64().unwrap_or(f64::NAN))),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

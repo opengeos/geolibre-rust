@@ -25,13 +25,13 @@
 
 use std::collections::BTreeMap;
 
-use geo::{Area, BooleanOps, BoundingRect, Coord as GeoCoord, LineString, MultiPolygon, Polygon};
+use geo::{Area, BooleanOps, BoundingRect, MultiPolygon};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
+use wbvector::{FieldDef, FieldType, FieldValue, Layer};
 
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
@@ -88,7 +88,7 @@ impl Tool for ComputeAccuracyForObjectDetectionTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "detected")?;
         require_str(args, "ground_truth")?;
-        if let Some(t) = parse_optional_f64(args, "min_iou")? {
+        if let Some(t) = crate::args_common::opt_f64(args, "min_iou")? {
             if !t.is_finite() || !(0.0..=1.0).contains(&t) {
                 return Err(ToolError::Validation(
                     "'min_iou' must be between 0 and 1".to_string(),
@@ -106,7 +106,7 @@ impl Tool for ComputeAccuracyForObjectDetectionTool {
         let gt_class_field =
             parse_optional_str(args, "ground_truth_class_field")?.map(String::from);
         let conf_field = parse_optional_str(args, "confidence_field")?.map(String::from);
-        let min_iou = parse_optional_f64(args, "min_iou")?.unwrap_or(0.5);
+        let min_iou = crate::args_common::opt_f64(args, "min_iou")?.unwrap_or(0.5);
 
         let det_layer = load_input_layer(det_path)?;
         let gt_layer = load_input_layer(gt_path)?;
@@ -142,7 +142,7 @@ impl Tool for ComputeAccuracyForObjectDetectionTool {
             .features
             .iter()
             .filter_map(|f| {
-                let mp = to_multipolygon(f.geometry.as_ref()?)?;
+                let mp = crate::vector_common::to_multipolygon(f.geometry.as_ref()?)?;
                 let class = det_class_field
                     .as_ref()
                     .map(|c| {
@@ -170,7 +170,7 @@ impl Tool for ComputeAccuracyForObjectDetectionTool {
             .features
             .iter()
             .filter_map(|f| {
-                let mp = to_multipolygon(f.geometry.as_ref()?)?;
+                let mp = crate::vector_common::to_multipolygon(f.geometry.as_ref()?)?;
                 let class = gt_class_field
                     .as_ref()
                     .map(|c| {
@@ -417,54 +417,10 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
     }
 }
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wbvector::Geometry;
     use wbcore::{AllowAllCapabilities, ProgressSink};
     use wbvector::{memory_store, Coord, GeometryType};
 

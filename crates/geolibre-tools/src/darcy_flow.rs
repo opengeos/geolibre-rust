@@ -5,20 +5,22 @@
 //! groundwater/hydrogeology tools, so a Darcy velocity field opens a niche no
 //! WASM tool covers while reusing the repo's DEM/raster machinery.
 //!
-//! Given a groundwater **head** raster `h`, a **transmissivity** raster `T`, and
-//! an effective-**porosity** raster `n` (all co-registered), the tool applies
-//! Darcy's law cell by cell:
+//! Given a groundwater **head** raster `h`, a **transmissivity** raster `T`,
+//! an effective-**porosity** raster `n`, and an optional aquifer saturated
+//! **thickness** `b` (positive constant or co-registered raster, defaulting to
+//! `1.0`), the tool applies Darcy's law cell by cell:
 //!
 //! ```text
-//!   v = -(T / n) · ∇h
+//!   seepage velocity (default):  v = -(T / (b · n)) · ∇h   [L/T]
+//!   darcy flux (velocity_type = "darcy"):  q = -(T / b) · ∇h   [L/T]
 //! ```
 //!
 //! The head gradient `∇h = (∂h/∂East, ∂h/∂North)` is a 3×3 Horn finite-difference
 //! gradient (exact for a planar surface, matching the repo's slope/aspect
-//! convention). Two rasters are produced: a **magnitude** raster (the Darcy
-//! velocity `|v| = (T/n)·|∇h|`, the `output`) and a **direction** raster
-//! (azimuth in degrees from north, clockwise, pointing down-gradient — the way
-//! water flows). No-data / non-positive-porosity cells stay no-data.
+//! convention). Two rasters are produced: a **magnitude** raster (`|v|` or `|q|`,
+//! the `output`) and a **direction** raster (azimuth in degrees from north,
+//! clockwise, pointing down-gradient — the way water flows). No-data /
+//! non-positive-porosity / non-positive-thickness cells stay no-data.
 //!
 //! With a `seeds` point layer the tool also runs **advective particle tracking**:
 //! from each seed it integrates the velocity field with a midpoint (RK2) scheme,
@@ -36,8 +38,11 @@ use wbcore::{
 use wbraster::DataType;
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
+use crate::args_common::{band_index, choice_or, opt_f64, validated_band};
 use crate::common::{load_input_raster, parse_optional_output, raster_like_with_data};
 use crate::vector_common::{load_input_layer, write_or_store_layer};
+
+const VELOCITY_TYPES: [&str; 2] = ["seepage", "darcy"];
 
 /// Output no-data sentinel for the magnitude and direction rasters (magnitude is
 /// non-negative and direction is in [0, 360), so a negative value is unambiguous).
@@ -50,7 +55,7 @@ impl Tool for DarcyFlowTool {
         ToolMetadata {
             id: "darcy_flow",
             display_name: "Darcy Flow",
-            summary: "Steady-state groundwater Darcy velocity field from head, transmissivity, and porosity rasters — a flow-magnitude (Darcy velocity) raster and a down-gradient flow-direction raster (v = -(T/n)·∇head), with optional advective particle tracking (RK2) from seed points into streamline polylines — like ArcGIS Darcy Flow / Particle Track.",
+            summary: "Steady-state groundwater velocity field from head, transmissivity, porosity, and optional saturated thickness — outputs flow magnitude (seepage velocity v = -(T/(b·n))·∇head by default, or Darcy flux q = -(T/b)·∇head) and down-gradient flow direction, with optional advective particle tracking (RK2) from seed points into streamline polylines — like ArcGIS Darcy Flow / Particle Track.",
             category: ToolCategory::Raster,
             license_tier: LicenseTier::Open,
             params: vec![
@@ -68,6 +73,16 @@ impl Tool for DarcyFlowTool {
                     name: "porosity",
                     description: "Effective-porosity raster (co-registered to the head raster; values must be > 0).",
                     required: true,
+                },
+                ToolParamSpec {
+                    name: "thickness",
+                    description: "Optional aquifer saturated thickness b: positive numeric constant or co-registered raster path (default 1.0).",
+                    required: false,
+                },
+                ToolParamSpec {
+                    name: "velocity_type",
+                    description: "Velocity output convention: 'seepage' (default, average linear pore velocity -(T/(b*n))*grad(h)) or 'darcy' (Darcy flux / specific discharge -(T/b)*grad(h)).",
+                    required: false,
                 },
                 ToolParamSpec {
                     name: "output",
@@ -130,13 +145,9 @@ impl Tool for DarcyFlowTool {
         let trans = load_input_raster(trans_path)?;
         let poro = load_input_raster(poro_path)?;
 
-        if prm.band < 0 || prm.band as usize >= head.bands {
-            return Err(ToolError::Validation(format!(
-                "band {} out of range (head raster has {} band(s))",
-                prm.band + 1,
-                head.bands
-            )));
-        }
+        let band = validated_band(args, "band", &head)?;
+        validated_band(args, "band", &trans)?;
+        validated_band(args, "band", &poro)?;
         for (name, r) in [("transmissivity", &trans), ("porosity", &poro)] {
             if r.rows != head.rows || r.cols != head.cols {
                 return Err(ToolError::Execution(format!(
@@ -154,12 +165,12 @@ impl Tool for DarcyFlowTool {
         let tnd = trans.nodata;
         let pnd = poro.nodata;
 
-        // Read the three bands into flat grids (NaN marks invalid cells).
+        // Read the input bands into flat grids (NaN marks invalid cells).
         let read = |r: &wbraster::Raster, nodata: f64| -> Vec<f64> {
             let mut g = vec![f64::NAN; rows * cols];
             for row in 0..rows {
                 for col in 0..cols {
-                    let v = r.get(prm.band, row as isize, col as isize);
+                    let v = r.get(band, row as isize, col as isize);
                     if v != nodata && v.is_finite() {
                         g[row * cols + col] = v;
                     }
@@ -170,6 +181,20 @@ impl Tool for DarcyFlowTool {
         let h = read(&head, hnd);
         let t = read(&trans, tnd);
         let p = read(&poro, pnd);
+        let b = match &prm.thickness {
+            ThicknessSource::Const(v) => vec![*v; rows * cols],
+            ThicknessSource::Path(path) => {
+                let thick_r = load_input_raster(path)?;
+                validated_band(args, "band", &thick_r)?;
+                if thick_r.rows != rows || thick_r.cols != cols {
+                    return Err(ToolError::Execution(format!(
+                        "thickness raster ({}x{}) is not co-registered with the head raster ({}x{})",
+                        thick_r.rows, thick_r.cols, rows, cols
+                    )));
+                }
+                read(&thick_r, thick_r.nodata)
+            }
+        };
 
         ctx.progress
             .info("computing head gradient and Darcy velocity");
@@ -205,11 +230,13 @@ impl Tool for DarcyFlowTool {
                     Some(v) => v,
                     None => continue,
                 };
-                // Transmissivity / porosity must be valid and porosity > 0.
-                let (Some(tc), Some(pc)) = (at(&t, r, c), at(&p, r, c)) else {
+                // Transmissivity, porosity, and thickness must be valid, with
+                // porosity > 0 and thickness > 0.
+                let (Some(tc), Some(pc), Some(bc)) = (at(&t, r, c), at(&p, r, c), at(&b, r, c))
+                else {
                     continue;
                 };
-                if pc <= 0.0 {
+                if pc <= 0.0 || bc <= 0.0 {
                     continue;
                 }
 
@@ -220,8 +247,13 @@ impl Tool for DarcyFlowTool {
                 let dh_de = ((ne + 2.0 * e + se) - (nw + 2.0 * w + sw)) / (8.0 * cx);
                 let dh_dn = ((nw + 2.0 * n + ne) - (sw + 2.0 * s + se)) / (8.0 * cy);
 
-                // Darcy velocity v = -(T/n)·∇h.
-                let k = tc / pc;
+                // Hydraulic conductivity K = T / b.
+                // Seepage velocity: v = -(K / n) * grad(h) = -(T / (b * n)) * grad(h).
+                // Darcy flux (specific discharge): q = -K * grad(h) = -(T / b) * grad(h).
+                let k = match prm.velocity_type {
+                    VelocityType::Seepage => tc / (bc * pc),
+                    VelocityType::Darcy => tc / bc,
+                };
                 let ve = -k * dh_de;
                 let vn = -k * dh_dn;
                 let mag = ve.hypot(vn);
@@ -433,23 +465,63 @@ fn seed_xy(geom: &Geometry) -> Option<(f64, f64)> {
 
 // ── Parameters ──────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VelocityType {
+    Seepage,
+    Darcy,
+}
+
+enum ThicknessSource {
+    Const(f64),
+    Path(String),
+}
+
 struct Params {
-    band: isize,
+    thickness: ThicknessSource,
+    velocity_type: VelocityType,
     step: Option<f64>,
     max_steps: usize,
 }
 
+fn parse_thickness(args: &ToolArgs) -> Result<ThicknessSource, ToolError> {
+    match args.get("thickness") {
+        None | Some(Value::Null) => Ok(ThicknessSource::Const(1.0)),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) if v > 0.0 && v.is_finite() => Ok(ThicknessSource::Const(v)),
+            _ => Err(ToolError::Validation(
+                "parameter 'thickness' must be a positive number or raster path".into(),
+            )),
+        },
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return Ok(ThicknessSource::Const(1.0));
+            }
+            if let Ok(v) = s.parse::<f64>() {
+                if v > 0.0 && v.is_finite() {
+                    Ok(ThicknessSource::Const(v))
+                } else {
+                    Err(ToolError::Validation(
+                        "parameter 'thickness' must be a positive number or raster path".into(),
+                    ))
+                }
+            } else {
+                Ok(ThicknessSource::Path(s.to_string()))
+            }
+        }
+        Some(_) => Err(ToolError::Validation(
+            "parameter 'thickness' must be a positive number or raster path".into(),
+        )),
+    }
+}
+
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let band_1based = match args.get("band") {
-        None | Some(Value::Null) => 1,
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(1).max(1) as usize,
-        Some(Value::String(s)) if s.trim().is_empty() => 1,
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| ToolError::Validation("'band' must be an integer".into()))?
-            .max(1),
-        _ => return Err(ToolError::Validation("'band' must be an integer".into())),
+    let _ = band_index(args, "band")?;
+    let thickness = parse_thickness(args)?;
+    let velocity_type = match choice_or(args, "velocity_type", &VELOCITY_TYPES, "seepage")? {
+        "seepage" => VelocityType::Seepage,
+        "darcy" => VelocityType::Darcy,
+        _ => unreachable!(),
     };
     let step = opt_pos(args, "step")?;
     let max_steps = match args.get("max_steps") {
@@ -468,7 +540,8 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     };
     Ok(Params {
-        band: (band_1based - 1) as isize,
+        thickness,
+        velocity_type,
         step,
         max_steps,
     })
@@ -480,22 +553,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn opt_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn opt_pos(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
@@ -700,5 +757,49 @@ mod tests {
             bad(json!({ "input": "h.tif", "transmissivity": "t.tif", "porosity": "p.tif" }))
                 .is_ok()
         );
+        assert!(bad(json!({
+            "input": "h.tif", "transmissivity": "t.tif", "porosity": "p.tif", "thickness": 0
+        }))
+        .is_err());
+        assert!(bad(json!({
+            "input": "h.tif", "transmissivity": "t.tif", "porosity": "p.tif", "velocity_type": "bogus"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn thickness_and_darcy_flux_mode_match_analytic_formulas() {
+        let (cols, rows) = (6, 5);
+        let slope = 3.0;
+        let mut head = vec![0.0; cols * rows];
+        for row in 0..rows {
+            for col in 0..cols {
+                head[row * cols + col] = slope * col as f64;
+            }
+        }
+        let head = raster_from(cols, rows, head);
+        let trans = constant(cols, rows, 20.0); // T = 20
+        let poro = constant(cols, rows, 0.25); // n = 0.25
+        let thick = constant(cols, rows, 4.0); // b = 4 -> K = T/b = 5
+
+        // Seepage velocity: v = (T / (b * n)) * slope = (20 / 1.0) * 3 = 60.
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": head, "transmissivity": trans, "porosity": poro,
+            "thickness": thick,
+        }))
+        .unwrap();
+        let out = DarcyFlowTool.run(&args, &ctx()).unwrap();
+        let mag = load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
+        assert!((get(&mag, 2, 3) - 60.0).abs() < 1e-5);
+
+        // Darcy flux (specific discharge): q = (T / b) * slope = (20 / 4) * 3 = 15.
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": head, "transmissivity": trans, "porosity": poro,
+            "thickness": 4.0, "velocity_type": "darcy",
+        }))
+        .unwrap();
+        let out = DarcyFlowTool.run(&args, &ctx()).unwrap();
+        let mag = load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
+        assert!((get(&mag, 2, 3) - 15.0).abs() < 1e-5);
     }
 }

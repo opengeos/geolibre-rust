@@ -103,7 +103,7 @@ impl Tool for DissolveRouteEventsTool {
             ));
         }
         parse_mode(args)?;
-        let tol = parse_optional_f64(args, "tolerance")?.unwrap_or(0.0);
+        let tol = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(0.0);
         if tol < 0.0 {
             return Err(ToolError::Validation(
                 "'tolerance' must be non-negative".to_string(),
@@ -120,7 +120,7 @@ impl Tool for DissolveRouteEventsTool {
         let to_name = require_str(args, "to_measure_field")?;
         let diss_names = split_list(require_str(args, "dissolve_fields")?);
         let mode = parse_mode(args)?;
-        let tol = parse_optional_f64(args, "tolerance")?.unwrap_or(0.0);
+        let tol = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(0.0);
         let sep = parse_optional_str(args, "separator")?.unwrap_or(", ");
 
         let layer = load_input_layer(input)?;
@@ -325,22 +325,6 @@ fn split_list(s: &str) -> Vec<String> {
         .filter(|p| !p.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {

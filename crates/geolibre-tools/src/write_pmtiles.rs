@@ -11,13 +11,9 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata,
     ToolParamSpec, ToolRunResult,
 };
-use wbraster::{Raster, ResampleMethod};
-
-use crate::common::{load_input_raster, write_bytes};
+use crate::common::write_bytes;
 use crate::pmtiles::{self, LonLatBounds, Tile};
-use crate::raster_to_tiles::{
-    native_zoom, render_tile, tile_range, MAX_TILES, ORIGIN, TILE_SIZE, WEB_MERCATOR_EPSG,
-};
+use crate::raster_to_tiles::{render_tile_pyramid, ORIGIN, TILE_SIZE};
 use crate::render::Colormap;
 use crate::reproject_raster::parse_resample;
 
@@ -69,103 +65,17 @@ impl Tool for WritePmTilesTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = require_str(args, "output")?;
-        let band_1based = args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1);
-        let colormap = match args.get("colormap").and_then(Value::as_str) {
-            Some(c) => Colormap::parse(c)?,
-            None => Colormap::Viridis,
-        };
-        let method = match args.get("method").and_then(Value::as_str) {
-            Some(m) => parse_resample(m)?,
-            None => ResampleMethod::Bilinear,
-        };
 
-        let raster = load_input_raster(input)?;
-        let band_idx = band_1based - 1;
-        if band_idx >= raster.bands as u64 {
-            return Err(ToolError::Validation(format!(
-                "band {band_1based} out of range (raster has {} band(s))",
-                raster.bands
-            )));
-        }
-        let band = isize::try_from(band_idx).map_err(|_| {
-            ToolError::Validation(format!(
-                "band {band_1based} out of range (raster has {} band(s))",
-                raster.bands
-            ))
-        })?;
-
-        ctx.progress.info("reprojecting to EPSG:3857");
-        let merc: Raster = if raster.crs.epsg == Some(WEB_MERCATOR_EPSG) {
-            raster
-        } else {
-            if raster.crs.epsg.is_none() && raster.crs.wkt.is_none() && raster.crs.proj4.is_none() {
-                return Err(ToolError::Validation(
-                    "input raster has no source CRS (EPSG/WKT/PROJ); cannot tile".to_string(),
-                ));
-            }
-            raster
-                .reproject_to_epsg(WEB_MERCATOR_EPSG, method)
-                .map_err(|e| ToolError::Execution(format!("reprojection to 3857 failed: {e}")))?
-        };
-
-        let stats = merc
-            .statistics_band(band)
-            .map_err(|e| ToolError::Execution(format!("failed computing band statistics: {e}")))?;
-        let min = args.get("min").and_then(Value::as_f64).unwrap_or(stats.min);
-        let max = args.get("max").and_then(Value::as_f64).unwrap_or(stats.max);
-        if !min.is_finite() || !max.is_finite() {
-            return Err(ToolError::Execution(
-                "raster band has no finite values to render".to_string(),
-            ));
-        }
-
-        let native = native_zoom(merc.cell_size_x.abs());
-        let min_zoom_u64 = args
-            .get("min_zoom")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::from(native));
-        if min_zoom_u64 > 24 {
-            return Err(ToolError::Validation("min_zoom must be <= 24".to_string()));
-        }
-        let max_zoom_u64 = args
-            .get("max_zoom")
-            .and_then(Value::as_u64)
-            .unwrap_or(min_zoom_u64);
-        if max_zoom_u64 > 24 {
-            return Err(ToolError::Validation("max_zoom must be <= 24".to_string()));
-        }
-        let min_zoom = min_zoom_u64 as u32;
-        let max_zoom = (max_zoom_u64 as u32).max(min_zoom);
-
-        let ex = merc.extent();
         let mut tiles: Vec<Tile> = Vec::new();
-        let mut total = 0u64;
-        for z in min_zoom..=max_zoom {
-            let n = 1u64 << z;
-            let span = (2.0 * ORIGIN) / n as f64;
-            let (tx_min, tx_max) = tile_range(ex.x_min, ex.x_max, -ORIGIN, span, n);
-            let (ty_min, ty_max) = tile_range(ORIGIN - ex.y_max, ORIGIN - ex.y_min, 0.0, span, n);
-            let count_this_zoom = (tx_max.saturating_sub(tx_min).saturating_add(1))
-                .saturating_mul(ty_max.saturating_sub(ty_min).saturating_add(1));
-            total = total.saturating_add(count_this_zoom);
-            if total > MAX_TILES as u64 {
-                return Err(ToolError::Validation(format!(
-                    "tile pyramid would exceed {MAX_TILES} tiles; narrow the zoom range (min_zoom/max_zoom)"
-                )));
-            }
-            for tx in tx_min..=tx_max {
-                for ty in ty_min..=ty_max {
-                    let x0 = -ORIGIN + tx as f64 * span;
-                    let y_top = ORIGIN - ty as f64 * span;
-                    if let Some(png) =
-                        render_tile(&merc, band, x0, y_top, span, method, colormap, min, max)?
-                    {
-                        tiles.push(Tile { z: z as u8, x: tx as u32, y: ty as u32, data: png });
-                    }
-                }
-            }
-            ctx.progress.progress((z - min_zoom + 1) as f64 / (max_zoom - min_zoom + 1) as f64);
-        }
+        let pyramid = render_tile_pyramid(args, ctx, input, |z, tx, ty, png| {
+            tiles.push(Tile {
+                z: z as u8,
+                x: tx as u32,
+                y: ty as u32,
+                data: png,
+            });
+            Ok(())
+        })?;
 
         let tile_count = tiles.len();
         if tile_count == 0 {
@@ -174,6 +84,9 @@ impl Tool for WritePmTilesTool {
             ));
         }
 
+        let ex = pyramid.merc_extent;
+        let min_zoom = pyramid.min_zoom;
+        let max_zoom = pyramid.max_zoom;
         let bounds = LonLatBounds {
             min_lon: merc_to_lon(ex.x_min),
             min_lat: merc_to_lat(ex.y_min),
@@ -216,8 +129,9 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster_to_tiles::WEB_MERCATOR_EPSG;
     use wbcore::{AllowAllCapabilities, ProgressSink};
-    use wbraster::{CrsInfo, DataType, RasterConfig};
+    use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
 
     struct NullProgress;
     impl ProgressSink for NullProgress {}

@@ -43,13 +43,13 @@
 
 use std::collections::BTreeMap;
 
-use geo::{Centroid, Coord as GeoCoord, Intersects, LineString, MultiPolygon, Polygon};
+use geo::{Centroid, Coord as GeoCoord, Intersects, MultiPolygon};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Ring};
+use wbvector::{FieldDef, FieldType, FieldValue};
 
 use crate::vector_common::{
     load_input_layer, parse_optional_str, reject_field_collisions, write_or_store_layer,
@@ -157,7 +157,7 @@ impl Tool for BuildBalancedZonesTool {
         let mut attrs: Vec<Vec<f64>> = Vec::new();
         let mut node_feature: Vec<usize> = Vec::new();
         for (fi, feature) in layer.features.iter().enumerate() {
-            let Some(mp) = feature.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(mp) = feature.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue;
             };
             let row: Vec<f64> = prm
@@ -1149,35 +1149,6 @@ fn collinear_overlap(p1: GeoCoord, p2: GeoCoord, q1: GeoCoord, q2: GeoCoord, tol
     (hi - lo).max(0.0)
 }
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 // ── Parameters ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1230,9 +1201,9 @@ struct Params {
 const MAX_EXACT_INT_F64: f64 = 9_007_199_254_740_992.0; // 2^53
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let zones_raw = parse_optional_f64(args, "zones")?;
-    let target_sum_raw = parse_optional_f64(args, "target_sum")?;
-    let target_count_raw = parse_optional_f64(args, "target_count")?;
+    let zones_raw = crate::args_common::opt_f64(args, "zones")?;
+    let target_sum_raw = crate::args_common::opt_f64(args, "target_sum")?;
+    let target_count_raw = crate::args_common::opt_f64(args, "target_count")?;
 
     let provided = usize::from(zones_raw.is_some())
         + usize::from(target_sum_raw.is_some())
@@ -1339,7 +1310,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(1e-6);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(1e-6);
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'tolerance' must be a positive number".to_string(),
@@ -1354,28 +1325,10 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     })
 }
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wbvector::Geometry;
     use wbcore::{AllowAllCapabilities, ProgressSink};
     use wbvector::{memory_store, FieldDef, FieldType, Layer};
 

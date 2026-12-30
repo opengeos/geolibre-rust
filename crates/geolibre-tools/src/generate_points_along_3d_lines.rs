@@ -87,7 +87,7 @@ impl Tool for GeneratePointsAlong3dLinesTool {
         let method = parse_method(args)?;
         match method {
             Method::Distance => {
-                let d = parse_optional_f64(args, "distance")?.ok_or_else(|| {
+                let d = crate::args_common::opt_f64(args, "distance")?.ok_or_else(|| {
                     ToolError::Validation(
                         "'distance' is required when 'method' is 'distance'".to_string(),
                     )
@@ -99,7 +99,7 @@ impl Tool for GeneratePointsAlong3dLinesTool {
                 }
             }
             Method::Percentage => {
-                let p = parse_optional_f64(args, "percentage")?.ok_or_else(|| {
+                let p = crate::args_common::opt_f64(args, "percentage")?.ok_or_else(|| {
                     ToolError::Validation(
                         "'percentage' is required when 'method' is 'percentage'".to_string(),
                     )
@@ -204,9 +204,9 @@ impl Tool for GeneratePointsAlong3dLinesTool {
                     continue;
                 }
                 let step = match method {
-                    Method::Distance => parse_optional_f64(args, "distance")?.unwrap_or(0.0),
+                    Method::Distance => crate::args_common::opt_f64(args, "distance")?.unwrap_or(0.0),
                     Method::Percentage => {
-                        len3 * parse_optional_f64(args, "percentage")?.unwrap_or(0.0) / 100.0
+                        len3 * crate::args_common::opt_f64(args, "percentage")?.unwrap_or(0.0) / 100.0
                     }
                     Method::DistanceField => feat
                         .attributes
@@ -389,22 +389,6 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
         },
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

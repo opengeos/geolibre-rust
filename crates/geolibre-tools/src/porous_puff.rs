@@ -12,10 +12,14 @@
 //!
 //! 1. Reconstructs the east/north velocity components from magnitude+direction
 //!    and marches the puff centre from the release point along the field,
-//!    reusing `darcy_flow`'s bilinear-sampled, RK2-style step integrator —
-//!    except stepping is driven by the *seepage* velocity
-//!    `v = magnitude / porosity / retardation` and each step accumulates both
-//!    elapsed time and travelled path length `L`, stopping exactly at the
+//!    reusing `darcy_flow`'s bilinear-sampled, RK2-style step integrator.
+//!    By default (`velocity_type = "seepage"`), `magnitude` is already the
+//!    average linear seepage velocity emitted by `darcy_flow` (`v = -(T/(b·n))·∇h`),
+//!    so the retarded plume centre moves at `v_c = magnitude / retardation`
+//!    (avoiding a second division by porosity). Pass `velocity_type = "darcy"`
+//!    when supplying Darcy flux / specific discharge `q = -(T/b)·∇h`, in which
+//!    case `v_c = magnitude / porosity / retardation`. Each step accumulates
+//!    both elapsed time and travelled path length `L`, stopping exactly at the
 //!    requested elapsed time `t` (extrapolating in a straight line with the
 //!    last sampled velocity once the field can no longer be sampled, e.g. the
 //!    plume has left the input grid, or once `max_steps` is exhausted).
@@ -51,7 +55,10 @@ use wbcore::{
 };
 use wbraster::DataType;
 
+use crate::args_common::{band_index, choice_or, opt_f64, validated_band};
 use crate::common::{load_input_raster, parse_optional_output, raster_like_with_data};
+
+const VELOCITY_TYPES: [&str; 2] = ["seepage", "darcy"];
 
 /// Output no-data sentinel (concentration is never negative, so this is
 /// unambiguous).
@@ -134,6 +141,11 @@ impl Tool for PorousPuffTool {
                     required: true,
                 },
                 ToolParamSpec {
+                    name: "velocity_type",
+                    description: "Convention of the 'magnitude' raster: 'seepage' (default, matches darcy_flow's default seepage velocity so porosity is not divided a second time) or 'darcy' (Darcy flux / specific discharge, divided by porosity during advection).",
+                    required: false,
+                },
+                ToolParamSpec {
                     name: "band",
                     description: "1-based band to read from the magnitude/direction rasters (default 1).",
                     required: false,
@@ -168,13 +180,8 @@ impl Tool for PorousPuffTool {
 
         let mag_r = load_input_raster(mag_path)?;
         let dir_r = load_input_raster(dir_path)?;
-        if prm.band < 0 || prm.band as usize >= mag_r.bands {
-            return Err(ToolError::Validation(format!(
-                "band {} out of range (magnitude raster has {} band(s))",
-                prm.band + 1,
-                mag_r.bands
-            )));
-        }
+        let band = validated_band(args, "band", &mag_r)?;
+        validated_band(args, "band", &dir_r)?;
         if dir_r.rows != mag_r.rows || dir_r.cols != mag_r.cols {
             return Err(ToolError::Execution(format!(
                 "direction raster ({}x{}) is not co-registered with the magnitude raster ({}x{})",
@@ -203,8 +210,8 @@ impl Tool for PorousPuffTool {
         let mut vel_n = vec![f64::NAN; rows * cols];
         for row in 0..rows {
             for col in 0..cols {
-                let m = mag_r.get(prm.band, row as isize, col as isize);
-                let d = dir_r.get(prm.band, row as isize, col as isize);
+                let m = mag_r.get(band, row as isize, col as isize);
+                let d = dir_r.get(band, row as isize, col as isize);
                 if m == mnd || d == dnd || !m.is_finite() || !d.is_finite() || m < 0.0 {
                     continue;
                 }
@@ -240,6 +247,7 @@ impl Tool for PorousPuffTool {
                 prm.y0,
                 t,
                 prm.retardation,
+                prm.velocity_type,
                 step,
                 prm.max_steps,
             );
@@ -450,6 +458,7 @@ fn march_puff(
     sy: f64,
     t: f64,
     retardation: f64,
+    velocity_type: VelocityType,
     step: f64,
     max_steps: usize,
 ) -> March {
@@ -472,11 +481,16 @@ fn march_puff(
             if mag < 1e-12 {
                 return None;
             }
-            let n_here = geom.bilinear(porosity, x, y).unwrap_or(f64::NAN);
-            if !n_here.is_finite() || n_here <= 0.0 {
-                return None;
-            }
-            let vc = mag / n_here / retardation;
+            let vc = match velocity_type {
+                VelocityType::Seepage => mag / retardation,
+                VelocityType::Darcy => {
+                    let n_here = geom.bilinear(porosity, x, y).unwrap_or(f64::NAN);
+                    if !n_here.is_finite() || n_here <= 0.0 {
+                        return None;
+                    }
+                    mag / n_here / retardation
+                }
+            };
             Some(((ve / mag, vn / mag), vc))
         });
         let (dir, speed) = match sampled {
@@ -568,6 +582,12 @@ impl ScalarSource {
 
 // ── Parameters ────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VelocityType {
+    Seepage,
+    Darcy,
+}
+
 struct Params {
     x0: f64,
     y0: f64,
@@ -579,7 +599,7 @@ struct Params {
     retardation: f64,
     decay: f64,
     times: Vec<f64>,
-    band: isize,
+    velocity_type: VelocityType,
     step: Option<f64>,
     max_steps: usize,
 }
@@ -625,17 +645,11 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         None => 0.0,
     };
     let times = require_times(args, "time")?;
-
-    let band_1based = match args.get("band") {
-        None | Some(Value::Null) => 1,
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(1).max(1) as usize,
-        Some(Value::String(s)) if s.trim().is_empty() => 1,
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| ToolError::Validation("'band' must be an integer".into()))?
-            .max(1),
-        _ => return Err(ToolError::Validation("'band' must be an integer".into())),
+    let _ = band_index(args, "band")?;
+    let velocity_type = match choice_or(args, "velocity_type", &VELOCITY_TYPES, "seepage")? {
+        "seepage" => VelocityType::Seepage,
+        "darcy" => VelocityType::Darcy,
+        _ => unreachable!(),
     };
     let step = opt_pos(args, "step")?;
     let max_steps = match args.get("max_steps") {
@@ -665,7 +679,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         retardation,
         decay,
         times,
-        band: (band_1based - 1) as isize,
+        velocity_type,
         step,
         max_steps,
     })
@@ -733,22 +747,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn opt_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn require_f64(args: &ToolArgs, key: &str) -> Result<f64, ToolError> {
@@ -838,14 +836,14 @@ mod tests {
         r.get(0, row as isize, col as isize)
     }
 
-    /// Uniform eastward flow: the puff centre should advect exactly
-    /// `(magnitude/porosity/retardation)*t` east of the release point, and the
-    /// concentration there should match the analytic Gaussian peak.
+    /// Uniform eastward seepage velocity: the puff centre advects exactly
+    /// `(magnitude/retardation)*t` east of the release point (default seepage
+    /// mode), and `(magnitude/porosity/retardation)*t` in `"darcy"` flux mode.
     #[test]
     fn uniform_field_advects_and_peaks() {
         let (cols, rows) = (81, 41);
         let cell = 1.0;
-        let mag = 2.0;
+        let mag = 4.0;
         let n0 = 0.5;
         let mass = 1000.0;
         let a_l = 2.0;
@@ -872,7 +870,7 @@ mod tests {
         let out = PorousPuffTool.run(&args, &ctx()).unwrap();
         let raster = load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
 
-        let v = mag / n0; // retardation = 1
+        let v = mag; // seepage velocity, retardation = 1
         let expected_dx = v * t;
         let center_x = sx + expected_dx;
         let center_y = sy;
@@ -905,6 +903,72 @@ mod tests {
         assert!((center_y_out - center_y).abs() < 1e-6);
         let length_out = ts[0]["path_length"].as_f64().unwrap();
         assert!((length_out - length).abs() < 1e-6);
+    }
+
+    /// Chaining `darcy_flow` into `porous_puff` must be physically consistent
+    /// in both `"seepage"` (default) and `"darcy"` modes without double-dividing
+    /// by porosity.
+    #[test]
+    fn chains_consistently_with_darcy_flow() {
+        let (cols, rows) = (81, 41);
+        let cell = 1.0;
+        let slope = 0.5; // head drops eastward -> flows east (azimuth 90)
+        let mut head = vec![0.0; cols * rows];
+        for row in 0..rows {
+            for col in 0..cols {
+                head[row * cols + col] = 100.0 - slope * col as f64;
+            }
+        }
+        let head = raster_from(cols, rows, cell, 0.0, 0.0, head);
+        let t_val = 20.0;
+        let n_val = 0.25;
+        let b_val = 10.0;
+        let trans = constant(cols, rows, cell, t_val);
+        let poro = constant(cols, rows, cell, n_val);
+        let thick = constant(cols, rows, cell, b_val);
+
+        // True seepage velocity: v = (T / (b * n)) * slope = (20 / 2.5) * 0.5 = 4.0.
+        let expected_v = (t_val / (b_val * n_val)) * slope;
+        let elapsed = 5.0;
+        let retardation = 2.0;
+        let expected_dist = (expected_v / retardation) * elapsed; // 10.0
+
+        for mode in ["seepage", "darcy"] {
+            let df_args: ToolArgs = serde_json::from_value(json!({
+                "input": head,
+                "transmissivity": trans,
+                "porosity": poro,
+                "thickness": thick,
+                "velocity_type": mode,
+            }))
+            .unwrap();
+            let df_out = crate::darcy_flow::DarcyFlowTool
+                .run(&df_args, &ctx())
+                .unwrap();
+
+            let pp_args: ToolArgs = serde_json::from_value(json!({
+                "magnitude": df_out.outputs["output"],
+                "direction": df_out.outputs["direction"],
+                "x": 10.0,
+                "y": 20.5,
+                "mass": 1000.0,
+                "porosity": n_val,
+                "thickness": b_val,
+                "dispersivity_long": 1.0,
+                "dispersivity_trans": 0.2,
+                "retardation": retardation,
+                "time": elapsed.to_string(),
+                "velocity_type": mode,
+            }))
+            .unwrap();
+            let pp_out = PorousPuffTool.run(&pp_args, &ctx()).unwrap();
+            let ts = pp_out.outputs["time_series"].as_array().unwrap();
+            let len = ts[0]["path_length"].as_f64().unwrap();
+            assert!(
+                (len - expected_dist).abs() < 1e-4,
+                "mode={mode}: path_length {len} != expected {expected_dist}"
+            );
+        }
     }
 
     fn thickness_const(path: &str) -> f64 {

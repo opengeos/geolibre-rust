@@ -118,11 +118,13 @@ mod generate_subset_polygons;
 mod generate_transects_along_lines;
 mod geojson_geom;
 mod geographically_weighted_regression;
+mod gtfs_common;
 mod geoparquet_io;
 mod getis_ord_general_g;
 mod goldstein_phase_filter;
 mod gpx_to_features;
 mod graphic_buffer;
+mod h3_common;
 mod h3_polyfill;
 mod h3_to_vector;
 mod hdbscan;
@@ -2124,6 +2126,7 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
         ]),
         "extract_locations_from_text" => schemas(&[
             ("input_text", ToolParamSchema::string()),
+            ("input_file", ToolParamSchema::string()),
             ("notations", ToolParamSchema::string()),
             ("output", vector_out()),
         ]),
@@ -3977,6 +3980,8 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("input", raster_in()),
             ("transmissivity", raster_in()),
             ("porosity", raster_in()),
+            ("thickness", ToolParamSchema::string()),
+            ("velocity_type", ToolParamSchema::enum_values(&["seepage", "darcy"])),
             ("output", raster_out()),
             ("direction", raster_out()),
             ("band", int()),
@@ -4009,6 +4014,7 @@ pub fn geolibre_param_schemas(tool_id: &str) -> Option<BTreeMap<String, ToolPara
             ("decay", float()),
             ("time", ToolParamSchema::string()),
             ("output", raster_out()),
+            ("velocity_type", ToolParamSchema::enum_values(&["seepage", "darcy"])),
             ("band", int()),
             ("step", float()),
             ("max_steps", int()),
@@ -4758,7 +4764,7 @@ mod tests {
         // Guard that every tool declares a schema for each of its params.
         for tool in geolibre_tools() {
             let meta = tool.metadata();
-            let schemas = geolibre_param_schemas(&meta.id)
+            let schemas = geolibre_param_schemas(meta.id)
                 .unwrap_or_else(|| panic!("missing param schemas for tool '{}'", meta.id));
             for param in &meta.params {
                 assert!(

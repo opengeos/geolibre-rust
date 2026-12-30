@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use geo::{Centroid, Coord as GeoCoord, LineString, MultiPolygon, Polygon};
+use geo::{Centroid, Coord as GeoCoord, LineString};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -446,40 +446,11 @@ fn representative_point(geom: &Geometry) -> Option<(f64, f64)> {
             );
             mls.centroid().map(|p| (p.x(), p.y()))
         }
-        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => to_multipolygon(geom)
+        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => crate::vector_common::to_multipolygon(geom)
             .and_then(|mp| mp.centroid())
             .map(|p| (p.x(), p.y())),
         _ => None,
     }
-}
-
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
 }
 
 fn key_of(x: f64, y: f64) -> Key {

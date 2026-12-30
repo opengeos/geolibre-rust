@@ -133,7 +133,7 @@ impl Tool for Idw3dTool {
         require_str(args, "value_field")?;
         // 'power' may be zero (uniform weighting); the spacings and the radius
         // must be strictly positive and finite.
-        if let Some(v) = parse_optional_f64(args, "power")? {
+        if let Some(v) = crate::args_common::opt_f64(args, "power")? {
             if !v.is_finite() || v < 0.0 {
                 return Err(ToolError::Validation(
                     "'power' must be a finite, non-negative number".to_string(),
@@ -141,7 +141,7 @@ impl Tool for Idw3dTool {
             }
         }
         for key in ["x_spacing", "y_spacing", "z_spacing", "search_radius"] {
-            if let Some(v) = parse_optional_f64(args, key)? {
+            if let Some(v) = crate::args_common::opt_f64(args, key)? {
                 if !v.is_finite() || v <= 0.0 {
                     return Err(ToolError::Validation(format!(
                         "'{key}' must be a finite, positive number"
@@ -149,14 +149,14 @@ impl Tool for Idw3dTool {
                 }
             }
         }
-        if let Some(f) = parse_optional_f64(args, "elev_inflation_factor")? {
+        if let Some(f) = crate::args_common::opt_f64(args, "elev_inflation_factor")? {
             if f <= 0.0 {
                 return Err(ToolError::Validation(
                     "'elev_inflation_factor' must be positive".to_string(),
                 ));
             }
         }
-        if let Some(n) = parse_optional_f64(args, "neighbors")? {
+        if let Some(n) = crate::args_common::opt_f64(args, "neighbors")? {
             if n < 1.0 {
                 return Err(ToolError::Validation(
                     "'neighbors' must be at least 1".to_string(),
@@ -174,10 +174,10 @@ impl Tool for Idw3dTool {
         // "compute it, but hand it back in memory rather than to a file".
         let want_cv = matches!(args.get("output_cv_features"), Some(v) if !v.is_null());
         let cv_output = parse_optional_str(args, "output_cv_features")?;
-        let power = parse_optional_f64(args, "power")?.unwrap_or(2.0);
-        let inflation = parse_optional_f64(args, "elev_inflation_factor")?.unwrap_or(1.0);
-        let neighbors = parse_optional_f64(args, "neighbors")?.unwrap_or(12.0) as usize;
-        let radius = parse_optional_f64(args, "search_radius")?;
+        let power = crate::args_common::opt_f64(args, "power")?.unwrap_or(2.0);
+        let inflation = crate::args_common::opt_f64(args, "elev_inflation_factor")?.unwrap_or(1.0);
+        let neighbors = crate::args_common::opt_f64(args, "neighbors")?.unwrap_or(12.0) as usize;
+        let radius = crate::args_common::opt_f64(args, "search_radius")?;
 
         let layer = load_input_layer(input)?;
         let v_idx = layer.schema.field_index(value_field).ok_or_else(|| {
@@ -226,17 +226,17 @@ impl Tool for Idw3dTool {
         let (min_x, max_x) = bounds(&px);
         let (min_y, max_y) = bounds(&py);
         let (data_zmin, data_zmax) = bounds(&pz);
-        let z_min = parse_optional_f64(args, "z_min")?.unwrap_or(data_zmin);
-        let z_max = parse_optional_f64(args, "z_max")?.unwrap_or(data_zmax);
+        let z_min = crate::args_common::opt_f64(args, "z_min")?.unwrap_or(data_zmin);
+        let z_max = crate::args_common::opt_f64(args, "z_max")?.unwrap_or(data_zmax);
         if z_max < z_min {
             return Err(ToolError::Validation(
                 "'z_max' must be greater than or equal to 'z_min'".to_string(),
             ));
         }
-        let dx = parse_optional_f64(args, "x_spacing")?
+        let dx = crate::args_common::opt_f64(args, "x_spacing")?
             .unwrap_or_else(|| ((max_x - min_x).max(max_y - min_y) / 100.0).max(f64::MIN_POSITIVE));
-        let dy = parse_optional_f64(args, "y_spacing")?.unwrap_or(dx);
-        let dz = parse_optional_f64(args, "z_spacing")?
+        let dy = crate::args_common::opt_f64(args, "y_spacing")?.unwrap_or(dx);
+        let dz = crate::args_common::opt_f64(args, "z_spacing")?
             .unwrap_or_else(|| ((z_max - z_min) / 10.0).max(f64::MIN_POSITIVE));
 
         let cols = (((max_x - min_x) / dx).ceil() as usize).max(1);
@@ -281,7 +281,7 @@ impl Tool for Idw3dTool {
             ctx.progress.progress((li as f64 + 1.0) / levels as f64);
         }
 
-        let epsg = parse_optional_f64(args, "epsg")?
+        let epsg = crate::args_common::opt_f64(args, "epsg")?
             .map(|v| v as u32)
             .or_else(|| layer.crs_epsg());
         let crs = epsg.map(CrsInfo::from_epsg).unwrap_or_default();
@@ -426,22 +426,6 @@ fn bounds(v: &[f64]) -> (f64, f64) {
 }
 
 // ── Params ──────────────────────────────────────────────────────────────────
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)

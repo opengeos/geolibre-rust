@@ -107,7 +107,7 @@ impl Tool for CutFillTool {
             ));
         }
         let has_after = parse_optional_output(args, "after")?.is_some();
-        let has_plane = parse_optional_f64(args, "plane")?.is_some();
+        let has_plane = crate::args_common::opt_f64(args, "plane")?.is_some();
         if has_after == has_plane {
             return Err(ToolError::Validation(
                 "provide exactly one of 'after' (two-surface mode) or 'plane' (surface-volume mode)"
@@ -115,7 +115,7 @@ impl Tool for CutFillTool {
             ));
         }
         parse_band(args)?;
-        if let Some(t) = parse_optional_f64(args, "tolerance")? {
+        if let Some(t) = crate::args_common::opt_f64(args, "tolerance")? {
             if t < 0.0 || !t.is_finite() {
                 return Err(ToolError::Validation(
                     "parameter 'tolerance' must be a non-negative number".to_string(),
@@ -134,12 +134,12 @@ impl Tool for CutFillTool {
                 ToolError::Validation("missing required parameter 'input'".to_string())
             })?;
         let after_path = parse_optional_output(args, "after")?;
-        let plane = parse_optional_f64(args, "plane")?;
+        let plane = crate::args_common::opt_f64(args, "plane")?;
         let output = parse_optional_output(args, "output")?;
         let region_output = parse_optional_output(args, "region_output")?;
         let csv_output = parse_optional_output(args, "csv_output")?;
         let band = parse_band(args)?;
-        let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(0.0);
+        let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(0.0);
         if tolerance < 0.0 || !tolerance.is_finite() {
             return Err(ToolError::Validation(
                 "parameter 'tolerance' must be a non-negative number".to_string(),
@@ -342,28 +342,12 @@ fn label_regions(
 // ── Parameters ────────────────────────────────────────────────────────────────
 
 fn parse_band(args: &ToolArgs) -> Result<usize, ToolError> {
-    match parse_optional_f64(args, "band")? {
+    match crate::args_common::opt_f64(args, "band")? {
         None => Ok(0),
         Some(v) if v.fract() == 0.0 && v >= 1.0 && v.is_finite() => Ok(v as usize - 1),
         Some(_) => Err(ToolError::Validation(
             "parameter 'band' must be a positive integer".to_string(),
         )),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
     }
 }
 

@@ -218,11 +218,11 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let dx = parse_optional_f64(args, "dx")?.unwrap_or(0.0);
-    let dy = parse_optional_f64(args, "dy")?.unwrap_or(0.0);
-    let angle_deg = parse_optional_f64(args, "angle")?.unwrap_or(0.0);
-    let scale_x = parse_optional_f64(args, "scale_x")?.unwrap_or(1.0);
-    let scale_y = parse_optional_f64(args, "scale_y")?.unwrap_or(1.0);
+    let dx = crate::args_common::opt_f64(args, "dx")?.unwrap_or(0.0);
+    let dy = crate::args_common::opt_f64(args, "dy")?.unwrap_or(0.0);
+    let angle_deg = crate::args_common::opt_f64(args, "angle")?.unwrap_or(0.0);
+    let scale_x = crate::args_common::opt_f64(args, "scale_x")?.unwrap_or(1.0);
+    let scale_y = crate::args_common::opt_f64(args, "scale_y")?.unwrap_or(1.0);
     for (name, v) in [("dx", dx), ("dy", dy), ("angle", angle_deg)] {
         if !v.is_finite() {
             return Err(ToolError::Validation(format!(
@@ -259,10 +259,10 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         None | Some("CENTROID") => Anchor::Centroid,
         Some("ORIGIN") => Anchor::Origin,
         Some("XY") => {
-            let x = parse_optional_f64(args, "anchor_x")?.ok_or_else(|| {
+            let x = crate::args_common::opt_f64(args, "anchor_x")?.ok_or_else(|| {
                 ToolError::Validation("anchor=XY requires 'anchor_x'".to_string())
             })?;
-            let y = parse_optional_f64(args, "anchor_y")?.ok_or_else(|| {
+            let y = crate::args_common::opt_f64(args, "anchor_y")?.ok_or_else(|| {
                 ToolError::Validation("anchor=XY requires 'anchor_y'".to_string())
             })?;
             if !(x.is_finite() && y.is_finite()) {
@@ -288,24 +288,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         mirror,
         anchor,
     })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 // ── Affine transform ────────────────────────────────────────────────────────

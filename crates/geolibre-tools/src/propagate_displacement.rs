@@ -515,7 +515,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             }
         },
     };
-    let search_distance = parse_optional_f64(args, "search_distance")?;
+    let search_distance = crate::args_common::opt_f64(args, "search_distance")?;
     if let Some(sd) = search_distance {
         if !(sd.is_finite() && sd > 0.0) {
             return Err(ToolError::Validation(
@@ -535,22 +535,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

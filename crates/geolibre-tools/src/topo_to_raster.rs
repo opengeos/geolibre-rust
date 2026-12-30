@@ -144,7 +144,7 @@ impl Tool for TopoToRasterTool {
         let contour_layer = prm.contours.as_deref().map(load_input_layer).transpose()?;
         if let Some(layer) = &contour_layer {
             epsg = epsg.or_else(|| layer.crs_epsg());
-            let field = resolve_elevation_field(&layer, prm.elevation_field.as_deref())?;
+            let field = resolve_elevation_field(layer, prm.elevation_field.as_deref())?;
             for feature in layer.iter() {
                 let Some(z) = feature.attributes.get(field).and_then(|v| v.as_f64()) else {
                     continue;

@@ -407,7 +407,7 @@ fn simple_krige(
         let hq = (xi - qx).hypot(yi - qy);
         b[i] = cov(hq);
     }
-    let w = match solve(&a, &b, k) {
+    let w = match crate::common::solve_flat_linear_system(&a, &b, k) {
         Some(w) => w,
         None => {
             // Fall back to the marginal if the system is singular.
@@ -571,7 +571,7 @@ fn fit_variogram(pts: &[Pt], model: Model, span: f64) -> Vg {
         let ridge = 1e-9 * s_w.max(1.0);
         let a = [s_w + ridge, s_wx, s_wx, s_wxx + ridge];
         let b = [s_wy, s_wxy];
-        let (nugget, sill) = match solve(&a, &b, 2) {
+        let (nugget, sill) = match crate::common::solve_flat_linear_system(&a, &b, 2) {
             Some(v) => (v[0].max(0.0), v[1].max(1e-12)),
             None => (0.0, 1e-6),
         };
@@ -616,47 +616,6 @@ fn fit_variogram(pts: &[Pt], model: Model, span: f64) -> Vg {
 }
 
 // ── Linear solver (Gauss elimination with partial pivoting) ───────────────────
-
-fn solve(a_in: &[f64], b_in: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut a = a_in.to_vec();
-    let mut b = b_in.to_vec();
-    for col in 0..n {
-        // Partial pivot.
-        let mut piv = col;
-        let mut best = a[col * n + col].abs();
-        for r in (col + 1)..n {
-            let v = a[r * n + col].abs();
-            if v > best {
-                best = v;
-                piv = r;
-            }
-        }
-        if best < 1e-12 {
-            return None;
-        }
-        if piv != col {
-            for k in 0..n {
-                a.swap(col * n + k, piv * n + k);
-            }
-            b.swap(col, piv);
-        }
-        let d = a[col * n + col];
-        for r in 0..n {
-            if r == col {
-                continue;
-            }
-            let f = a[r * n + col] / d;
-            if f == 0.0 {
-                continue;
-            }
-            for k in col..n {
-                a[r * n + k] -= f * a[col * n + k];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    Some((0..n).map(|i| b[i] / a[i * n + i]).collect())
-}
 
 // ── Deterministic RNG (splitmix64 + Box-Muller) ───────────────────────────────
 

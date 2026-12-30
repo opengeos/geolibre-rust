@@ -228,21 +228,24 @@
       function runBinary(bytes, format) {
         const t0 = performance.now();
         const b = vector_to_binary(bytes, format);
-        const t1 = performance.now();
-        const positions = b.point_positions();
-        let payload = positions.byteLength + b.point_feature_ids().byteLength;
-        const schema = JSON.parse(b.schema_json);
-        schema.forEach((field, i) => {
-          if (field.type === "Integer" || field.type === "Float" || field.type === "Boolean") {
-            payload += b.numeric_column(i).byteLength;
-          } else {
-            payload += b.text_column(i).byteLength + b.text_column_offsets(i).byteLength;
-          }
-        });
-        const t2 = performance.now();
-        const featureCount = b.feature_count;
-        b.free();
-        return { produce: t1 - t0, parse: t2 - t1, bytes: payload, features: featureCount, positions };
+        try {
+          const t1 = performance.now();
+          const positions = b.point_positions();
+          let payload = positions.byteLength + b.point_feature_ids().byteLength;
+          const schema = JSON.parse(b.schema_json);
+          schema.forEach((field, i) => {
+            if (field.type === "Integer" || field.type === "Float" || field.type === "Boolean") {
+              payload += b.numeric_column(i).byteLength;
+            } else {
+              payload += b.text_column(i).byteLength + b.text_column_offsets(i).byteLength;
+            }
+          });
+          const t2 = performance.now();
+          const featureCount = b.feature_count;
+          return { produce: t1 - t0, parse: t2 - t1, bytes: payload, features: featureCount, positions };
+        } finally {
+          b.free();
+        }
       }
 
       // Arrow path: one GeoArrow record batch, consumable by apache-arrow and
@@ -269,125 +272,129 @@
       $("run").addEventListener("click", async () => {
         const btn = $("run");
         btn.disabled = true;
-        const runs = Number($("runs").value);
+        try {
+          const runs = Number($("runs").value);
 
-        let bytes, format, label;
-        if ($("source").value === "file") {
-          const f = $("file").files?.[0];
-          if (!f) {
-            $("status").textContent = "Pick a file first.";
-            btn.disabled = false;
-            return;
+          let bytes, format, label;
+          if ($("source").value === "file") {
+            const f = $("file").files?.[0];
+            if (!f) {
+              $("status").textContent = "Pick a file first.";
+              return;
+            }
+            $("status").textContent = `Reading ${f.name}…`;
+            await new Promise((r) => setTimeout(r));
+            bytes = new Uint8Array(await f.arrayBuffer());
+            format = formatFor(f.name);
+            label = `${f.name} (${format})`;
+          } else {
+            const count = Number($("count").value);
+            const attrs = Number($("attrs").value);
+            $("status").textContent = `Generating ${count.toLocaleString()} features × ${attrs} attributes…`;
+            await new Promise((r) => setTimeout(r));
+            bytes = syntheticGeoJson(count, attrs);
+            format = "geojson";
+            label = `${count.toLocaleString()} points × ${attrs} attributes`;
           }
-          $("status").textContent = `Reading ${f.name}…`;
+
+          $("status").textContent = `Benchmarking ${label} — source ${fmtBytes(bytes.byteLength)}…`;
           await new Promise((r) => setTimeout(r));
-          bytes = new Uint8Array(await f.arrayBuffer());
-          format = formatFor(f.name);
-          label = `${f.name} (${format})`;
-        } else {
-          const count = Number($("count").value);
-          const attrs = Number($("attrs").value);
-          $("status").textContent = `Generating ${count.toLocaleString()} features × ${attrs} attributes…`;
-          await new Promise((r) => setTimeout(r));
-          bytes = syntheticGeoJson(count, attrs);
-          format = "geojson";
-          label = `${count.toLocaleString()} points × ${attrs} attributes`;
-        }
 
-        $("status").textContent = `Benchmarking ${label} — source ${fmtBytes(bytes.byteLength)}…`;
-        await new Promise((r) => setTimeout(r));
-
-        // Decoding the source is shared work: every path runs the same Rust
-        // reader first. Time it on its own so the table can separate it from
-        // the part that actually differs — how the layer crosses into JS.
-        const readSamples = [];
-        for (let i = 0; i < runs; i++) {
-          const t0 = performance.now();
-          vector_info(bytes, format);
-          readSamples.push(performance.now() - t0);
-        }
-        const readCost = median(readSamples);
-
-        const paths = [
-          ["GeoJSON string + JSON.parse", runGeoJson],
-          ["Binary (typed arrays)", runBinary],
-          ["Arrow IPC (GeoArrow)", runArrow],
-        ];
-        const results = [];
-        for (const [name, fn] of paths) {
-          const samples = [];
-          let last = null;
+          // Decoding the source is shared work: every path runs the same Rust
+          // reader first. Time it on its own so the table can separate it from
+          // the part that actually differs — how the layer crosses into JS.
+          const readSamples = [];
           for (let i = 0; i < runs; i++) {
-            last = fn(bytes, format);
-            samples.push(last);
+            const t0 = performance.now();
+            vector_info(bytes, format);
+            readSamples.push(performance.now() - t0);
           }
-          results.push({
-            name,
-            produce: median(samples.map((s) => s.produce)),
-            parse: median(samples.map((s) => s.parse)),
-            bytes: last.bytes,
-            features: last.features,
-            positions: last.positions,
-          });
+          const readCost = median(readSamples);
+
+          const paths = [
+            ["GeoJSON string + JSON.parse", runGeoJson],
+            ["Binary (typed arrays)", runBinary],
+            ["Arrow IPC (GeoArrow)", runArrow],
+          ];
+          const results = [];
+          for (const [name, fn] of paths) {
+            const samples = [];
+            let last = null;
+            for (let i = 0; i < runs; i++) {
+              last = fn(bytes, format);
+              samples.push(last);
+            }
+            results.push({
+              name,
+              produce: median(samples.map((s) => s.produce)),
+              parse: median(samples.map((s) => s.parse)),
+              bytes: last.bytes,
+              features: last.features,
+              positions: last.positions,
+            });
+          }
+
+          for (const r of results) r.total = r.produce + r.parse;
+          // The shared read is inside every path's WASM call; what is left is the
+          // encode-and-cross-the-boundary cost that actually differs. On small
+          // inputs the read swamps everything and the subtraction is pure noise,
+          // so say so rather than printing a fabricated 0.
+          const separable = readCost < Math.min(...results.map((r) => r.total));
+          for (const r of results) r.handoff = separable ? r.total - readCost : r.total;
+          const fastest = Math.min(...results.map((r) => r.handoff));
+          const slowest = Math.max(...results.map((r) => r.handoff));
+
+          $("rows").innerHTML = results
+            .map((r) => {
+              const parse =
+                r.name.startsWith("Arrow") && !tableFromIPC ? "<span class='muted'>n/a</span>" : fmtMs(r.parse);
+              const ratio =
+                r.handoff === fastest ? "" : ` <span class="muted">(${(r.handoff / fastest).toFixed(1)}×)</span>`;
+              return `<tr class="${r.handoff === fastest ? "best" : ""}">
+                <td>${r.name}</td>
+                <td>${fmtMs(r.produce)}</td>
+                <td>${parse}</td>
+                <td>${fmtMs(r.total)}</td>
+                <td>${separable ? fmtMs(r.handoff) : "<span class='muted'>—</span>"}${ratio}</td>
+                <td>${fmtBytes(r.bytes)}</td>
+                <td style="width:22%"><span class="bar" style="width:${Math.max(2, (r.handoff / slowest) * 100)}%"></span></td>
+              </tr>`;
+            })
+            .join("");
+          $("read-cost").textContent =
+            `Every path first decodes the source with the same Rust reader — ${fmtMs(readCost)} here, ` +
+            `included in the "WASM → JS" and "Total" columns. ` +
+            (separable
+              ? `"Encoding + handoff" subtracts it, leaving the part that differs between paths.`
+              : `At this size the read dominates the totals, so subtracting it would be noise rather than a ` +
+                `measurement; the ratios below rank totals instead. Try a larger input.`) +
+            ` The GeoJSON row is charitable: it flattens coordinates and one attribute column, and leaves the ` +
+            `rest of the attributes as the objects JSON.parse already built, while the binary and Arrow rows ` +
+            `materialize every column.`;
+          $("runs-label").textContent = `— median of ${runs} run${runs > 1 ? "s" : ""}, ${label}`;
+          $("results").hidden = false;
+
+          // Honest comparison check: the paths must agree on what they produced.
+          const counts = results.map((r) => r.features).filter((c) => c !== null);
+          const agree = counts.every((c) => c === counts[0]);
+          const coord = results
+            .map((r) => r.positions)
+            .filter(Boolean)
+            .map((p) => (p.length ? `${p[0].toFixed(5)}, ${p[1].toFixed(5)}` : "—"));
+          const coordsAgree = coord.every((c) => c === coord[0]);
+          $("verify").textContent =
+            `${counts[0]?.toLocaleString() ?? "?"} features per path (${agree ? "agree" : "DISAGREE"}); ` +
+            `first coordinate ${coord[0] ?? "—"} (${coordsAgree ? "agree" : "DISAGREE"})` +
+            (tableFromIPC ? "" : "; apache-arrow unavailable offline, Arrow parse not timed");
+
+          $("detail-body").textContent = vector_info(bytes, format);
+          $("detail").hidden = false;
+          $("status").textContent = `Source: ${label}, ${fmtBytes(bytes.byteLength)} of ${format}.`;
+        } catch (e) {
+          $("status").textContent = `Benchmark failed: ${e && e.message ? e.message : e}`;
+        } finally {
+          btn.disabled = false;
         }
-
-        for (const r of results) r.total = r.produce + r.parse;
-        // The shared read is inside every path's WASM call; what is left is the
-        // encode-and-cross-the-boundary cost that actually differs. On small
-        // inputs the read swamps everything and the subtraction is pure noise,
-        // so say so rather than printing a fabricated 0.
-        const separable = readCost < Math.min(...results.map((r) => r.total));
-        for (const r of results) r.handoff = separable ? r.total - readCost : r.total;
-        const fastest = Math.min(...results.map((r) => r.handoff));
-        const slowest = Math.max(...results.map((r) => r.handoff));
-
-        $("rows").innerHTML = results
-          .map((r) => {
-            const parse =
-              r.name.startsWith("Arrow") && !tableFromIPC ? "<span class='muted'>n/a</span>" : fmtMs(r.parse);
-            const ratio =
-              r.handoff === fastest ? "" : ` <span class="muted">(${(r.handoff / fastest).toFixed(1)}×)</span>`;
-            return `<tr class="${r.handoff === fastest ? "best" : ""}">
-              <td>${r.name}</td>
-              <td>${fmtMs(r.produce)}</td>
-              <td>${parse}</td>
-              <td>${fmtMs(r.total)}</td>
-              <td>${separable ? fmtMs(r.handoff) : "<span class='muted'>—</span>"}${ratio}</td>
-              <td>${fmtBytes(r.bytes)}</td>
-              <td style="width:22%"><span class="bar" style="width:${Math.max(2, (r.handoff / slowest) * 100)}%"></span></td>
-            </tr>`;
-          })
-          .join("");
-        $("read-cost").textContent =
-          `Every path first decodes the source with the same Rust reader — ${fmtMs(readCost)} here, ` +
-          `included in the "WASM → JS" and "Total" columns. ` +
-          (separable
-            ? `"Encoding + handoff" subtracts it, leaving the part that differs between paths.`
-            : `At this size the read dominates the totals, so subtracting it would be noise rather than a ` +
-              `measurement; the ratios below rank totals instead. Try a larger input.`) +
-          ` The GeoJSON row is charitable: it flattens coordinates and one attribute column, and leaves the ` +
-          `rest of the attributes as the objects JSON.parse already built, while the binary and Arrow rows ` +
-          `materialize every column.`;
-        $("runs-label").textContent = `— median of ${runs} run${runs > 1 ? "s" : ""}, ${label}`;
-        $("results").hidden = false;
-
-        // Honest comparison check: the paths must agree on what they produced.
-        const counts = results.map((r) => r.features).filter((c) => c !== null);
-        const agree = counts.every((c) => c === counts[0]);
-        const coord = results
-          .map((r) => r.positions)
-          .filter(Boolean)
-          .map((p) => (p.length ? `${p[0].toFixed(5)}, ${p[1].toFixed(5)}` : "—"));
-        const coordsAgree = coord.every((c) => c === coord[0]);
-        $("verify").textContent =
-          `${counts[0]?.toLocaleString() ?? "?"} features per path (${agree ? "agree" : "DISAGREE"}); ` +
-          `first coordinate ${coord[0] ?? "—"} (${coordsAgree ? "agree" : "DISAGREE"})` +
-          (tableFromIPC ? "" : "; apache-arrow unavailable offline, Arrow parse not timed");
-
-        $("detail-body").textContent = vector_info(bytes, format);
-        $("detail").hidden = false;
-        $("status").textContent = `Source: ${label}, ${fmtBytes(bytes.byteLength)} of ${format}.`;
-        btn.disabled = false;
       });
     </script>
   </body>

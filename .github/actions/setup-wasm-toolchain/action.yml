@@ -1,0 +1,70 @@
+name: Setup WASM toolchain
+description: Install pinned, SHA-256 verified wasm-pack, binaryen, wasi-sdk, and optional cargo-about on Linux runners.
+
+inputs:
+  install-cargo-about:
+    description: "Also install pinned cargo-about for third-party notice generation."
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install wasm-pack (SHA-256 verified)
+      shell: bash
+      run: |
+        set -euo pipefail
+        ver="0.15.2"
+        sha="2de6f571dc0dcaa5e141930310b2ac63be16d93712f74897c110399a16203adf"
+        name="wasm-pack-v${ver}-x86_64-unknown-linux-musl"
+        tgz="$RUNNER_TEMP/${name}.tar.gz"
+        curl -fsSL -o "$tgz" "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${ver}/${name}.tar.gz"
+        echo "${sha}  ${tgz}" | sha256sum -c -
+        sudo tar -xzf "$tgz" -C /usr/local/bin --strip-components=1 "${name}/wasm-pack"
+        rm -f "$tgz"
+
+    - name: Install binaryen / wasm-opt (SHA-256 verified)
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Pinned release, not apt: Ubuntu 24.04's binaryen 108 points the
+        # `__wbindgen_externrefs` export at the funcref table when optimizing
+        # wasm-bindgen >= 0.2.130 output, so the library fails to initialize.
+        ver="133"
+        sha="2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+        tgz="$RUNNER_TEMP/binaryen-${ver}.tar.gz"
+        curl -fsSL -o "$tgz" "https://github.com/WebAssembly/binaryen/releases/download/version_${ver}/binaryen-version_${ver}-x86_64-linux.tar.gz"
+        echo "${sha}  ${tgz}" | sha256sum -c -
+        sudo tar -xzf "$tgz" -C /opt
+        rm -f "$tgz"
+        echo "/opt/binaryen-version_${ver}/bin" >> "$GITHUB_PATH"
+
+    - name: Install wasi-sdk (SHA-256 verified)
+      shell: bash
+      run: |
+        set -euo pipefail
+        ver="33.0"
+        sha="0ba8b5bfaeb2adf3f29bab5841d76cf5318ab8e1642ea195f88baba1abd47bce"
+        tgz="$RUNNER_TEMP/wasi-sdk-${ver}.tar.gz"
+        curl -fsSL -o "$tgz" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-${ver}-x86_64-linux.tar.gz"
+        echo "${sha}  ${tgz}" | sha256sum -c -
+        sudo tar -xzf "$tgz" -C /opt
+        rm -f "$tgz"
+        sdk="/opt/wasi-sdk-${ver}-x86_64-linux"
+        echo "CC_wasm32_wasip1=${sdk}/bin/clang" >> "$GITHUB_ENV"
+        echo "AR_wasm32_wasip1=${sdk}/bin/llvm-ar" >> "$GITHUB_ENV"
+        echo "CFLAGS_wasm32_wasip1=--sysroot=${sdk}/share/wasi-sysroot" >> "$GITHUB_ENV"
+
+    - name: Install cargo-about (SHA-256 verified)
+      if: inputs.install-cargo-about == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        ver="0.9.3"
+        sha="3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4"
+        name="cargo-about-${ver}-x86_64-unknown-linux-musl"
+        tgz="$RUNNER_TEMP/${name}.tar.gz"
+        curl -fsSL -o "$tgz" "https://github.com/EmbarkStudios/cargo-about/releases/download/${ver}/${name}.tar.gz"
+        echo "${sha}  ${tgz}" | sha256sum -c -
+        sudo tar -xzf "$tgz" -C /usr/local/bin --strip-components=1 "${name}/cargo-about"
+        rm -f "$tgz"

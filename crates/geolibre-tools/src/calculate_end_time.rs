@@ -341,9 +341,20 @@ impl Tool for CalculateEndTimeTool {
 
 /// Formats epoch seconds back as `YYYY-MM-DDTHH:MM:SS`, the inverse of the
 /// parser in `time_common`. With a UTC `offset` in seconds, the time is written
-/// in that zone and followed by it (`Z` or `+HH:MM`).
+/// in that zone and followed by it (`Z` or `+HH:MM`), or in UTC when the shift
+/// would leave the four-digit years the parser reads (`9999-12-31` is a common
+/// open-ended date).
 fn format_iso8601(secs: f64, offset: Option<i64>) -> String {
-    let total = secs.floor() as i64 + offset.unwrap_or(0);
+    let utc = secs.floor() as i64;
+    let offset = offset.map(|o| {
+        let (year, _, _) = civil_from_days((utc + o).div_euclid(86_400));
+        if (0..=9999).contains(&year) {
+            o
+        } else {
+            0
+        }
+    });
+    let total = utc + offset.unwrap_or(0);
     let days = total.div_euclid(86_400);
     let rem = total.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
@@ -584,6 +595,15 @@ mod tests {
                 FieldValue::Null,
             ]
         );
+    }
+
+    #[test]
+    fn an_offset_never_pushes_the_year_past_four_digits() {
+        let secs = crate::time_common::parse_iso8601_seconds("9999-12-31T23:30:00Z").unwrap();
+        assert_eq!(format_iso8601(secs, Some(3600)), "9999-12-31T23:30:00Z");
+        assert_eq!(format_iso8601(secs, Some(-3600)), "9999-12-31T22:30:00-01:00");
+        let secs = crate::time_common::parse_iso8601_seconds("0000-01-01T00:30:00Z").unwrap();
+        assert_eq!(format_iso8601(secs, Some(-3600)), "0000-01-01T00:30:00Z");
     }
 
     #[test]

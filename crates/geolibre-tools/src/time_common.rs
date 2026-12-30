@@ -27,8 +27,8 @@ pub(crate) fn parse_iso8601_seconds(s: &str) -> Option<f64> {
 /// dropped. Returns UTC seconds since the epoch, and the UTC offset in seconds
 /// when the string states one.
 ///
-/// A zone that cannot be read makes the whole timestamp invalid: dropping it
-/// would silently shift the time.
+/// A zone or time that cannot be read makes the whole timestamp invalid:
+/// dropping it would silently shift the time.
 pub(crate) fn parse_iso8601_zoned(s: &str) -> Option<(f64, Option<i64>)> {
     let s = s.trim();
     let bytes = s.as_bytes();
@@ -42,7 +42,7 @@ pub(crate) fn parse_iso8601_zoned(s: &str) -> Option<(f64, Option<i64>)> {
         return None;
     }
     let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    let mut offset = None;
+    let offset;
     if has_time_of_day(bytes) {
         hh = two_digits(s, 11)?;
         mm = two_digits(s, 14)?;
@@ -57,6 +57,8 @@ pub(crate) fn parse_iso8601_zoned(s: &str) -> Option<(f64, Option<i64>)> {
             return None;
         }
         offset = parse_zone(zone)?;
+    } else {
+        offset = parse_zone(s.get(10..)?)?;
     }
     let days = days_from_civil(year, month, day);
     let secs = days * 86400 + hh * 3600 + mm * 60 + ss - offset.unwrap_or(0);
@@ -117,10 +119,9 @@ fn has_time_of_day(bytes: &[u8]) -> bool {
 }
 
 /// True for a time written as `HH:MM`, which ISO-8601 allows: the string ends
-/// after the minutes, or goes straight on to a zone.
+/// after the minutes, or goes on to a zone rather than to `:SS`.
 fn seconds_omitted(bytes: &[u8]) -> bool {
-    bytes.get(13) == Some(&b':')
-        && matches!(bytes.get(16), None | Some(b'Z' | b'z' | b'+' | b'-' | b' '))
+    bytes.get(13) == Some(&b':') && bytes.get(16) != Some(&b':')
 }
 
 /// Days from 1970-01-01 to the given civil date (Howard Hinnant's algorithm).
@@ -146,6 +147,9 @@ mod tests {
             "2024-05-01 14:30",
             "2024-05-01T14:30Z",
             "2024-05-01t14:30z",
+            "2024-05-01T14:30UTC",
+            "2024-05-01T14:30GMT",
+            "2024-05-01T14:30 UTC",
             "2024-05-01T16:30+02:00",
             "2024-05-01T09:30-05:00",
             "2024-05-01T14:30:00",
@@ -163,6 +167,8 @@ mod tests {
             ("2024-05-01", Some(1_714_521_600.0)),
             ("2024-05-01T14:30:15.250Z", Some(1_714_573_815.0)),
             ("2024-05-01T24:00:00", Some(1_714_608_000.0)),
+            ("2024-05-01Z", Some(1_714_521_600.0)),
+            ("2024-05-01+02:00", Some(1_714_514_400.0)),
             ("2024-05-01 02:30 PM", None),
             ("2024-05-01T1x:30:00", None),
             ("not-a-date", None),
@@ -209,6 +215,13 @@ mod tests {
     fn unreadable_zones_and_out_of_range_values_are_invalid() {
         for s in [
             "2024-05-01T14:30:15 EST",
+            "2024-05-01T14:30EST",
+            "2024-05-01 EST",
+            "2024-05-01garbage",
+            "2024-05-01T14",
+            "2024-05-01T14:3",
+            "2024-05-01T143000",
+            "2024-05-01T14:30.5",
             "2024-05-01T02:30:15 PM",
             "2024-05-01T14:30:15+2",
             "2024-05-01T14:30:15+02:0",

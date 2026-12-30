@@ -32,7 +32,7 @@ use wbcore::{
     ToolRunResult,
 };
 use wbraster::{DataType, Raster, RasterConfig};
-use wbvector::{FieldValue, Geometry};
+use wbvector::Geometry;
 
 use crate::common::{parse_optional_output, write_or_store_output};
 use crate::time_common::parse_time_value;
@@ -479,7 +479,7 @@ mod tests {
     use super::*;
     use crate::time_common::days_from_civil;
     use wbcore::{AllowAllCapabilities, ProgressSink};
-    use wbvector::{memory_store, Coord, FieldDef, FieldType, GeometryType, Layer};
+    use wbvector::{memory_store, Coord, FieldDef, FieldType, FieldValue, GeometryType, Layer};
 
     struct NullProgress;
     impl ProgressSink for NullProgress {}

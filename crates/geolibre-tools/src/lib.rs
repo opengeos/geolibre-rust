@@ -298,6 +298,7 @@ mod band_collection_statistics;
 mod calculate_polygon_main_angle;
 mod add_z_information;
 mod args_common;
+mod time_common;
 mod apply_radiometric_calibration;
 mod cell_position_statistics;
 mod cell_statistics;

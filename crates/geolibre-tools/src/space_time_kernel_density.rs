@@ -47,6 +47,7 @@ use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
 use wbvector::{FieldValue, Geometry};
 
 use crate::common::{parse_optional_output, write_or_store_output};
+use crate::time_common::parse_iso8601_seconds;
 use crate::vector_common::{load_input_layer, parse_optional_str};
 
 /// Metres per degree of latitude (and of longitude at the equator), spherical
@@ -517,7 +518,7 @@ fn point_xy(geom: &Geometry) -> Option<(f64, f64)> {
     }
 }
 
-// ── Time / value parsing (shared shape with emerging_hot_spot_analysis) ─────────
+// ── Time / value parsing ─────────────────────────────────────────────────────
 
 /// Parses a field value as a time coordinate, returning `(seconds, is_iso)`.
 /// A numeric field is used directly; a string is parsed as ISO-8601 (seconds
@@ -531,45 +532,8 @@ fn parse_time_value(fv: &FieldValue) -> Option<(f64, bool)> {
         .map(|s| (s, true))
 }
 
-/// Minimal ISO-8601 parser: `YYYY-MM-DD` with optional `THH:MM:SS` and a trailing
-/// `Z`/offset (offset ignored). Returns seconds since the Unix epoch.
-fn parse_iso8601_seconds(s: &str) -> Option<f64> {
-    let s = s.trim();
-    let bytes = s.as_bytes();
-    if bytes.len() < 10 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    if bytes[4] != b'-' {
-        return None;
-    }
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    if bytes[7] != b'-' {
-        return None;
-    }
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    if bytes.len() >= 19 && (bytes[10] == b'T' || bytes[10] == b' ') {
-        hh = s.get(11..13)?.parse().ok()?;
-        mm = s.get(14..16)?.parse().ok()?;
-        ss = s.get(17..19)?.parse().ok()?;
-    }
-    let days = days_from_civil(year, month, day);
-    Some((days * 86400 + hh * 3600 + mm * 60 + ss) as f64)
-}
-
-/// Days from 1970-01-01 to the given civil date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// Civil date `(year, month, day)` from days since 1970-01-01 (inverse of the
-/// above).
+/// Civil date `(year, month, day)` from days since 1970-01-01 (inverse of
+/// `time_common::days_from_civil`).
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;

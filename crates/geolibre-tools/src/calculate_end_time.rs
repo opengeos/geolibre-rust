@@ -43,7 +43,7 @@ use wbcore::{
 use wbvector::{FieldDef, FieldType, FieldValue, Layer};
 
 use crate::args_common::{choice_or, opt_f64};
-use crate::find_dwell_locations::parse_time_value;
+use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 const LAST_RECORD: [&str; 3] = ["null", "same_as_start", "duration"];
@@ -330,7 +330,7 @@ impl Tool for CalculateEndTimeTool {
 }
 
 /// Formats epoch seconds back as `YYYY-MM-DDTHH:MM:SS`, the inverse of the
-/// parser in `find_dwell_locations`.
+/// parser in `time_common`.
 fn format_iso8601(secs: f64) -> String {
     let total = secs.floor() as i64;
     let days = total.div_euclid(86_400);
@@ -344,7 +344,7 @@ fn format_iso8601(secs: f64) -> String {
     )
 }
 
-/// Inverse of `find_dwell_locations::days_from_civil` (Howard Hinnant's
+/// Inverse of `time_common::days_from_civil` (Howard Hinnant's
 /// civil-calendar algorithm).
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
@@ -551,7 +551,7 @@ mod tests {
             "1970-01-01T00:00:00",
             "2038-12-31T12:00:00",
         ] {
-            let secs = crate::find_dwell_locations::parse_iso8601_seconds(s).unwrap();
+            let secs = crate::time_common::parse_iso8601_seconds(s).unwrap();
             assert_eq!(format_iso8601(secs), s, "round trip failed for {s}");
         }
     }

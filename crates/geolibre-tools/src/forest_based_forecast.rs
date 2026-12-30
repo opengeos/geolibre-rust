@@ -31,6 +31,7 @@ use wbcore::{
 };
 use wbvector::{FieldDef, FieldType, FieldValue, Layer};
 
+use crate::time_common::{has_time_of_day, seconds_omitted};
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 /// Deterministic splitmix64: no platform RNG, identical results everywhere.
@@ -514,11 +515,15 @@ fn parse_iso8601_seconds(s: &str) -> Option<f64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let (hh, mm, ss) = if s.len() >= 19 {
+    let (hh, mm, ss) = if s.len() >= 19 || has_time_of_day(s.as_bytes()) {
         (
             s.get(11..13)?.parse::<i64>().ok()?,
             s.get(14..16)?.parse::<i64>().ok()?,
-            s.get(17..19)?.parse::<i64>().ok()?,
+            if seconds_omitted(s.as_bytes()) {
+                0
+            } else {
+                s.get(17..19)?.parse::<i64>().ok()?
+            },
         )
     } else {
         (0, 0, 0)
@@ -616,6 +621,16 @@ mod tests {
             .filter(|f| matches!(&f.attributes[li], FieldValue::Text(s) if s == loc))
             .map(|f| f.attributes[fi].as_f64().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn timestamps_without_seconds_keep_their_time_of_day() {
+        let full = parse_iso8601_seconds("2024-05-01T14:30:00");
+        assert!(full.is_some());
+        assert_eq!(parse_iso8601_seconds("2024-05-01T14:30"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01 14:30Z"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01T14:30-05:00"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01T24:30"), None);
     }
 
     /// A repeating square wave is exactly the non-linear pattern a parametric

@@ -27,6 +27,7 @@ use wbcore::{
 };
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
+use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 pub struct CalculateMotionStatisticsTool;
@@ -307,43 +308,6 @@ fn haversine(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> f64 {
     2.0 * R * a.sqrt().asin()
 }
 
-fn parse_time_value(fv: &FieldValue) -> Option<f64> {
-    if let Some(n) = fv.as_f64() {
-        return Some(n);
-    }
-    fv.as_str().and_then(parse_iso8601_seconds)
-}
-
-fn parse_iso8601_seconds(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    let b = s.as_bytes();
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    if b[4] != b'-' {
-        return None;
-    }
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    if s.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
-        hh = s.get(11..13)?.parse().ok()?;
-        mm = s.get(14..16)?.parse().ok()?;
-        ss = s.get(17..19)?.parse().ok()?;
-    }
-    Some((days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss) as f64)
-}
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
 fn point_xy(geom: &Geometry) -> Option<(f64, f64)> {
     match geom {
         Geometry::Point(c) => Some((c.x, c.y)),
@@ -501,6 +465,37 @@ mod tests {
         ];
         let l = run(json!({ "input": track_layer(&rows), "track_field": "id", "time_field": "t" }));
         assert!((get(&l, 2, "accel") - 2.0).abs() < 1e-6);
+    }
+
+    /// Timestamps without seconds (`HH:MM`) keep their time of day.
+    #[test]
+    fn computes_speed_from_timestamps_without_seconds() {
+        let mut l = Layer::new("pts")
+            .with_geom_type(GeometryType::Point)
+            .with_crs_epsg(3857);
+        l.add_field(FieldDef::new("id", FieldType::Text));
+        l.add_field(FieldDef::new("t", FieldType::Text));
+        // Listed out of order, so the sort by time matters too.
+        for (t, x) in [
+            ("2024-05-01T09:03", 900.0),
+            ("2024-05-01T08:58", 0.0),
+            ("2024-05-01T09:00", 600.0),
+        ] {
+            l.add_feature(
+                Some(Geometry::point(x, 0.0)),
+                &[("id", "a".into()), ("t", t.into())],
+            )
+            .unwrap();
+        }
+        let id = memory_store::put_vector(l);
+        let l = run(json!({
+            "input": memory_store::make_vector_memory_path(&id),
+            "track_field": "id", "time_field": "t"
+        }));
+        assert_eq!(get(&l, 1, "dt"), 120.0);
+        assert!((get(&l, 1, "speed") - 5.0).abs() < 1e-9);
+        assert_eq!(get(&l, 2, "elapsed"), 300.0);
+        assert!((get(&l, 2, "cum_dist") - 900.0).abs() < 1e-9);
     }
 
     /// Bearing due east in a projected CRS is 90 degrees.

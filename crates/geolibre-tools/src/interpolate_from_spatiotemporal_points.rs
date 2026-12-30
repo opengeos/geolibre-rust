@@ -35,6 +35,7 @@ use wbraster::{DataType, Raster, RasterConfig};
 use wbvector::{FieldValue, Geometry};
 
 use crate::common::{parse_optional_output, write_or_store_output};
+use crate::time_common::{has_time_of_day, seconds_omitted};
 use crate::vector_common::load_input_layer;
 
 const OUT_NODATA: f64 = -9999.0;
@@ -446,24 +447,30 @@ fn parse_iso8601_seconds(s: &str) -> Option<f64> {
         return None;
     }
     let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    if s.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
+    // What follows the time of day: nothing, `Z` or an offset.
+    let mut zone = s.get(19..).unwrap_or("");
+    if has_time_of_day(b) {
         hh = s.get(11..13)?.parse().ok()?;
         mm = s.get(14..16)?.parse().ok()?;
-        ss = s.get(17..19)?.parse().ok()?;
+        if seconds_omitted(b) {
+            zone = s.get(16..)?;
+        } else {
+            ss = s.get(17..19)?.parse().ok()?;
+        }
     }
     if hh > 23 || mm > 59 || ss > 59 {
         return None;
     }
     let mut seconds = days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss;
-    if s.len() > 19 && !matches!(s.as_bytes()[19], b'Z' | b'z') {
-        let sign = match s.as_bytes()[19] {
+    if !zone.is_empty() && !zone.starts_with(['Z', 'z']) {
+        let sign = match zone.as_bytes()[0] {
             b'+' => 1,
             b'-' => -1,
             _ => return None,
         };
-        let oh: i64 = s.get(20..22)?.parse().ok()?;
-        let om: i64 = s.get(23..25)?.parse().ok()?;
-        if s.as_bytes().get(22) != Some(&b':') || oh > 23 || om > 59 || s.len() != 25 {
+        let oh: i64 = zone.get(1..3)?.parse().ok()?;
+        let om: i64 = zone.get(4..6)?.parse().ok()?;
+        if zone.as_bytes().get(3) != Some(&b':') || oh > 23 || om > 59 || zone.len() != 6 {
             return None;
         }
         seconds -= sign * (oh * 3600 + om * 60);
@@ -706,6 +713,19 @@ mod tests {
         assert_eq!(combine(&vals, Method::Nearest, 2.0), 10.0);
         assert_eq!(combine(&vals, Method::Mean, 2.0), 30.0);
         assert_eq!(combine(&vals, Method::Median, 2.0), 20.0);
+    }
+
+    #[test]
+    fn timestamps_without_seconds_keep_their_time_of_day() {
+        let full = parse_iso8601_seconds("2024-05-01T14:30:00");
+        assert!(full.is_some());
+        assert_eq!(parse_iso8601_seconds("2024-05-01T14:30"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01 14:30Z"), full);
+        // This parser applies the offset.
+        assert_eq!(parse_iso8601_seconds("2024-05-01T16:30+02:00"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01T09:30-05:00"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01T16:30:00+02:00"), full);
+        assert_eq!(parse_iso8601_seconds("2024-05-01T14:30+0200"), None);
     }
 
     /// ISO-8601 timestamps are accepted alongside numeric seconds.

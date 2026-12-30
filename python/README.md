@@ -20,9 +20,9 @@ pip install geolibre-wasm
 ```
 
 On first use the runtime (`geolibre-cli.wasm`, ~20 MB) is downloaded from the
-matching GitHub release and cached under `~/.cache/geolibre/`. To use a local
-copy instead, set `GEOLIBRE_WASM=/path/to/geolibre-cli.wasm` or pass
-`wasm_path=` to any call.
+matching GitHub release, verified against the release's `SHA256SUMS.txt`, and
+cached under `~/.cache/geolibre/`. To use a local copy instead, set
+`GEOLIBRE_WASM=/path/to/geolibre-cli.wasm` or pass `wasm_path=` to any call.
 
 ## Usage
 
@@ -94,14 +94,50 @@ for path, data in res.files.items():
     ...
 ```
 
+### Network-backed tools (`download_osm_vector` and `pmtiles_extract --url`)
+
+Two tools perform host-side HTTP requests directly from Python so they work
+without downloading full archives or manually pre-fetching Overpass responses:
+
+```python
+# Fetch OpenStreetMap features via Overpass (with automatic AOI chunking and retries)
+res = gl.run_tool(
+    "download_osm_vector",
+    args=[
+        "--west=-77.05",
+        "--south=38.88",
+        "--east=-77.02",
+        "--north=38.90",
+        "--filter_preset=buildings",
+        "--output=/work/buildings.geojson",
+    ],
+)
+assert res.exit_code == 0, res.stdout
+open("buildings.geojson", "wb").write(res.files["buildings.geojson"])
+
+# Extract a bbox/zoom subset from a remote PMTiles v3 archive via HTTP Range reads
+res = gl.run_tool(
+    "pmtiles_extract",
+    args=[
+        "--url=https://build.protomaps.com/20250101.pmtiles",
+        "--bbox=-77.05,38.88,-77.02,38.90",
+        "--min_zoom=0",
+        "--max_zoom=14",
+        "--output=/work/dc.pmtiles",
+    ],
+)
+assert res.exit_code == 0, res.stdout
+open("dc.pmtiles", "wb").write(res.files["dc.pmtiles"])
+```
+
 ## API
 
 - `list_tools(wasm_path=None) -> list[str]`
 - `list_manifests(wasm_path=None) -> list[dict]`
 - `run_tool(tool, args=None, input=None, wasm_path=None) -> ToolResult`
 - `ToolResult(exit_code: int, stdout: list[str], files: dict[str, bytes])`
-- `runtime_path(wasm_path=None) -> str` — resolve the runtime (explicit > `GEOLIBRE_WASM` > cached download)
-- `download_runtime(dest=None) -> str` — fetch the runtime ahead of time
+- `runtime_path(wasm_path=None) -> str`: resolve the runtime (explicit > `GEOLIBRE_WASM` > cached download)
+- `download_runtime(dest=None) -> str`: fetch and SHA-256 verify the runtime ahead of time
 
 ## License
 

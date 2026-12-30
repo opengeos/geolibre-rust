@@ -61,10 +61,11 @@ const mockWasiSource = `
 
 const mockWasmSource = `
   const getMock = () => globalThis.__geolibreToolsMock;
-  export default function initGeoLibre() {
+  export default function initGeoLibre(source) {
     const mock = getMock();
     mock.initGeoLibreCalls += 1;
-    if (mock.onInitGeoLibre) return mock.onInitGeoLibre();
+    mock.initGeoLibreArgs.push(source);
+    if (mock.onInitGeoLibre) return mock.onInitGeoLibre(source);
     return Promise.resolve();
   }
   export class CogBuilder {
@@ -136,7 +137,10 @@ const mockWasmSource = `
     }
     bbox_to_dataset_crs(_crs, bbox) { return Float64Array.from(bbox); }
     geo_transform() { return Float64Array.from([0, 1, 0, 4, 0, -1]); }
-    tiles_for_window() { return JSON.stringify([{ col: 0, row: 0, offset: 0, length: 16 }]); }
+    tiles_for_window() {
+      const custom = getMock().cogStreamTiles;
+      return JSON.stringify(custom ?? [{ col: 0, row: 0, offset: 0, length: 16 }]);
+    }
     decode_tile_f64() {
       if (getMock().cogStreamDecodeError) throw getMock().cogStreamDecodeError;
       const bands = getMock().cogStreamBands;
@@ -228,6 +232,7 @@ const origOffscreenCanvas = globalThis.OffscreenCanvas;
 function resetMocks() {
   globalThis.__geolibreToolsMock = {
     initGeoLibreCalls: 0,
+    initGeoLibreArgs: [],
     onInitGeoLibre: null,
     onWasiStart: null,
     cogBuilders: [],
@@ -239,6 +244,7 @@ function resetMocks() {
     cogStreamError: null,
     cogStreamDecodeError: null,
     cogStreamBands: 1,
+    cogStreamTiles: null,
   };
   globalThis.fetch = origFetch;
   WebAssembly.compile = origWasmCompile;
@@ -750,4 +756,135 @@ test("listTools and listManifests throw on non-zero WASI exitCode", async () => 
       return true;
     },
   );
+});
+
+// 9. JS-injected manifests carry taxonomy, io_role, data_kind, and schema.kind
+test("JS-injected manifests include taxonomy, io_role, data_kind, and schema.kind", async () => {
+  const { initTools, listManifests } = await loadFreshTools();
+  installFakeWasmRuntime();
+  await initTools(new Uint8Array([0, 97, 115, 109]));
+
+  globalThis.__geolibreToolsMock.onWasiStart = ({ stdout }) => {
+    stdout.writeLine(JSON.stringify([
+      {
+        id: "pmtiles_extract",
+        display_name: "PMTiles Extract",
+        summary: "Extract PMTiles",
+        params: [
+          { name: "input", required: true, io_role: "input", data_kind: "vector", schema: { kind: "input" } },
+          { name: "output", required: true, io_role: "output", data_kind: "vector", schema: { kind: "output" } },
+        ],
+      },
+    ]));
+    return 0;
+  };
+
+  const manifests = await listManifests();
+  for (const id of ["extract_cog_subset", "extract_wms_subset", "extract_xyz_tile_subset"]) {
+    const m = manifests.find((item) => item.id === id);
+    assert.ok(m, `missing manifest for ${id}`);
+    assert.deepEqual(m.taxonomy, { category: "Raster", subcategory: "General" });
+    const outParam = m.params.find((p) => p.name === "output");
+    assert.equal(outParam?.io_role, "output");
+    assert.equal(outParam?.data_kind, "raster");
+    assert.equal(outParam?.schema?.kind, "output");
+    for (const p of m.params) {
+      assert.ok(p.data_kind, `${id}.${p.name} should declare data_kind`);
+      assert.ok(p.schema?.kind, `${id}.${p.name} should declare schema.kind`);
+      assert.equal(p.schema.type, undefined, `${id}.${p.name} must not use schema.type`);
+    }
+  }
+
+  const cogInput = manifests.find((m) => m.id === "extract_cog_subset").params.find((p) => p.name === "input");
+  assert.equal(cogInput.io_role, "input");
+  assert.equal(cogInput.data_kind, "raster");
+
+  const pmtiles = manifests.find((m) => m.id === "pmtiles_extract");
+  const urlParam = pmtiles.params.find((p) => p.name === "url");
+  assert.equal(urlParam.data_kind, "string");
+  assert.equal(urlParam.schema.kind, "string");
+  assert.equal(urlParam.schema.type, undefined);
+});
+
+// 10. download_osm_vector validates overpass_profile explicitly
+test("download_osm_vector rejects unknown and prototype-inherited overpass_profile", async () => {
+  const { runTool } = await loadFreshTools();
+  for (const bad of ["typo", "toString", "constructor", "__proto__"]) {
+    const res = await runTool("download_osm_vector", {
+      args: [
+        "--west=-1", "--south=-1", "--east=1", "--north=1",
+        "--output=/work/out.geojson",
+        `--overpass_profile=${bad}`,
+      ],
+    });
+    assert.equal(res.exitCode, 1, `expected failure for profile ${bad}`);
+    assert.match(res.stdout.join("\n"), /unsupported overpass_profile/i);
+  }
+});
+
+// 11. initLibrary forwards wasm bytes to initGeoLibre for Node.js usage
+test("initLibrary forwards source argument to initGeoLibre and caches the result", async () => {
+  const { initLibrary } = await loadFreshTools();
+  const fakeBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  await initLibrary(fakeBytes);
+  await initLibrary(new Uint8Array([9, 9, 9]));
+  assert.equal(globalThis.__geolibreToolsMock.initGeoLibreCalls, 1);
+  assert.equal(globalThis.__geolibreToolsMock.initGeoLibreArgs[0], fakeBytes);
+});
+
+// 12. extractXyzTileSubset and extractCogSubset fetch tiles with bounded concurrency
+test("extractXyzTileSubset and extractCogSubset fetch tiles concurrently within concurrency cap", async () => {
+  const { extractXyzTileSubset, extractCogSubset } = await loadFreshTools();
+  installFakeTileDecoder(256, 256);
+
+  let inFlight = 0;
+  let peak = 0;
+  globalThis.fetch = async () => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    inFlight -= 1;
+    return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+  };
+
+  // Zoom 3 over [-170, -70, 170, 70] covers > 10 tiles.
+  await extractXyzTileSubset("https://tiles.example/{z}/{x}/{y}.png", {
+    zoom: 3,
+    bbox: [-170, -70, 170, 70],
+    bboxCrs: 4326,
+    width: 16,
+    height: 16,
+    concurrency: 4,
+  });
+  assert.ok(peak > 1, `expected concurrent XYZ tile fetches, saw peak=${peak}`);
+  assert.ok(peak <= 4, `expected XYZ concurrency <= 4, saw peak=${peak}`);
+
+  // COG concurrent range fetches
+  inFlight = 0;
+  peak = 0;
+  globalThis.__geolibreToolsMock.cogStreamTiles = Array.from({ length: 8 }, (_, i) => ({
+    col: 0,
+    row: 0,
+    offset: 100 + i * 16,
+    length: 16,
+  }));
+  globalThis.fetch = async (_url, opts) => {
+    const range = opts?.headers?.get?.("Range") ?? "";
+    if (range.startsWith("bytes=0-")) {
+      return new Response(new Uint8Array(64), { status: 206 });
+    }
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    inFlight -= 1;
+    return new Response(new Uint8Array(16), { status: 206 });
+  };
+
+  await extractCogSubset("https://cog.example/test.tif", {
+    bbox: [0, 0, 2, 2],
+    bboxCrs: 4326,
+    concurrency: 3,
+  });
+  assert.ok(peak > 1, `expected concurrent COG range fetches, saw peak=${peak}`);
+  assert.ok(peak <= 3, `expected COG concurrency <= 3, saw peak=${peak}`);
 });

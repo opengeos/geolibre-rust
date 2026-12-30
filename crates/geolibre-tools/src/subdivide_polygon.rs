@@ -136,7 +136,7 @@ impl Tool for SubdividePolygonTool {
             let Some(geom) = feature.geometry.as_ref() else {
                 continue;
             };
-            let Some(mp) = to_multipolygon(geom) else {
+            let Some(mp) = crate::vector_common::to_multipolygon(geom) else {
                 // Non-polygon: pass through with null part.
                 emit(&mut out, feature, geom.clone(), -1, f64::NAN)?;
                 passthrough += 1;
@@ -321,35 +321,6 @@ fn rotate_mp(mp: &MultiPolygon, c: f64, s: f64) -> MultiPolygon {
 
 // ── geo <-> wbvector conversion ──────────────────────────────────────────────
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &wbvector::Ring, interiors: &[wbvector::Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &wbvector::Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> Geometry {
     Geometry::MultiPolygon(mp.0.iter().map(polygon_to_rings).collect())
 }
@@ -397,7 +368,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             }
         },
     };
-    let num_parts = match parse_optional_f64(args, "num_parts")? {
+    let num_parts = match crate::args_common::opt_f64(args, "num_parts")? {
         None => 2,
         Some(v) if v.fract() == 0.0 && v >= 2.0 && v <= MAX_PARTS as f64 => v as usize,
         Some(_) => {
@@ -406,7 +377,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let target_area = parse_optional_f64(args, "target_area")?;
+    let target_area = crate::args_common::opt_f64(args, "target_area")?;
     if let Some(t) = target_area {
         if !(t > 0.0 && t.is_finite()) {
             return Err(ToolError::Validation(
@@ -419,7 +390,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             "method=equal_areas requires 'target_area'".to_string(),
         ));
     }
-    let angle = parse_optional_f64(args, "angle")?.unwrap_or(0.0);
+    let angle = crate::args_common::opt_f64(args, "angle")?.unwrap_or(0.0);
     if !angle.is_finite() {
         return Err(ToolError::Validation(
             "'angle' must be a finite number".to_string(),
@@ -431,22 +402,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         target_area,
         angle,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

@@ -116,133 +116,164 @@ impl Tool for RasterToTilesTool {
                 ToolError::Validation("missing required parameter 'output_dir'".to_string())
             })?
             .trim_end_matches('/');
-        let band_1based = args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1);
-        let colormap = match args.get("colormap").and_then(Value::as_str) {
-            Some(c) => Colormap::parse(c)?,
-            None => Colormap::Viridis,
-        };
-        let method = match args.get("method").and_then(Value::as_str) {
-            Some(m) => parse_resample(m)?,
-            None => ResampleMethod::Bilinear,
-        };
-
-        let raster = load_input_raster(input)?;
-        let band_idx = band_1based - 1;
-        if band_idx >= raster.bands as u64 {
-            return Err(ToolError::Validation(format!(
-                "band {band_1based} out of range (raster has {} band(s))",
-                raster.bands
-            )));
-        }
-        let band = isize::try_from(band_idx).map_err(|_| {
-            ToolError::Validation(format!(
-                "band {band_1based} out of range (raster has {} band(s))",
-                raster.bands
-            ))
-        })?;
-
-        // Work in Web Mercator: reproject unless the source is already 3857.
-        ctx.progress.info("reprojecting to EPSG:3857");
-        let merc: Raster = if raster.crs.epsg == Some(WEB_MERCATOR_EPSG) {
-            raster
-        } else {
-            if raster.crs.epsg.is_none()
-                && raster.crs.wkt.is_none()
-                && raster.crs.proj4.is_none()
-            {
-                return Err(ToolError::Validation(
-                    "input raster has no source CRS (EPSG/WKT/PROJ); cannot tile".to_string(),
-                ));
-            }
-            raster
-                .reproject_to_epsg(WEB_MERCATOR_EPSG, method)
-                .map_err(|e| ToolError::Execution(format!("reprojection to 3857 failed: {e}")))?
-        };
-
-        let stats = merc
-            .statistics_band(band)
-            .map_err(|e| ToolError::Execution(format!("failed computing band statistics: {e}")))?;
-        let min = args.get("min").and_then(Value::as_f64).unwrap_or(stats.min);
-        let max = args.get("max").and_then(Value::as_f64).unwrap_or(stats.max);
-        if !min.is_finite() || !max.is_finite() {
-            return Err(ToolError::Execution(
-                "raster band has no finite values to render".to_string(),
-            ));
-        }
-
-        // Resolve the zoom range. Default to a single native zoom that matches
-        // the reprojected pixel size.
-        let native = native_zoom(merc.cell_size_x.abs());
-        let min_zoom_u64 = args
-            .get("min_zoom")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::from(native));
-        if min_zoom_u64 > 24 {
-            return Err(ToolError::Validation(
-                "min_zoom must be <= 24".to_string(),
-            ));
-        }
-        let max_zoom_u64 = args
-            .get("max_zoom")
-            .and_then(Value::as_u64)
-            .unwrap_or(min_zoom_u64);
-        if max_zoom_u64 > 24 {
-            return Err(ToolError::Validation(
-                "max_zoom must be <= 24".to_string(),
-            ));
-        }
-        let min_zoom = min_zoom_u64 as u32;
-        let max_zoom = (max_zoom_u64 as u32).max(min_zoom);
-
-        let ex = merc.extent();
-        let mut written = 0usize;
-        let mut total = 0u64;
         let mut zoom_summaries = Vec::new();
-
-        for z in min_zoom..=max_zoom {
-            let n = 1u64 << z; // tiles per side
-            let span = (2.0 * ORIGIN) / n as f64; // tile width in meters
-            let (tx_min, tx_max) = tile_range(ex.x_min, ex.x_max, -ORIGIN, span, n);
-            // Y tile index increases southward (row 0 at the top / north).
-            let (ty_min, ty_max) = tile_range(ORIGIN - ex.y_max, ORIGIN - ex.y_min, 0.0, span, n);
-
-            let count_this_zoom = (tx_max.saturating_sub(tx_min).saturating_add(1))
-                .saturating_mul(ty_max.saturating_sub(ty_min).saturating_add(1));
-            total = total.saturating_add(count_this_zoom);
-            if total > MAX_TILES as u64 {
-                return Err(ToolError::Validation(format!(
-                    "tile pyramid would exceed {MAX_TILES} tiles; narrow the zoom range (min_zoom/max_zoom)"
-                )));
-            }
-
-            let mut z_written = 0usize;
-            for tx in tx_min..=tx_max {
-                for ty in ty_min..=ty_max {
-                    let x0 = -ORIGIN + tx as f64 * span;
-                    let y_top = ORIGIN - ty as f64 * span;
-                    if let Some(png) =
-                        render_tile(&merc, band, x0, y_top, span, method, colormap, min, max)?
-                    {
-                        let path = format!("{output_dir}/{z}/{tx}/{ty}.png");
-                        write_bytes(&path, &png)?;
-                        z_written += 1;
-                    }
-                }
-            }
-            written += z_written;
-            zoom_summaries.push(json!({ "zoom": z, "tiles_written": z_written }));
-            ctx.progress
-                .progress((z - min_zoom + 1) as f64 / (max_zoom - min_zoom + 1) as f64);
+        let pyramid = render_tile_pyramid(args, ctx, input, |z, tx, ty, png| {
+            let path = format!("{output_dir}/{z}/{tx}/{ty}.png");
+            write_bytes(&path, &png)
+        })?;
+        for &(z, count) in &pyramid.zoom_counts {
+            zoom_summaries.push(json!({ "zoom": z, "tiles_written": count }));
         }
 
         let mut outputs = std::collections::BTreeMap::new();
         outputs.insert("output_dir".to_string(), json!(output_dir));
-        outputs.insert("min_zoom".to_string(), json!(min_zoom));
-        outputs.insert("max_zoom".to_string(), json!(max_zoom));
-        outputs.insert("tiles_written".to_string(), json!(written));
+        outputs.insert("min_zoom".to_string(), json!(pyramid.min_zoom));
+        outputs.insert("max_zoom".to_string(), json!(pyramid.max_zoom));
+        outputs.insert("tiles_written".to_string(), json!(pyramid.tiles_written));
         outputs.insert("zooms".to_string(), json!(zoom_summaries));
         Ok(ToolRunResult { outputs })
     }
+}
+
+/// Summary returned by [`render_tile_pyramid`].
+pub(crate) struct PyramidResult {
+    pub(crate) min_zoom: u32,
+    pub(crate) max_zoom: u32,
+    pub(crate) tiles_written: usize,
+    pub(crate) zoom_counts: Vec<(u32, usize)>,
+    pub(crate) merc_extent: wbraster::Extent,
+}
+
+/// Shared tile-pyramid preparation and rendering loop used by both
+/// `raster_to_tiles` (directory of PNGs) and `write_pmtiles` (PMTiles archive).
+pub(crate) fn render_tile_pyramid(
+    args: &ToolArgs,
+    ctx: &ToolContext,
+    input: &str,
+    mut on_tile: impl FnMut(u32, u64, u64, Vec<u8>) -> Result<(), ToolError>,
+) -> Result<PyramidResult, ToolError> {
+    let band_1based = args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let colormap = match args.get("colormap").and_then(Value::as_str) {
+        Some(c) => Colormap::parse(c)?,
+        None => Colormap::Viridis,
+    };
+    let method = match args.get("method").and_then(Value::as_str) {
+        Some(m) => parse_resample(m)?,
+        None => ResampleMethod::Bilinear,
+    };
+
+    let raster = load_input_raster(input)?;
+    let band_idx = band_1based - 1;
+    if band_idx >= raster.bands as u64 {
+        return Err(ToolError::Validation(format!(
+            "band {band_1based} out of range (raster has {} band(s))",
+            raster.bands
+        )));
+    }
+    let band = isize::try_from(band_idx).map_err(|_| {
+        ToolError::Validation(format!(
+            "band {band_1based} out of range (raster has {} band(s))",
+            raster.bands
+        ))
+    })?;
+
+    // Work in Web Mercator: reproject unless the source is already 3857.
+    ctx.progress.info("reprojecting to EPSG:3857");
+    let merc: Raster = if raster.crs.epsg == Some(WEB_MERCATOR_EPSG) {
+        raster
+    } else {
+        if raster.crs.epsg.is_none() && raster.crs.wkt.is_none() && raster.crs.proj4.is_none() {
+            return Err(ToolError::Validation(
+                "input raster has no source CRS (EPSG/WKT/PROJ); cannot tile".to_string(),
+            ));
+        }
+        raster
+            .reproject_to_epsg(WEB_MERCATOR_EPSG, method)
+            .map_err(|e| ToolError::Execution(format!("reprojection to 3857 failed: {e}")))?
+    };
+
+    let stats = merc
+        .statistics_band(band)
+        .map_err(|e| ToolError::Execution(format!("failed computing band statistics: {e}")))?;
+    let min = args.get("min").and_then(Value::as_f64).unwrap_or(stats.min);
+    let max = args.get("max").and_then(Value::as_f64).unwrap_or(stats.max);
+    if !min.is_finite() || !max.is_finite() {
+        return Err(ToolError::Execution(
+            "raster band has no finite values to render".to_string(),
+        ));
+    }
+
+    // Resolve the zoom range. Default to a single native zoom that matches
+    // the reprojected pixel size.
+    let native = native_zoom(merc.cell_size_x.abs());
+    let min_zoom_u64 = args
+        .get("min_zoom")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(native));
+    if min_zoom_u64 > 24 {
+        return Err(ToolError::Validation(
+            "min_zoom must be <= 24".to_string(),
+        ));
+    }
+    let max_zoom_u64 = args
+        .get("max_zoom")
+        .and_then(Value::as_u64)
+        .unwrap_or(min_zoom_u64);
+    if max_zoom_u64 > 24 {
+        return Err(ToolError::Validation(
+            "max_zoom must be <= 24".to_string(),
+        ));
+    }
+    let min_zoom = min_zoom_u64 as u32;
+    let max_zoom = (max_zoom_u64 as u32).max(min_zoom);
+
+    let ex = merc.extent();
+    let mut written = 0usize;
+    let mut total = 0u64;
+    let mut zoom_counts = Vec::new();
+
+    for z in min_zoom..=max_zoom {
+        let n = 1u64 << z; // tiles per side
+        let span = (2.0 * ORIGIN) / n as f64; // tile width in meters
+        let (tx_min, tx_max) = tile_range(ex.x_min, ex.x_max, -ORIGIN, span, n);
+        // Y tile index increases southward (row 0 at the top / north).
+        let (ty_min, ty_max) = tile_range(ORIGIN - ex.y_max, ORIGIN - ex.y_min, 0.0, span, n);
+
+        let count_this_zoom = (tx_max.saturating_sub(tx_min).saturating_add(1))
+            .saturating_mul(ty_max.saturating_sub(ty_min).saturating_add(1));
+        total = total.saturating_add(count_this_zoom);
+        if total > MAX_TILES as u64 {
+            return Err(ToolError::Validation(format!(
+                "tile pyramid would exceed {MAX_TILES} tiles; narrow the zoom range (min_zoom/max_zoom)"
+            )));
+        }
+
+        let mut z_written = 0usize;
+        for tx in tx_min..=tx_max {
+            for ty in ty_min..=ty_max {
+                let x0 = -ORIGIN + tx as f64 * span;
+                let y_top = ORIGIN - ty as f64 * span;
+                if let Some(png) =
+                    render_tile(&merc, band, x0, y_top, span, method, colormap, min, max)?
+                {
+                    on_tile(z, tx, ty, png)?;
+                    z_written += 1;
+                }
+            }
+        }
+        written += z_written;
+        zoom_counts.push((z, z_written));
+        ctx.progress
+            .progress((z - min_zoom + 1) as f64 / (max_zoom - min_zoom + 1) as f64);
+    }
+
+    Ok(PyramidResult {
+        min_zoom,
+        max_zoom,
+        tiles_written: written,
+        zoom_counts,
+        merc_extent: ex,
+    })
 }
 
 /// Renders one 256x256 tile. Returns `None` if every pixel is no-data / outside

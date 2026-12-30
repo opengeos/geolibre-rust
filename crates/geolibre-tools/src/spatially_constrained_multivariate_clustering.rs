@@ -137,7 +137,7 @@ impl Tool for SpatiallyConstrainedMultivariateClusteringTool {
                 "'constraint_field' is required when 'constraint' is 'attribute_value'".to_string(),
             ));
         }
-        if let Some(k) = parse_optional_f64(args, "number_of_clusters")? {
+        if let Some(k) = crate::args_common::opt_f64(args, "number_of_clusters")? {
             if k < 2.0 {
                 return Err(ToolError::Validation(
                     "'number_of_clusters' must be at least 2".to_string(),
@@ -145,7 +145,7 @@ impl Tool for SpatiallyConstrainedMultivariateClusteringTool {
             }
         }
         if nb == Neighborhood::Knn {
-            if let Some(k) = parse_optional_f64(args, "number_of_neighbors")? {
+            if let Some(k) = crate::args_common::opt_f64(args, "number_of_neighbors")? {
                 if k < 1.0 {
                     return Err(ToolError::Validation(
                         "'number_of_neighbors' must be at least 1".to_string(),
@@ -161,12 +161,12 @@ impl Tool for SpatiallyConstrainedMultivariateClusteringTool {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
         let field_names = split_list(require_str(args, "analysis_fields")?);
-        let k_target = parse_optional_f64(args, "number_of_clusters")?.unwrap_or(5.0) as usize;
+        let k_target = crate::args_common::opt_f64(args, "number_of_clusters")?.unwrap_or(5.0) as usize;
         let neighborhood = parse_neighborhood(args)?;
-        let knn_k = parse_optional_f64(args, "number_of_neighbors")?.unwrap_or(8.0) as usize;
+        let knn_k = crate::args_common::opt_f64(args, "number_of_neighbors")?.unwrap_or(8.0) as usize;
         let constraint = parse_constraint(args)?;
-        let min_c = parse_optional_f64(args, "min_constraint")?;
-        let max_c = parse_optional_f64(args, "max_constraint")?;
+        let min_c = crate::args_common::opt_f64(args, "min_constraint")?;
+        let max_c = crate::args_common::opt_f64(args, "max_constraint")?;
         let scale = parse_optional_bool(args, "scale_data")?.unwrap_or(true);
 
         let layer = load_input_layer(input)?;
@@ -854,22 +854,6 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
         },
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

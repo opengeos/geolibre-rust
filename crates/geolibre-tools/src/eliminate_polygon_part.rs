@@ -271,8 +271,8 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     };
 
-    let min_area = parse_optional_f64(args, "min_area")?;
-    let percentage = parse_optional_f64(args, "percentage")?;
+    let min_area = crate::args_common::opt_f64(args, "min_area")?;
+    let percentage = crate::args_common::opt_f64(args, "percentage")?;
 
     match condition {
         Condition::Area => {
@@ -321,24 +321,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         percentage: percentage.unwrap_or(0.0),
         part_option,
     })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 // ── Geometry helpers ────────────────────────────────────────────────────────

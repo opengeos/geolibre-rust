@@ -529,7 +529,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let tolerance = parse_optional_f64(args, "tolerance")?.ok_or_else(|| {
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.ok_or_else(|| {
         ToolError::Validation("required parameter 'tolerance' is missing".to_string())
     })?;
     if !(tolerance > 0.0 && tolerance.is_finite()) {
@@ -542,22 +542,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         tolerance,
         snap_to_edges,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {

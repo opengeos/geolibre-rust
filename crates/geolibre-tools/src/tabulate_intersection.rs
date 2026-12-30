@@ -166,7 +166,7 @@ impl Tool for TabulateIntersectionTool {
                     })
                     .collect();
                 match class_kind {
-                    ClassKind::Polygon => to_multipolygon(geom).map(|poly| {
+                    ClassKind::Polygon => crate::vector_common::to_multipolygon(geom).map(|poly| {
                         let total = poly.unsigned_area();
                         let bbox = poly.bounding_rect();
                         ClassFeat {
@@ -230,12 +230,14 @@ impl Tool for TabulateIntersectionTool {
         struct Accum {
             measure: f64,
             geom: MultiPolygon,
+            pieces: Vec<MultiPolygon>,
             lines: MultiLineString,
             sums: Vec<f64>,
         }
         let new_accum = || Accum {
             measure: 0.0,
             geom: MultiPolygon::new(vec![]),
+            pieces: Vec::new(),
             lines: MultiLineString(vec![]),
             sums: vec![0.0; sum_fields.len()],
         };
@@ -261,11 +263,20 @@ impl Tool for TabulateIntersectionTool {
         let mut rows = 0usize;
         let mut candidates: Vec<usize> = Vec::new();
         for (zi, zone) in zones.features.iter().enumerate() {
-            let Some(zone_mp) = zone.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(zone_mp) = zone.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue;
             };
             let Some(zone_env) = zone_mp.bounding_rect().and_then(rect_to_aabb) else {
                 continue;
+            };
+            let zone_area = if class_kind == ClassKind::Polygon {
+                let a = zone_mp.unsigned_area();
+                if a <= 0.0 {
+                    continue;
+                }
+                a
+            } else {
+                0.0
             };
             let zone_id = match &zone_field {
                 Some(f) => zone
@@ -297,7 +308,13 @@ impl Tool for TabulateIntersectionTool {
                         let frac = if cf.total > 0.0 { area / cf.total } else { 0.0 };
                         let entry = by_class.entry(cf.value.clone()).or_insert_with(new_accum);
                         entry.measure += area;
-                        entry.geom = entry.geom.union(&inter);
+                        // Defer boolean union until all pieces for this class are
+                        // collected (avoids O(k^2) incremental unions on dense zones).
+                        entry.pieces.push(inter);
+                        // Note: `sum_fields` remain additive per contributing feature
+                        // (weighted by each feature's own intersected area fraction),
+                        // while geometric `measure` / `percentage` below use the
+                        // dissolved union area of the class within the zone.
                         for (s, v) in entry.sums.iter_mut().zip(&cf.sums) {
                             *s += v * frac;
                         }
@@ -336,11 +353,43 @@ impl Tool for TabulateIntersectionTool {
                 }
             }
 
-            let total: f64 = by_class.values().map(|a| a.measure).sum();
-            if total <= 0.0 {
+            if class_kind == ClassKind::Polygon {
+                // Dissolve all pieces for each class using a balanced pairwise
+                // tree union, then compute `measure` from the union area so
+                // overlapping features within the same class are not double-counted.
+                for acc in by_class.values_mut() {
+                    let mut layer_pieces = std::mem::take(&mut acc.pieces);
+                    while layer_pieces.len() > 1 {
+                        let mut next = Vec::with_capacity(layer_pieces.len().div_ceil(2));
+                        let mut it = layer_pieces.into_iter();
+                        while let Some(a) = it.next() {
+                            if let Some(b) = it.next() {
+                                next.push(a.union(&b));
+                            } else {
+                                next.push(a);
+                            }
+                        }
+                        layer_pieces = next;
+                    }
+                    acc.geom = layer_pieces
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| MultiPolygon::new(vec![]));
+                    acc.measure = acc.geom.unsigned_area();
+                }
+            }
+
+            let denom: f64 = match class_kind {
+                ClassKind::Polygon => zone_area,
+                ClassKind::Line | ClassKind::Point => by_class.values().map(|a| a.measure).sum(),
+            };
+            if denom <= 0.0 || by_class.values().all(|a| a.measure <= 0.0) {
                 continue;
             }
             for (value, acc) in &by_class {
+                if acc.measure <= 0.0 {
+                    continue;
+                }
                 let geom = match class_kind {
                     ClassKind::Polygon => multipolygon_to_geometry(&acc.geom),
                     ClassKind::Line => multilinestring_to_geometry(&acc.lines),
@@ -352,7 +401,7 @@ impl Tool for TabulateIntersectionTool {
                     fields.push((cf.as_str(), FieldValue::Text(value.clone())));
                 }
                 fields.push((measure_field, FieldValue::Float(acc.measure)));
-                fields.push(("percentage", FieldValue::Float(acc.measure / total * 100.0)));
+                fields.push(("percentage", FieldValue::Float(acc.measure / denom * 100.0)));
                 for (sf, v) in sum_fields.iter().zip(&acc.sums) {
                     fields.push((sf.as_str(), FieldValue::Float(*v)));
                 }
@@ -443,35 +492,6 @@ fn field_value_string(v: &FieldValue) -> String {
         FieldValue::Boolean(b) => b.to_string(),
         FieldValue::Null | FieldValue::Blob(_) => String::new(),
     }
-}
-
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
 }
 
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> Geometry {
@@ -599,6 +619,41 @@ mod tests {
         assert!((pairs[1].1 - 60.0).abs() < 1e-6 && (pairs[1].2 - 60.0).abs() < 1e-6);
         let pct_sum: f64 = pairs.iter().map(|p| p.2).sum();
         assert!((pct_sum - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polygon_percentage_uses_total_zone_area_and_deduplicates_overlaps() {
+        // Zone is 10x10 (area 100). Two overlapping class-A polygons cover
+        // [0..4] x [0..10] (area 40) and [2..6] x [0..10] (area 40), whose
+        // union has area 60 (60% of the zone, not 80% and not 100%).
+        let mut zones = Layer::new("zones");
+        zones
+            .add_feature(Some(rect(0.0, 0.0, 10.0, 10.0)), &[])
+            .unwrap();
+        let zin = store(zones);
+
+        let mut cls = Layer::new("lc");
+        cls.add_field(FieldDef::new("class", FieldType::Text));
+        cls.add_feature(
+            Some(rect(0.0, 0.0, 4.0, 10.0)),
+            &[("class", FieldValue::Text("A".into()))],
+        )
+        .unwrap();
+        cls.add_feature(
+            Some(rect(2.0, 0.0, 6.0, 10.0)),
+            &[("class", FieldValue::Text("A".into()))],
+        )
+        .unwrap();
+        let cin = store(cls);
+
+        let (_out, layer) = run_tool(json!({
+            "input": zin, "class_features": cin, "class_field": "class"
+        }));
+        assert_eq!(layer.len(), 1);
+        let area = ffloat(&layer, 0, "area");
+        let pct = ffloat(&layer, 0, "percentage");
+        assert!((area - 60.0).abs() < 1e-6, "deduped area {area} != 60");
+        assert!((pct - 60.0).abs() < 1e-6, "zone percentage {pct} != 60");
     }
 
     #[test]

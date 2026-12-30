@@ -19,13 +19,13 @@
 
 use std::collections::BTreeMap;
 
-use geo::{Area, BooleanOps, BoundingRect, Coord as GeoCoord, LineString, MultiPolygon, Polygon};
+use geo::{Area, BooleanOps, BoundingRect, MultiPolygon};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Ring};
+use wbvector::{FieldDef, FieldType, FieldValue};
 
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
@@ -130,7 +130,7 @@ impl Tool for ApportionPolygonTool {
             .features
             .iter()
             .map(|f| {
-                f.geometry.as_ref().and_then(to_multipolygon).map(|mp| {
+                f.geometry.as_ref().and_then(crate::vector_common::to_multipolygon).map(|mp| {
                     let bb = bbox(&mp);
                     let w = weight_idx
                         .map(|wi| {
@@ -156,7 +156,7 @@ impl Tool for ApportionPolygonTool {
         ));
 
         for src in source.features.iter() {
-            let Some(src_mp) = src.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(src_mp) = src.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue;
             };
             let src_bb = bbox(&src_mp);
@@ -243,35 +243,6 @@ impl Tool for ApportionPolygonTool {
 
 // ── geo <-> wbvector conversion ──────────────────────────────────────────────
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn bbox(mp: &MultiPolygon) -> [f64; 4] {
     match mp.bounding_rect() {
         Some(r) => [r.min().x, r.min().y, r.max().x, r.max().y],
@@ -342,6 +313,7 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wbvector::Geometry;
     use wbcore::{AllowAllCapabilities, ProgressSink};
     use wbvector::{memory_store, Coord, GeometryType, Layer};
 

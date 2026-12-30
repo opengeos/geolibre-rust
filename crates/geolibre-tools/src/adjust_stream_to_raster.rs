@@ -123,14 +123,14 @@ impl Tool for AdjustStreamToRasterTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
         require_str(args, "dem")?;
-        if let Some(d) = parse_optional_f64(args, "snap_distance")? {
+        if let Some(d) = crate::args_common::opt_f64(args, "snap_distance")? {
             if d < 0.0 {
                 return Err(ToolError::Validation(
                     "'snap_distance' must be non-negative".to_string(),
                 ));
             }
         }
-        if let Some(t) = parse_optional_f64(args, "channel_threshold")? {
+        if let Some(t) = crate::args_common::opt_f64(args, "channel_threshold")? {
             if t < 0.0 {
                 return Err(ToolError::Validation(
                     "'channel_threshold' must be non-negative".to_string(),
@@ -154,13 +154,13 @@ impl Tool for AdjustStreamToRasterTool {
         let dem = load_input_raster(dem_path)?;
         let rows = dem.rows;
         let cols = dem.cols;
-        let snap_distance = parse_optional_f64(args, "snap_distance")?
+        let snap_distance = crate::args_common::opt_f64(args, "snap_distance")?
             .unwrap_or_else(|| 5.0 * dem.cell_size_x.max(dem.cell_size_y));
 
         ctx.progress.info("deriving D8 pointers and accumulation");
         let (pointer, accum) = d8_pointer_and_accumulation(&dem);
         let max_accum = accum.iter().cloned().fold(0.0_f64, f64::max);
-        let channel_threshold = parse_optional_f64(args, "channel_threshold")?
+        let channel_threshold = crate::args_common::opt_f64(args, "channel_threshold")?
             .unwrap_or_else(|| (max_accum * 0.01).max(2.0));
 
         let mut out = Layer::new("adjusted_streams").with_geom_type(GeometryType::LineString);
@@ -683,22 +683,6 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
         },
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

@@ -382,27 +382,11 @@ fn parse_mode(args: &ToolArgs) -> Result<Mode, ToolError> {
 }
 
 fn parse_band(args: &ToolArgs, key: &str) -> Result<usize, ToolError> {
-    match parse_optional_f64(args, key)? {
+    match crate::args_common::opt_f64(args, key)? {
         None => Ok(0),
         Some(v) if v.fract() == 0.0 && v >= 1.0 && v.is_finite() => Ok(v as usize - 1),
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a positive integer"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

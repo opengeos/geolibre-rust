@@ -438,7 +438,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let max_width = parse_optional_f64(args, "max_width")?.ok_or_else(|| {
+    let max_width = crate::args_common::opt_f64(args, "max_width")?.ok_or_else(|| {
         ToolError::Validation("required parameter 'max_width' is missing".to_string())
     })?;
     if !(max_width > 0.0 && max_width.is_finite()) {
@@ -446,20 +446,20 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             "'max_width' must be a positive number".to_string(),
         ));
     }
-    let min_width = parse_optional_f64(args, "min_width")?.unwrap_or(0.0);
+    let min_width = crate::args_common::opt_f64(args, "min_width")?.unwrap_or(0.0);
     if !(min_width >= 0.0 && min_width < max_width) {
         return Err(ToolError::Validation(
             "'min_width' must be >= 0 and < 'max_width'".to_string(),
         ));
     }
     let attribute = parse_optional_str(args, "attribute")?.map(str::to_string);
-    let sample_distance = parse_optional_f64(args, "sample_distance")?.unwrap_or(max_width / 2.0);
+    let sample_distance = crate::args_common::opt_f64(args, "sample_distance")?.unwrap_or(max_width / 2.0);
     if !(sample_distance > 0.0 && sample_distance.is_finite()) {
         return Err(ToolError::Validation(
             "'sample_distance' must be a positive number".to_string(),
         ));
     }
-    let min_overlap = parse_optional_f64(args, "min_overlap")?.unwrap_or(0.5);
+    let min_overlap = crate::args_common::opt_f64(args, "min_overlap")?.unwrap_or(0.5);
     if !(0.0..=1.0).contains(&min_overlap) {
         return Err(ToolError::Validation(
             "'min_overlap' must be between 0 and 1".to_string(),
@@ -472,22 +472,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         sample_distance,
         min_overlap,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

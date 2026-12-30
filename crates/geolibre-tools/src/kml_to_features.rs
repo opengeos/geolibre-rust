@@ -546,11 +546,10 @@ fn attribute_name(e: &quick_xml::events::BytesStart) -> Option<String> {
 /// Whether a `<Data>` or `<SimpleData>` sits where KML puts attributes: `<Data>`
 /// under `<ExtendedData>`, `<SimpleData>` under `<SchemaData>` or `<ExtendedData>`.
 fn is_attribute_parent(element: &[u8], parent: Option<&Vec<u8>>) -> bool {
-    match (element, parent.map(Vec::as_slice)) {
-        (b"Data", Some(b"ExtendedData")) => true,
-        (b"SimpleData", Some(b"SchemaData" | b"ExtendedData")) => true,
-        _ => false,
-    }
+    matches!(
+        (element, parent.map(Vec::as_slice)),
+        (b"Data", Some(b"ExtendedData")) | (b"SimpleData", Some(b"SchemaData" | b"ExtendedData"))
+    )
 }
 
 /// Parses a KML `<coordinates>` string: whitespace-separated `lon,lat[,alt]`

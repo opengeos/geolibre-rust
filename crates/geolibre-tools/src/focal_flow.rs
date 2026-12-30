@@ -12,10 +12,11 @@
 //! saddles is captured where D8 collapses it to one arbitrary path.
 //!
 //! Each output cell is an 8-bit mask. Starting at the east neighbour and
-//! proceeding **counter-clockwise**, the neighbours take weights 1, 2, 4, 8, 16,
-//! 32, 64, 128, summed into one value. `0` means no neighbour flows in (a local
-//! high); `255` means all eight do (a pit). The encoding matches ArcGIS so
-//! results are directly comparable.
+//! proceeding **clockwise**, the neighbours take weights 1, 2, 4, 8, 16, 32,
+//! 64, 128 (`1=E, 2=SE, 4=S, 8=SW, 16=W, 32=NW, 64=N, 128=NE`), summed into
+//! one value. `0` means no neighbour flows in (a local high); `255` means all
+//! eight do (a pit). The encoding matches ArcGIS so results are directly
+//! comparable.
 
 use serde_json::{json, Value};
 use wbcore::{
@@ -28,20 +29,21 @@ use crate::common::{
     load_input_raster, parse_optional_output, raster_like_with_data, write_or_store_output,
 };
 
-/// Neighbour offsets and their bit weights, counter-clockwise from east.
+/// Neighbour offsets and their bit weights, clockwise from east (ArcGIS Focal
+/// Flow convention).
 ///
 /// `(d_row, d_col, weight)` with row increasing **downward** (north-up raster),
-/// so "north" is `d_row = -1`. Counter-clockwise from east in map space is
-/// therefore E, NE, N, NW, W, SW, S, SE.
+/// so "south" is `d_row = 1`. Clockwise from east in map space is therefore
+/// E, SE, S, SW, W, NW, N, NE.
 const NEIGHBORS: [(isize, isize, u16); 8] = [
-    (0, 1, 1),   // E
-    (-1, 1, 2),  // NE
-    (-1, 0, 4),  // N
-    (-1, -1, 8), // NW
-    (0, -1, 16), // W
-    (1, -1, 32), // SW
-    (1, 0, 64),  // S
-    (1, 1, 128), // SE
+    (0, 1, 1),    // E
+    (1, 1, 2),    // SE
+    (1, 0, 4),    // S
+    (1, -1, 8),   // SW
+    (0, -1, 16),  // W
+    (-1, -1, 32), // NW
+    (-1, 0, 64),  // N
+    (-1, 1, 128), // NE
 ];
 
 /// Encodes, per cell, which of its eight neighbours flow into it.
@@ -52,7 +54,7 @@ impl Tool for FocalFlowTool {
         ToolMetadata {
             id: "focal_flow",
             display_name: "Focal Flow",
-            summary: "Encodes which of a cell's eight neighbours flow into it as an 8-bit mask (ArcGIS Focal Flow). Unlike the bundled D8/D-infinity accumulation tools, which route each cell downslope along one direction, this records every inflowing neighbour — capturing convergence into pits, sinks and saddles. Bit weights run counter-clockwise from east (1, 2, 4, 8, 16, 32, 64, 128); 0 is a local high, 255 a pit.",
+            summary: "Encodes which of a cell's eight neighbours flow into it as an 8-bit mask (ArcGIS Focal Flow). Unlike the bundled D8/D-infinity accumulation tools, which route each cell downslope along one direction, this records every inflowing neighbour — capturing convergence into pits, sinks and saddles. Bit weights run clockwise from east (1=E, 2=SE, 4=S, 8=SW, 16=W, 32=NW, 64=N, 128=NE); 0 is a local high, 255 a pit.",
             category: ToolCategory::Raster,
             license_tier: LicenseTier::Open,
             params: vec![
@@ -270,13 +272,34 @@ mod tests {
     }
 
     /// On a plane tilting up toward the west, only the three western neighbours
-    /// (NW=8, W=16, SW=32) are above the centre => 8 + 16 + 32 = 56.
+    /// (SW=8, W=16, NW=32) are above the centre => 8 + 16 + 32 = 56.
     #[test]
     fn planar_surface_sets_upslope_bits_only() {
         // Column 0 is highest, column 2 lowest; rows identical.
         let path = raster(3, 3, &[3.0, 2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0, 1.0]);
         let out = run_with(path, json!({}));
         assert_eq!(out.get(0, 1, 1), 56.0);
+    }
+
+    /// Each individual neighbour maps to its ArcGIS clockwise bit weight.
+    #[test]
+    fn single_directions_match_arcgis_clockwise_bits() {
+        let cases: [(usize, usize, f64); 8] = [
+            (1, 2, 1.0),   // E
+            (2, 2, 2.0),   // SE
+            (2, 1, 4.0),   // S
+            (2, 0, 8.0),   // SW
+            (1, 0, 16.0),  // W
+            (0, 0, 32.0),  // NW
+            (0, 1, 64.0),  // N
+            (0, 2, 128.0), // NE
+        ];
+        for (r, c, expected) in cases {
+            let mut vals = [1.0; 9];
+            vals[r * 3 + c] = 10.0;
+            let out = run_with(raster(3, 3, &vals), json!({}));
+            assert_eq!(out.get(0, 1, 1), expected, "neighbour ({r},{c})");
+        }
     }
 
     /// The threshold suppresses shallow gradients: a 1-unit rise does not count
@@ -314,8 +337,8 @@ mod tests {
     fn edge_cells_ignore_offgrid_neighbours() {
         let path = raster(3, 3, &[1.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]);
         let out = run_with(path, json!({}));
-        // Corner (0,0) has only E (1), S (64) and SE (128) in range => 193.
-        assert_eq!(out.get(0, 0, 0), 193.0);
+        // Corner (0,0) has only E (1), SE (2) and S (4) in range => 7.
+        assert_eq!(out.get(0, 0, 0), 7.0);
     }
 
     #[test]

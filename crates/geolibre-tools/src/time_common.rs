@@ -42,8 +42,7 @@ pub(crate) fn parse_iso8601_zoned(s: &str) -> Option<(f64, Option<i64>)> {
         return None;
     }
     let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    let offset;
-    if has_time_of_day(bytes) {
+    let offset = if has_time_of_day(bytes) {
         hh = two_digits(s, 11)?;
         mm = two_digits(s, 14)?;
         let zone = if seconds_omitted(bytes) {
@@ -56,10 +55,10 @@ pub(crate) fn parse_iso8601_zoned(s: &str) -> Option<(f64, Option<i64>)> {
         if (hh > 23 && (hh, mm, ss) != (24, 0, 0)) || mm > 59 || ss > 60 {
             return None;
         }
-        offset = parse_zone(zone)?;
+        parse_zone(zone)?
     } else {
-        offset = parse_zone(s.get(10..)?)?;
-    }
+        parse_zone(s.get(10..)?)?
+    };
     let days = days_from_civil(year, month, day);
     let secs = days * 86400 + hh * 3600 + mm * 60 + ss - offset.unwrap_or(0);
     Some((secs as f64, offset))

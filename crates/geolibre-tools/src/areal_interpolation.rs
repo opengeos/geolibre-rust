@@ -232,8 +232,8 @@ impl Tool for ArealInterpolationTool {
             .collect();
 
         // First pass: predict.
-        let mut rows: Vec<(Option<Geometry>, Vec<FieldValue>, Option<(f64, f64, f64)>)> =
-            Vec::new();
+        type PredictedRow = (Option<Geometry>, Vec<FieldValue>, Option<(f64, f64, f64)>);
+        let mut rows: Vec<PredictedRow> = Vec::new();
         let total_n = target.iter().count().max(1);
         for (k, feature) in target.iter().enumerate() {
             let attrs: Vec<FieldValue> = names

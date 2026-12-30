@@ -160,7 +160,7 @@ fn dice_geometry(geom: &Geometry, limit: usize) -> Vec<Geometry> {
         return vec![geom.clone()];
     };
     let rect = (bb.min_x, bb.min_y, bb.max_x, bb.max_y);
-    if let Some(mp) = to_multipolygon(geom) {
+    if let Some(mp) = crate::vector_common::to_multipolygon(geom) {
         return dice_polygon(&mp, rect, limit, 0)
             .into_iter()
             .map(|p| multipolygon_to_geometry(&p))
@@ -333,35 +333,6 @@ fn liang_barsky(
 
 // ── Geometry <-> geo conversions ────────────────────────────────────────────
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> Geometry {
     if mp.0.len() == 1 {
         let (exterior, interiors) = polygon_to_rings(&mp.0[0]);
@@ -516,7 +487,7 @@ mod tests {
         let total: f64 = res
             .features
             .iter()
-            .filter_map(|f| to_multipolygon(f.geometry.as_ref().unwrap()))
+            .filter_map(|f| crate::vector_common::to_multipolygon(f.geometry.as_ref().unwrap()))
             .map(|mp| geo::Area::unsigned_area(&mp))
             .sum();
         assert!(

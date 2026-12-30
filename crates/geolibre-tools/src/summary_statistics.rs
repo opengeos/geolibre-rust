@@ -152,19 +152,17 @@ impl Tool for SummaryStatisticsTool {
 
         // Emit one row per group. `BTreeMap` already iterates in sorted key
         // order, giving deterministic output.
-        let mut fid = 0u64;
-        for group in groups.values() {
+        for (fid, group) in groups.values().enumerate() {
             let mut attributes: Vec<FieldValue> = group.case_values.clone();
             attributes.push(FieldValue::Integer(group.count as i64));
             for (acc, stat) in group.accs.iter().zip(prm.stats.iter()) {
                 attributes.push(acc.finish(stat.kind));
             }
             table.push(Feature {
-                fid,
+                fid: fid as u64,
                 geometry: None,
                 attributes,
             });
-            fid += 1;
         }
 
         let group_count = table.features.len();

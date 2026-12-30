@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use geo::{Area, BooleanOps, BoundingRect, Coord as GeoCoord, LineString, MultiPolygon, Polygon};
+use geo::{Area, BooleanOps, BoundingRect, LineString, MultiPolygon, Polygon};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -123,7 +123,7 @@ impl Tool for CountOverlappingFeaturesTool {
             let Some(geom) = feature.geometry.as_ref() else {
                 continue;
             };
-            let Some(mp) = to_multipolygon(geom) else {
+            let Some(mp) = crate::vector_common::to_multipolygon(geom) else {
                 continue;
             };
             if mp.unsigned_area() <= 0.0 {
@@ -277,35 +277,6 @@ fn field_key(fv: &FieldValue) -> String {
 
 // ── geo <-> wbvector conversion (shared shape with tabulate_intersection) ─────
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn multipolygon_to_geometry(mp: &MultiPolygon) -> Geometry {
     Geometry::MultiPolygon(mp.0.iter().map(polygon_to_rings).collect())
 }
@@ -405,7 +376,7 @@ mod tests {
     }
 
     fn area(geom: &Geometry) -> f64 {
-        to_multipolygon(geom)
+        crate::vector_common::to_multipolygon(geom)
             .map(|m| m.unsigned_area())
             .unwrap_or(0.0)
     }
@@ -459,9 +430,9 @@ mod tests {
         let b = square(4.0, 0.0, 10.0);
         let c = square(2.0, 3.0, 10.0);
         let union_area = {
-            let ma = to_multipolygon(&a).unwrap();
-            let mb = to_multipolygon(&b).unwrap();
-            let mc = to_multipolygon(&c).unwrap();
+            let ma = crate::vector_common::to_multipolygon(&a).unwrap();
+            let mb = crate::vector_common::to_multipolygon(&b).unwrap();
+            let mc = crate::vector_common::to_multipolygon(&c).unwrap();
             ma.union(&mb).union(&mc).unsigned_area()
         };
         let input = layer_of(vec![a, b, c]);

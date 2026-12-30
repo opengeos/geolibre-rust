@@ -234,22 +234,6 @@ fn parse_band(args: &ToolArgs) -> Result<isize, ToolError> {
     Ok((band_1based.max(1) - 1) as isize)
 }
 
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
-
 /// Resolves the requested prediction times from either an explicit `times` list
 /// or a `start`/`end`/`interval` range.
 fn parse_times(args: &ToolArgs) -> Result<Vec<f64>, ToolError> {
@@ -278,9 +262,9 @@ fn parse_times(args: &ToolArgs) -> Result<Vec<f64>, ToolError> {
         }
     }
 
-    let start = parse_optional_f64(args, "start")?;
-    let end = parse_optional_f64(args, "end")?;
-    let interval = parse_optional_f64(args, "interval")?.unwrap_or(1.0);
+    let start = crate::args_common::opt_f64(args, "start")?;
+    let end = crate::args_common::opt_f64(args, "end")?;
+    let interval = crate::args_common::opt_f64(args, "interval")?.unwrap_or(1.0);
 
     match (start, end) {
         (Some(s), Some(e)) => {

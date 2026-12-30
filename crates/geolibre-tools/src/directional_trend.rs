@@ -342,7 +342,7 @@ fn fit_along(
             }
         }
     }
-    let coeffs = solve_linear(ata, aty)?;
+    let coeffs = crate::common::solve_linear_system(&ata, &aty)?;
 
     // Residual sum of squares.
     let mut ss_res = 0.0;
@@ -360,52 +360,6 @@ fn fit_along(
     let r2 = (1.0 - ss_res / ss_tot).clamp(0.0, 1.0);
     let rmse = (ss_res / obs.len() as f64).sqrt();
     Some(Fit { coeffs, r2, rmse })
-}
-
-/// Solves the linear system `a x = b` by Gaussian elimination with partial
-/// pivoting. Returns `None` if the matrix is (near-)singular.
-#[allow(clippy::needless_range_loop)]
-fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    for col in 0..n {
-        // Partial pivot.
-        let mut pivot = col;
-        let mut best = a[col][col].abs();
-        for r in (col + 1)..n {
-            let v = a[r][col].abs();
-            if v > best {
-                best = v;
-                pivot = r;
-            }
-        }
-        if best < 1e-12 {
-            return None;
-        }
-        a.swap(col, pivot);
-        b.swap(col, pivot);
-        // Eliminate.
-        for r in (col + 1)..n {
-            let factor = a[r][col] / a[col][col];
-            for c in col..n {
-                a[r][c] -= factor * a[col][c];
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-    // Back-substitute.
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..n {
-            s -= a[i][j] * x[j];
-        }
-        x[i] = s / a[i][i];
-    }
-    if x.iter().all(|v| v.is_finite()) {
-        Some(x)
-    } else {
-        None
-    }
 }
 
 /// Representative point of a geometry: the coordinate for a point, otherwise the
@@ -481,7 +435,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     };
 
-    let order = match parse_optional_f64(args, "order")? {
+    let order = match crate::args_common::opt_f64(args, "order")? {
         None => 2,
         Some(v) if v.fract() == 0.0 && (1.0..=3.0).contains(&v) => v as usize,
         Some(_) => {
@@ -506,22 +460,6 @@ fn normalize_azimuth(v: f64) -> Result<f64, ToolError> {
         ));
     }
     Ok(v.rem_euclid(360.0))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

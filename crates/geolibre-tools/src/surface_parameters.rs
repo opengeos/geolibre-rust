@@ -108,8 +108,7 @@ impl Tool for SurfaceParametersTool {
         let nodata = raster.nodata;
         let rows = raster.rows;
         let cols = raster.cols;
-        let dx = raster.cell_size_x.abs();
-        let dy = raster.cell_size_y.abs();
+        let (dx, dy) = crate::common::raster_metric_cell_sizes(&raster);
         if dx <= 0.0 || dy <= 0.0 {
             return Err(ToolError::Execution(
                 "raster has a non-positive cell size".to_string(),
@@ -117,7 +116,7 @@ impl Tool for SurfaceParametersTool {
         }
 
         let cell = 0.5 * (dx + dy);
-        let dist = parse_optional_f64(args, "neighborhood_distance")?.unwrap_or(cell);
+        let dist = crate::args_common::opt_f64(args, "neighborhood_distance")?.unwrap_or(cell);
         let radius = ((dist / cell).round() as isize).max(1);
         let n_terms = if fit == Fit::Biquadratic { 9 } else { 6 };
 
@@ -135,21 +134,66 @@ impl Tool for SurfaceParametersTool {
         ctx.progress
             .info(&format!("{} at radius {radius} cell(s)", param.label()));
 
+        // Precompute the pseudoinverse kernel for complete interior windows of
+        // the default radius so interior cells evaluate derivatives via a dot
+        // product with zero per-cell allocations or linear solves.
+        let cached_kernel = build_interior_kernel(radius, dx, dy, n_terms);
+        let rad_u = radius as usize;
+        let mut xs = Vec::with_capacity((2 * rad_u + 1) * (2 * rad_u + 1));
+        let mut ys = Vec::with_capacity((2 * rad_u + 1) * (2 * rad_u + 1));
+        let mut zs = Vec::with_capacity((2 * rad_u + 1) * (2 * rad_u + 1));
+
         let mut out = vec![NODATA_OUT; rows * cols];
         for r in 0..rows {
             for c in 0..cols {
                 if z[r * cols + c].is_nan() {
                     continue;
                 }
+                // Fast path: full interior window with no NaN cells.
+                if let Some(ref kern) = cached_kernel {
+                    if r >= rad_u && r + rad_u < rows && c >= rad_u && c + rad_u < cols {
+                        let mut all_valid = true;
+                        let mut coef5 = [0.0_f64; 5];
+                        let mut k = 0usize;
+                        'fast: for dr in -radius..=radius {
+                            let row_base = (r as isize + dr) as usize * cols;
+                            for dc in -radius..=radius {
+                                let val = z[row_base + (c as isize + dc) as usize];
+                                if val.is_nan() {
+                                    all_valid = false;
+                                    break 'fast;
+                                }
+                                coef5[0] += kern[0][k] * val;
+                                coef5[1] += kern[1][k] * val;
+                                coef5[2] += kern[2][k] * val;
+                                coef5[3] += kern[3][k] * val;
+                                coef5[4] += kern[4][k] * val;
+                                k += 1;
+                            }
+                        }
+                        if all_valid {
+                            let (fxx, fyy, fxy, fx, fy) = (
+                                2.0 * coef5[0],
+                                2.0 * coef5[1],
+                                coef5[2],
+                                coef5[3],
+                                coef5[4],
+                            );
+                            out[r * cols + c] = param.value(fx, fy, fxx, fyy, fxy);
+                            continue;
+                        }
+                    }
+                }
+
                 let rad = if adaptive {
                     adaptive_radius(&z, rows, cols, r, c, radius)
                 } else {
                     radius
                 };
                 // Gather local (x, y, z) samples in map units, origin at the cell.
-                let mut xs = Vec::new();
-                let mut ys = Vec::new();
-                let mut zs = Vec::new();
+                xs.clear();
+                ys.clear();
+                zs.clear();
                 for dr in -rad..=rad {
                     for dc in -rad..=rad {
                         let rr = r as isize + dr;
@@ -227,10 +271,85 @@ fn adaptive_radius(
     rad
 }
 
-/// Fits `z ≈ Σ coef_k · term_k(x, y)` by ordinary least squares and returns the
-/// coefficient vector ordered `[x², y², xy, x, y, 1, (x²y, xy², x²y²)]`. Returns
-/// `None` if the normal equations are singular.
-fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec<f64>> {
+#[inline]
+fn poly_terms(u: f64, v: f64) -> [f64; 9] {
+    [
+        u * u,
+        v * v,
+        u * v,
+        u,
+        v,
+        1.0,
+        u * u * v,
+        u * v * v,
+        u * u * v * v,
+    ]
+}
+
+/// Precomputes the first 5 rows (`[x^2, y^2, xy, x, y]`) of the map-unit
+/// pseudoinverse `(A^T A)^{-1} A^T` for a complete `(2*rad+1) x (2*rad+1)`
+/// interior window.
+fn build_interior_kernel(
+    radius: isize,
+    dx: f64,
+    dy: f64,
+    n_terms: usize,
+) -> Option<[Vec<f64>; 5]> {
+    let side = (2 * radius + 1) as usize;
+    let m = side * side;
+    if m < n_terms {
+        return None;
+    }
+    let sx = (radius as f64 * dx).max(f64::MIN_POSITIVE);
+    let sy = (radius as f64 * dy).max(f64::MIN_POSITIVE);
+    let inv_sx = 1.0 / sx;
+    let inv_sy = 1.0 / sy;
+
+    let mut design = Vec::with_capacity(m);
+    let mut ata = [[0.0_f64; 9]; 9];
+    for dr in -radius..=radius {
+        let v = (-dr as f64 * dy) * inv_sy;
+        for dc in -radius..=radius {
+            let u = (dc as f64 * dx) * inv_sx;
+            let t = poly_terms(u, v);
+            for a in 0..n_terms {
+                for b in 0..n_terms {
+                    ata[a][b] += t[a] * t[b];
+                }
+            }
+            design.push(t);
+        }
+    }
+    // Solve (A^T A) inv_cols[j] = e_j for j = 0..5 to get the first 5 rows of
+    // (A^T A)^{-1} (symmetric matrix).
+    let scales = [
+        1.0 / (sx * sx),
+        1.0 / (sy * sy),
+        1.0 / (sx * sy),
+        1.0 / sx,
+        1.0 / sy,
+    ];
+    let mut rows_out: [Vec<f64>; 5] = std::array::from_fn(|_| vec![0.0_f64; m]);
+    for row_idx in 0..5 {
+        let mut rhs = [0.0_f64; 9];
+        rhs[row_idx] = 1.0;
+        let inv_row = solve_small(ata, rhs, n_terms)?;
+        let scale = scales[row_idx];
+        for (k, t) in design.iter().enumerate() {
+            let mut dot = 0.0;
+            for a in 0..n_terms {
+                dot += inv_row[a] * t[a];
+            }
+            rows_out[row_idx][k] = dot * scale;
+        }
+    }
+    Some(rows_out)
+}
+
+/// Fits `z ≈ Σ coef_k · term_k(x, y)` by ordinary least squares using stack
+/// arrays and returns the first 5 map-unit coefficients `[x², y², xy, x, y]`
+/// (plus constant and higher terms in `[f64; 9]`). Returns `None` if singular.
+fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<[f64; 9]> {
     // Normalize each local coordinate axis by its own max extent so A^T A stays
     // well-conditioned for geographic, large-cell, and strongly rectangular grids.
     let mut sx = 0.0_f64;
@@ -248,32 +367,20 @@ fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec
     let inv_sx = 1.0 / sx;
     let inv_sy = 1.0 / sy;
 
-    let terms = |u: f64, v: f64| -> [f64; 9] {
-        [
-            u * u,
-            v * v,
-            u * v,
-            u,
-            v,
-            1.0,
-            u * u * v,
-            u * v * v,
-            u * u * v * v,
-        ]
-    };
-    // Normal equations A^T A c = A^T z in dimensionless (u, v) = (x/sx, y/sy).
-    let mut ata = vec![vec![0.0_f64; n_terms]; n_terms];
-    let mut atz = vec![0.0_f64; n_terms];
+    // Stack-allocated normal equations A^T A c = A^T z in dimensionless (u, v).
+    let mut ata = [[0.0_f64; 9]; 9];
+    let mut atz = [0.0_f64; 9];
     for i in 0..zs.len() {
-        let t = terms(xs[i] * inv_sx, ys[i] * inv_sy);
+        let t = poly_terms(xs[i] * inv_sx, ys[i] * inv_sy);
+        let zi = zs[i];
         for a in 0..n_terms {
-            atz[a] += t[a] * zs[i];
+            atz[a] += t[a] * zi;
             for b in 0..n_terms {
                 ata[a][b] += t[a] * t[b];
             }
         }
     }
-    let mut coef = solve(ata, atz)?;
+    let mut coef = solve_small(ata, atz, n_terms)?;
     // Rescale coefficients from (u, v) back to map-unit (x, y) coordinates.
     let sx2 = sx * sx;
     let sy2 = sy * sy;
@@ -291,12 +398,10 @@ fn fit_surface(xs: &[f64], ys: &[f64], zs: &[f64], n_terms: usize) -> Option<Vec
     Some(coef)
 }
 
-/// Gaussian elimination with partial pivoting for a small dense system.
+/// Stack-allocated Gaussian elimination with partial pivoting for `n <= 9`.
 #[allow(clippy::needless_range_loop)]
-fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
+fn solve_small(mut a: [[f64; 9]; 9], mut b: [f64; 9], n: usize) -> Option<[f64; 9]> {
     for col in 0..n {
-        // Pivot.
         let mut piv = col;
         let mut best = a[col][col].abs();
         for r in (col + 1)..n {
@@ -310,7 +415,6 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
         }
         a.swap(col, piv);
         b.swap(col, piv);
-        // Eliminate.
         for r in (col + 1)..n {
             let f = a[r][col] / a[col][col];
             if f != 0.0 {
@@ -321,8 +425,7 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
             }
         }
     }
-    // Back-substitution.
-    let mut x = vec![0.0; n];
+    let mut x = [0.0_f64; 9];
     for row in (0..n).rev() {
         let mut s = b[row];
         for k in (row + 1)..n {
@@ -486,28 +589,12 @@ fn parse_neighborhood_type(args: &ToolArgs) -> Result<Neighborhood, ToolError> {
 }
 
 fn parse_band(args: &ToolArgs) -> Result<u64, ToolError> {
-    match parse_optional_f64(args, "band")? {
+    match crate::args_common::opt_f64(args, "band")? {
         None => Ok(1),
         Some(v) if v.fract() == 0.0 && v >= 1.0 => Ok(v as u64),
         Some(_) => Err(ToolError::Validation(
             "parameter 'band' must be a positive integer".to_string(),
         )),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
     }
 }
 
@@ -661,6 +748,51 @@ mod tests {
         assert!(
             (slope - 45.0).abs() < 1e-3,
             "expected ~45 deg on EPSG:4326 cell size {cell}, got {slope}"
+        );
+    }
+
+    /// Geographic EPSG:4326 raster automatically scales degree cell sizes to
+    /// metres at mid-latitude, so a 45-degree slope in metres/metre produces 45 deg.
+    #[test]
+    fn epsg4326_raster_automatically_scales_to_metres() {
+        let cell_deg = 0.001;
+        let lat_mid = 45.0 + 2.5 * cell_deg;
+        let (kx, _ky) = crate::common::crs_metric_scales(Some(4326), lat_mid);
+        let dx_m = cell_deg * kx;
+        let mut r = Raster::new(RasterConfig {
+            cols: 5,
+            rows: 5,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 45.0,
+            cell_size: cell_deg,
+            cell_size_y: Some(cell_deg),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: wbraster::CrsInfo {
+                epsg: Some(4326),
+                wkt: None,
+                proj4: None,
+            },
+            metadata: Vec::new(),
+        });
+        for row in 0..5 {
+            for col in 0..5 {
+                r.set(0, row as isize, col as isize, col as f64 * dx_m)
+                    .unwrap();
+            }
+        }
+        let id = wbraster::memory_store::put_raster(r);
+        let path = wbraster::memory_store::make_raster_memory_path(&id);
+        let out = run(json!({
+            "input": path,
+            "parameter": "slope",
+            "fit": "quadratic"
+        }));
+        let slope = out.get(0, 2, 2);
+        assert!(
+            (slope - 45.0).abs() < 1e-2,
+            "expected ~45 deg on metric-scaled EPSG:4326 DEM, got {slope}"
         );
     }
 

@@ -369,7 +369,7 @@ fn fit_harmonic(t: &[f64], y: &[f64], t0: f64, period: f64, order: usize) -> Opt
             }
         }
     }
-    let beta = solve(ata, aty)?;
+    let beta = crate::common::solve_linear_system(&ata, &aty)?;
     let mut sse = 0.0;
     for i in 0..n {
         let e = y[i] - predict(t[i], t0, period, order, &beta);
@@ -380,46 +380,6 @@ fn fit_harmonic(t: &[f64], y: &[f64], t0: f64, period: f64, order: usize) -> Opt
         beta,
         rmse: (sse / dof).sqrt(),
     })
-}
-
-/// Solves a dense linear system `A x = b` (A is `n×n`, row-major as `Vec<Vec>`)
-/// by Gaussian elimination with partial pivoting. Returns `None` if singular.
-fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    for col in 0..n {
-        let mut piv = col;
-        for r in (col + 1)..n {
-            if a[r][col].abs() > a[piv][col].abs() {
-                piv = r;
-            }
-        }
-        if a[piv][col].abs() < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        let d = a[col][col];
-        let pivot_row = a[col].clone();
-        let bcol = b[col];
-        for r in (col + 1)..n {
-            let f = a[r][col] / d;
-            if f != 0.0 {
-                for (ac, pc) in a[r][col..].iter_mut().zip(&pivot_row[col..]) {
-                    *ac -= f * pc;
-                }
-                b[r] -= f * bcol;
-            }
-        }
-    }
-    let mut x = vec![0.0f64; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for c in (i + 1)..n {
-            s -= a[i][c] * x[c];
-        }
-        x[i] = s / a[i][i];
-    }
-    Some(x)
 }
 
 /// Loads the time-series stack into per-slice row-major `f64` buffers that share

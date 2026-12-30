@@ -100,7 +100,7 @@ impl Tool for ConstructSightLinesTool {
         require_str(args, "targets")?;
         parse_distance_method(args)?;
         parse_optional_bool(args, "output_direction")?;
-        if let Some(d) = parse_optional_f64(args, "sample_distance")? {
+        if let Some(d) = crate::args_common::opt_f64(args, "sample_distance")? {
             if d <= 0.0 {
                 return Err(ToolError::Validation(
                     "'sample_distance' must be positive".to_string(),
@@ -117,7 +117,7 @@ impl Tool for ConstructSightLinesTool {
         let obs_h_field = parse_optional_str(args, "observer_height_field")?;
         let tgt_h_field = parse_optional_str(args, "target_height_field")?;
         let join_field = parse_optional_str(args, "join_field")?;
-        let sample_distance = parse_optional_f64(args, "sample_distance")?;
+        let sample_distance = crate::args_common::opt_f64(args, "sample_distance")?;
         let want_dir = parse_optional_bool(args, "output_direction")?.unwrap_or(false);
         let method = parse_distance_method(args)?;
 
@@ -457,22 +457,6 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
         },
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

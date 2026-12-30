@@ -23,7 +23,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
+use wbvector::{FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
@@ -75,7 +75,7 @@ impl Tool for H3PolyfillTool {
                 "missing required string parameter 'input'".to_string(),
             ));
         }
-        if let Some(res) = parse_optional_resolution(args)? {
+        if let Some(res) = crate::h3_common::parse_optional_resolution(args)? {
             Resolution::try_from(res).map_err(|_| {
                 ToolError::Validation(format!("'resolution' must be 0-15, got {res}"))
             })?;
@@ -88,7 +88,7 @@ impl Tool for H3PolyfillTool {
             ToolError::Validation("missing required parameter 'input'".to_string())
         })?;
         let output = parse_optional_str(args, "output")?;
-        let res_u8 = parse_optional_resolution(args)?.unwrap_or(DEFAULT_RESOLUTION);
+        let res_u8 = crate::h3_common::parse_optional_resolution(args)?.unwrap_or(DEFAULT_RESOLUTION);
         let resolution = Resolution::try_from(res_u8).map_err(|_| {
             ToolError::Validation(format!("'resolution' must be 0-15, got {res_u8}"))
         })?;
@@ -165,7 +165,7 @@ impl Tool for H3PolyfillTool {
             let cell = CellIndex::try_from(cell_raw)
                 .map_err(|e| ToolError::Execution(format!("invalid H3 cell: {e}")))?;
             out.add_feature(
-                Some(Geometry::polygon(cell_polygon_ring(cell), Vec::new())),
+                Some(Geometry::polygon(crate::h3_common::cell_polygon_ring(cell), Vec::new())),
                 &[("h3", FieldValue::Text(cell.to_string()))],
             )
             .map_err(|e| ToolError::Execution(format!("failed building H3 feature: {e}")))?;
@@ -181,27 +181,6 @@ impl Tool for H3PolyfillTool {
         outputs.insert("cell_count".to_string(), json!(cells.len()));
         outputs.insert("skipped".to_string(), json!(skipped));
         Ok(ToolRunResult { outputs })
-    }
-}
-
-/// Parses the optional `resolution` parameter (a JSON number or numeric string).
-fn parse_optional_resolution(args: &ToolArgs) -> Result<Option<u8>, ToolError> {
-    match args.get("resolution") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s.trim().parse::<u8>().map(Some).map_err(|_| {
-            ToolError::Validation(format!("'resolution' must be an integer, got '{s}'"))
-        }),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .filter(|v| *v <= u8::MAX as u64)
-            .map(|v| Some(v as u8))
-            .ok_or_else(|| {
-                ToolError::Validation("'resolution' must be an integer 0-15".to_string())
-            }),
-        Some(_) => Err(ToolError::Validation(
-            "'resolution' must be a number when provided".to_string(),
-        )),
     }
 }
 
@@ -241,15 +220,6 @@ fn ring_to_linestring(ring: &Ring) -> geo::LineString {
     )
 }
 
-/// Builds the exterior ring (lon/lat coordinates) of an H3 cell's boundary,
-/// without the closing duplicate vertex (matching `Ring`).
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
-}
-
 /// Estimates (net polygon cells, bounding-box cells) in `f64` so 32-bit targets
 /// cannot overflow before `into_coverage()` runs.
 fn estimate_polygon_cells_f64(
@@ -273,6 +243,7 @@ fn estimate_polygon_cells_f64(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wbvector::Coord;
     use std::str::FromStr;
     use wbcore::{AllowAllCapabilities, ProgressSink};
 

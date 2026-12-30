@@ -99,6 +99,7 @@ impl Tool for EnforceRiverMonotonicityTool {
 
         ctx.progress.info("reading DEM and river lines");
         let mut dem = load_input_raster(surface)?;
+        let _band = crate::args_common::validated_band(args, "band", &dem)?;
         let layer = load_input_layer(input)?;
 
         let step = prm
@@ -313,14 +314,14 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(0.0);
+    let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(0.0);
     if !(tolerance >= 0.0 && tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "'tolerance' must be a finite number >= 0".to_string(),
         ));
     }
 
-    let sample_distance = parse_optional_f64(args, "sample_distance")?;
+    let sample_distance = crate::args_common::opt_f64(args, "sample_distance")?;
     if let Some(v) = sample_distance {
         if !(v > 0.0 && v.is_finite()) {
             return Err(ToolError::Validation(
@@ -329,7 +330,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     }
 
-    let band_1based = parse_optional_f64(args, "band")?
+    let band_1based = crate::args_common::opt_f64(args, "band")?
         .map(|v| v as i64)
         .unwrap_or(1);
     if band_1based < 1 {
@@ -349,22 +350,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

@@ -123,7 +123,7 @@ impl Tool for BuildSeamlinesTool {
         parse_method(args)?;
         parse_blend_type(args)?;
         for key in ["cell_size", "blend_width", "min_region_size"] {
-            if let Some(v) = parse_optional_f64(args, key)? {
+            if let Some(v) = crate::args_common::opt_f64(args, key)? {
                 if v < 0.0 {
                     return Err(ToolError::Validation(format!(
                         "'{key}' must be non-negative"
@@ -139,10 +139,10 @@ impl Tool for BuildSeamlinesTool {
         let output = parse_optional_str(args, "output")?;
         let method = parse_method(args)?;
         let blend_type = parse_blend_type(args)?;
-        let blend_width = parse_optional_f64(args, "blend_width")?.unwrap_or(0.0);
+        let blend_width = crate::args_common::opt_f64(args, "blend_width")?.unwrap_or(0.0);
         let ascending = parse_optional_bool(args, "sort_ascending")?.unwrap_or(true);
-        let band = (parse_optional_f64(args, "band")?.unwrap_or(1.0).max(1.0) as isize) - 1;
-        let min_region = parse_optional_f64(args, "min_region_size")?.unwrap_or(0.0) as usize;
+        let band = (crate::args_common::opt_f64(args, "band")?.unwrap_or(1.0).max(1.0) as isize) - 1;
+        let min_region = crate::args_common::opt_f64(args, "min_region_size")?.unwrap_or(0.0) as usize;
 
         ctx.progress
             .info(&format!("loading {} raster(s)", paths.len()));
@@ -188,7 +188,7 @@ impl Tool for BuildSeamlinesTool {
             .collect();
 
         // Analysis grid over the union extent.
-        let cell = parse_optional_f64(args, "cell_size")?.unwrap_or_else(|| {
+        let cell = crate::args_common::opt_f64(args, "cell_size")?.unwrap_or_else(|| {
             rasters
                 .iter()
                 .map(|r| r.cell_size_x.min(r.cell_size_y))
@@ -867,22 +867,6 @@ fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolE
         },
         Some(_) => Err(ToolError::Validation(format!(
             "parameter '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

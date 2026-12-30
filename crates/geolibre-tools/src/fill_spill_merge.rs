@@ -95,7 +95,7 @@ impl Tool for FillSpillMergeTool {
                 "missing required string parameter 'dem'".to_string(),
             ));
         }
-        let has_level = parse_optional_f64(args, "water_level")?.is_some();
+        let has_level = crate::args_common::opt_f64(args, "water_level")?.is_some();
         let has_raster = parse_optional_output(args, "surface_water")?.is_some();
         if !has_level && !has_raster {
             return Err(ToolError::Validation(
@@ -115,8 +115,8 @@ impl Tool for FillSpillMergeTool {
         let water_surface_out = parse_optional_output(args, "water_surface")?;
         let flood_extent_out = parse_optional_output(args, "flood_extent")?;
         let surface_water_path = parse_optional_output(args, "surface_water")?;
-        let water_level = parse_optional_f64(args, "water_level")?;
-        let ocean_level = parse_optional_f64(args, "ocean_level")?;
+        let water_level = crate::args_common::opt_f64(args, "water_level")?;
+        let ocean_level = crate::args_common::opt_f64(args, "ocean_level")?;
         let edge_outlet = parse_optional_bool(args, "edge_outlet")?.unwrap_or(true);
 
         let raster = load_input_raster(dem_path)?;
@@ -228,24 +228,6 @@ impl Tool for FillSpillMergeTool {
 
         ctx.progress.progress(1.0);
         Ok(ToolRunResult { outputs })
-    }
-}
-
-/// Parses an optional numeric parameter that may arrive as a JSON number or a
-/// numeric string (host UIs post strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
     }
 }
 

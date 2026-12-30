@@ -217,7 +217,8 @@ impl Tool for FenceDiagramTool {
                     // defined. Simply skipping undefined stations would bridge an
                     // interior hole in a surface, drawing a panel across ground the
                     // data does not cover.
-                    let mut runs: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>, bool)> = Vec::new();
+                    type PanelRun = (Vec<[f64; 3]>, Vec<[f64; 3]>, bool);
+                    let mut runs: Vec<PanelRun> = Vec::new();
                     let mut upper: Vec<[f64; 3]> = Vec::new();
                     let mut lower: Vec<[f64; 3]> = Vec::new();
                     let mut inverted = false;

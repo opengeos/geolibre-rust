@@ -260,7 +260,7 @@ where
     a[n * m + n] = 0.0;
     b[n] = 1.0;
 
-    let x = solve_linear(&mut a, &mut b, m)?;
+    let x = crate::common::solve_flat_linear_system(&a, &b, m)?;
     let prediction: f64 = (0..n).map(|i| x[i] * values[i]).sum();
     let variance = (c00 - (0..n).map(|i| x[i] * rhs(i)).sum::<f64>() - x[n]).max(0.0);
     Some((prediction, variance))
@@ -290,47 +290,6 @@ where
         rhs,
         c00,
     )
-}
-
-/// Gaussian elimination with partial pivoting. `None` when singular.
-fn solve_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
-    for col in 0..n {
-        let mut pivot = col;
-        for r in (col + 1)..n {
-            if a[r * n + col].abs() > a[pivot * n + col].abs() {
-                pivot = r;
-            }
-        }
-        if a[pivot * n + col].abs() < 1e-12 {
-            return None;
-        }
-        if pivot != col {
-            for k in 0..n {
-                a.swap(col * n + k, pivot * n + k);
-            }
-            b.swap(col, pivot);
-        }
-        let d = a[col * n + col];
-        for r in (col + 1)..n {
-            let f = a[r * n + col] / d;
-            if f == 0.0 {
-                continue;
-            }
-            for k in col..n {
-                a[r * n + k] -= f * a[col * n + k];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut acc = b[i];
-        for k in (i + 1)..n {
-            acc -= a[i * n + k] * x[k];
-        }
-        x[i] = acc / a[i * n + i];
-    }
-    Some(x)
 }
 
 pub(crate) fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {

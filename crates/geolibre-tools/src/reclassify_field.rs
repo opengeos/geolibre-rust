@@ -481,7 +481,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         ));
     }
 
-    let interval = parse_optional_f64(args, "interval")?;
+    let interval = crate::args_common::opt_f64(args, "interval")?;
     if method == Method::DefinedInterval {
         match interval {
             Some(d) if d > 0.0 => {}
@@ -493,7 +493,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     }
 
-    let std_dev_interval = parse_optional_f64(args, "std_dev_interval")?.unwrap_or(1.0);
+    let std_dev_interval = crate::args_common::opt_f64(args, "std_dev_interval")?.unwrap_or(1.0);
     if std_dev_interval <= 0.0 {
         return Err(ToolError::Validation(
             "'std_dev_interval' must be a positive number".to_string(),
@@ -514,22 +514,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         class_field,
         break_field,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {

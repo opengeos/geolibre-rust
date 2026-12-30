@@ -79,7 +79,7 @@ impl Tool for CalculateMissingZValuesTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
         parse_method(args)?;
-        parse_optional_f64(args, "placeholder")?;
+        crate::args_common::opt_f64(args, "placeholder")?;
         parse_optional_bool(args, "extrapolate")?;
         Ok(())
     }
@@ -87,7 +87,7 @@ impl Tool for CalculateMissingZValuesTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let placeholder = parse_optional_f64(args, "placeholder")?;
+        let placeholder = crate::args_common::opt_f64(args, "placeholder")?;
         let method = parse_method(args)?;
         let extrapolate = parse_optional_bool(args, "extrapolate")?.unwrap_or(false);
 
@@ -393,22 +393,6 @@ fn parse_method(args: &ToolArgs) -> Result<Method, ToolError> {
         Some("nearest") => Ok(Method::Nearest),
         Some(o) => Err(ToolError::Validation(format!(
             "'method' must be linear or nearest, got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

@@ -346,7 +346,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let page_length = parse_optional_f64(args, "page_length")?.ok_or_else(|| {
+    let page_length = crate::args_common::opt_f64(args, "page_length")?.ok_or_else(|| {
         ToolError::Validation("required parameter 'page_length' is missing".into())
     })?;
     if !(page_length > 0.0 && page_length.is_finite()) {
@@ -354,7 +354,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             "'page_length' must be a positive number".to_string(),
         ));
     }
-    let page_width = parse_optional_f64(args, "page_width")?.ok_or_else(|| {
+    let page_width = crate::args_common::opt_f64(args, "page_width")?.ok_or_else(|| {
         ToolError::Validation("required parameter 'page_width' is missing".into())
     })?;
     if !(page_width > 0.0 && page_width.is_finite()) {
@@ -362,7 +362,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             "'page_width' must be a positive number".to_string(),
         ));
     }
-    let overlap = match parse_optional_f64(args, "overlap")? {
+    let overlap = match crate::args_common::opt_f64(args, "overlap")? {
         None => 0.0,
         Some(v) if (0.0..1.0).contains(&v) => v,
         Some(_) => {
@@ -392,22 +392,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         orientation,
         start_page,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_i64(args: &ToolArgs, key: &str) -> Result<Option<i64>, ToolError> {
@@ -486,9 +470,9 @@ mod tests {
         // 1000 / 300 -> ceil = 4 pages.
         assert_eq!(out.outputs["page_count"], json!(4));
         assert_eq!(layer.features.len(), 4);
-        for i in 0..3 {
+        for (i, feat) in layer.features.iter().enumerate().take(3) {
             // Full interior pages: area = page_length * page_width.
-            let a = poly_area(layer.features[i].geometry.as_ref().unwrap());
+            let a = poly_area(feat.geometry.as_ref().unwrap());
             assert!(
                 (a - 300.0 * 100.0).abs() < 1e-6,
                 "page {i} area {a} unexpected"

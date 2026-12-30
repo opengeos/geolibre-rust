@@ -99,7 +99,7 @@ impl Tool for FindDwellLocationsTool {
         require_str(args, "input")?;
         require_str(args, "track_field")?;
         require_str(args, "time_field")?;
-        let d = parse_optional_f64(args, "distance_tolerance")?.ok_or_else(|| {
+        let d = crate::args_common::opt_f64(args, "distance_tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'distance_tolerance'".into())
         })?;
         if !d.is_finite() || d < 0.0 {
@@ -107,7 +107,7 @@ impl Tool for FindDwellLocationsTool {
                 "'distance_tolerance' must be zero or greater".into(),
             ));
         }
-        let t = parse_optional_f64(args, "time_tolerance")?.ok_or_else(|| {
+        let t = crate::args_common::opt_f64(args, "time_tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'time_tolerance'".into())
         })?;
         if !t.is_finite() || t < 0.0 {
@@ -124,10 +124,10 @@ impl Tool for FindDwellLocationsTool {
         let track_field = require_str(args, "track_field")?;
         let time_field = require_str(args, "time_field")?;
         let output = parse_optional_str(args, "output")?;
-        let dist_tol = parse_optional_f64(args, "distance_tolerance")?.ok_or_else(|| {
+        let dist_tol = crate::args_common::opt_f64(args, "distance_tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'distance_tolerance'".to_string())
         })?;
-        let time_tol = parse_optional_f64(args, "time_tolerance")?.ok_or_else(|| {
+        let time_tol = crate::args_common::opt_f64(args, "time_tolerance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'time_tolerance'".to_string())
         })?;
         let output_type = parse_output_type(args)?;
@@ -437,22 +437,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_output_type(args: &ToolArgs) -> Result<OutputType, ToolError> {

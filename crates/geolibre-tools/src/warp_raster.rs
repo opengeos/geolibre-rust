@@ -388,7 +388,7 @@ fn fit(
             }
         }
     }
-    let coeffs = solve(&mut ata, &mut atb).ok_or_else(|| {
+    let coeffs = crate::common::solve_linear_system(&ata, &atb).ok_or_else(|| {
         ToolError::Execution("GCP configuration is degenerate (singular fit)".into())
     })?;
     Ok(Poly {
@@ -404,44 +404,6 @@ fn design(x: f64, y: f64, terms: &[(u32, u32)]) -> Vec<f64> {
         .iter()
         .map(|&(px, py)| x.powi(px as i32) * y.powi(py as i32))
         .collect()
-}
-
-/// Gaussian elimination with partial pivoting; solves `a x = b` in place.
-#[allow(clippy::needless_range_loop)]
-fn solve(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> {
-    let n = b.len();
-    for col in 0..n {
-        // Pivot.
-        let mut piv = col;
-        for r in (col + 1)..n {
-            if a[r][col].abs() > a[piv][col].abs() {
-                piv = r;
-            }
-        }
-        if a[piv][col].abs() < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        // Eliminate.
-        for r in (col + 1)..n {
-            let f = a[r][col] / a[col][col];
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    // Back-substitute.
-    let mut x = vec![0.0; n];
-    for r in (0..n).rev() {
-        let mut s = b[r];
-        for c in (r + 1)..n {
-            s -= a[r][c] * x[c];
-        }
-        x[r] = s / a[r][r];
-    }
-    Some(x)
 }
 
 // ── Parameters ──────────────────────────────────────────────────────────────

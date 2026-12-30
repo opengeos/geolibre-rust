@@ -23,7 +23,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+use wbvector::{FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
@@ -144,7 +144,7 @@ impl Tool for TimeSeriesForecastTool {
             let series = &cube[ci * n_times..ci * n_times + n_times];
             let fc = forecast_cell(series, &prm);
             out.add_feature(
-                Some(Geometry::polygon(cell_polygon_ring(cells[ci]), Vec::new())),
+                Some(Geometry::polygon(crate::h3_common::cell_polygon_ring(cells[ci]), Vec::new())),
                 &[
                     ("h3", cells[ci].to_string().into()),
                     ("model", fc.model.into()),
@@ -357,7 +357,7 @@ fn poly_coeffs(series: &[f64], degree: usize) -> Vec<f64> {
             }
         }
     }
-    solve(&mut ata, &mut aty).unwrap_or_else(|| {
+    crate::common::solve_linear_system(&ata, &aty).unwrap_or_else(|| {
         // Fallback: constant = mean.
         let mut v = vec![0.0; m];
         v[0] = series.iter().sum::<f64>() / n as f64;
@@ -373,40 +373,6 @@ fn eval_poly(coeffs: &[f64], x: f64) -> f64 {
         .sum()
 }
 
-#[allow(clippy::needless_range_loop)]
-fn solve(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> {
-    let n = b.len();
-    for col in 0..n {
-        let mut piv = col;
-        for r in (col + 1)..n {
-            if a[r][col].abs() > a[piv][col].abs() {
-                piv = r;
-            }
-        }
-        if a[piv][col].abs() < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        for r in (col + 1)..n {
-            let f = a[r][col] / a[col][col];
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for r in (0..n).rev() {
-        let mut s = b[r];
-        for c in (r + 1)..n {
-            s -= a[r][c] * x[c];
-        }
-        x[r] = s / a[r][r];
-    }
-    Some(x)
-}
-
 fn rmse(pred: &[f64], actual: &[f64]) -> f64 {
     let n = pred.len().min(actual.len());
     if n == 0 {
@@ -417,13 +383,6 @@ fn rmse(pred: &[f64], actual: &[f64]) -> f64 {
 }
 
 // ── H3 / time helpers ───────────────────────────────────────────────────────
-
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
-}
 
 fn point_lnglat(geom: &Geometry) -> Option<(f64, f64)> {
     match geom {

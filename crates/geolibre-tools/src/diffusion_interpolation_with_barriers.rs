@@ -47,8 +47,6 @@ use wbvector::{Coord, Geometry};
 use crate::common::{parse_optional_output, write_or_store_output};
 use crate::vector_common::{load_input_layer, parse_optional_str};
 
-/// Mean Earth radius (metres) for the local equirectangular projection.
-const EARTH_R: f64 = 6_371_000.0;
 const OUT_NODATA: f64 = -9999.0;
 /// Hard cap on grid dimensions to keep a single run tractable.
 const MAX_DIM: usize = 4000;
@@ -218,14 +216,8 @@ impl Tool for DiffusionInterpolationWithBarriersTool {
         // ── Local metre projection for a geographic CRS; identity otherwise ──
         let epsg = prm.epsg.or_else(|| layer.crs_epsg());
         let geographic = epsg == Some(4326);
-        let (kx, ky) = if geographic {
-            let lat0 = 0.5 * (nymin + nymax);
-            let ky = EARTH_R * std::f64::consts::PI / 180.0;
-            let kx = ky * lat0.to_radians().cos().max(1e-9);
-            (kx, ky)
-        } else {
-            (1.0, 1.0)
-        };
+        let lat_mid = 0.5 * (nymin + nymax);
+        let (kx, ky) = crate::common::crs_metric_scales(epsg, lat_mid);
         let (lon0, lat0) = (nxmin, nymin); // projection origin (native)
         let fwd_x = |x: f64| (x - lon0) * kx;
         let fwd_y = |y: f64| (y - lat0) * ky;

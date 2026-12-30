@@ -33,9 +33,10 @@ use wbcore::{
 };
 use wbvector::Geometry;
 
+use crate::args_common::opt_f64 as parse_optional_f64;
 use crate::simplify_shared_edges::{
-    parse_optional_bool, parse_optional_f64, simplify_geometry_unconstrained,
-    simplify_line_network, simplify_polygon_coverage, CoverageSimplifyOptions,
+    parse_optional_bool, simplify_geometry_unconstrained, simplify_line_network,
+    simplify_polygon_coverage, CoverageSimplifyOptions,
 };
 use crate::vector_common::{load_input_layer, write_or_store_layer};
 
@@ -420,9 +421,8 @@ mod tests {
         let input = memory_store::make_vector_memory_path(&memory_store::put_vector(layer));
 
         let (_out, result) = run_tool(json!({ "input": input, "tolerance": 2.0 }));
-        for idx in 0..2 {
-            let Geometry::LineString(coords) = result.features[idx].geometry.as_ref().unwrap()
-            else {
+        for (idx, feat) in result.features.iter().enumerate().take(2) {
+            let Geometry::LineString(coords) = feat.geometry.as_ref().unwrap() else {
                 panic!("expected linestring");
             };
             assert!(

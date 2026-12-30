@@ -19,7 +19,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+use wbvector::{FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
@@ -124,7 +124,7 @@ impl Tool for H3ToVectorTool {
             attrs.push((h3_out, FieldValue::Text(cell.to_string())));
 
             out.add_feature(
-                Some(Geometry::polygon(cell_polygon_ring(cell), Vec::new())),
+                Some(Geometry::polygon(crate::h3_common::cell_polygon_ring(cell), Vec::new())),
                 &attrs,
             )
             .map_err(|e| ToolError::Execution(format!("failed building H3 feature: {e}")))?;
@@ -139,15 +139,6 @@ impl Tool for H3ToVectorTool {
         outputs.insert("skipped".to_string(), json!(skipped));
         Ok(ToolRunResult { outputs })
     }
-}
-
-/// Builds the exterior ring (lon/lat coordinates) of an H3 cell's boundary,
-/// without the closing duplicate vertex (matching `Ring`).
-fn cell_polygon_ring(cell: CellIndex) -> Vec<Coord> {
-    cell.boundary()
-        .iter()
-        .map(|ll| Coord::xy(ll.lng(), ll.lat()))
-        .collect()
 }
 
 #[cfg(test)]

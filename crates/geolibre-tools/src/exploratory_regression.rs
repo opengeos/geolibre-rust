@@ -867,29 +867,29 @@ fn parse_params(args: &ToolArgs, n_candidates: usize) -> Result<Params, ToolErro
         )));
     }
 
-    let max_coef_p = parse_optional_f64(args, "max_coef_p")?.unwrap_or(0.05);
+    let max_coef_p = crate::args_common::opt_f64(args, "max_coef_p")?.unwrap_or(0.05);
     if max_coef_p <= 0.0 || max_coef_p > 1.0 {
         return Err(ToolError::Validation(
             "'max_coef_p' must be in (0, 1]".to_string(),
         ));
     }
-    let min_adj_r2 = parse_optional_f64(args, "min_adj_r2")?.unwrap_or(0.5);
+    let min_adj_r2 = crate::args_common::opt_f64(args, "min_adj_r2")?.unwrap_or(0.5);
     if min_adj_r2 > 1.0 || min_adj_r2.is_nan() {
         return Err(ToolError::Validation(
             "'min_adj_r2' must be <= 1".to_string(),
         ));
     }
-    let max_vif = parse_optional_f64(args, "max_vif")?.unwrap_or(7.5);
+    let max_vif = crate::args_common::opt_f64(args, "max_vif")?.unwrap_or(7.5);
     if max_vif < 1.0 || max_vif.is_nan() {
         return Err(ToolError::Validation("'max_vif' must be >= 1".to_string()));
     }
-    let min_jb_p = parse_optional_f64(args, "min_jb_p")?.unwrap_or(0.1);
+    let min_jb_p = crate::args_common::opt_f64(args, "min_jb_p")?.unwrap_or(0.1);
     if !(0.0..=1.0).contains(&min_jb_p) {
         return Err(ToolError::Validation(
             "'min_jb_p' must be in [0, 1]".to_string(),
         ));
     }
-    let min_moran_p = parse_optional_f64(args, "min_moran_p")?.unwrap_or(0.1);
+    let min_moran_p = crate::args_common::opt_f64(args, "min_moran_p")?.unwrap_or(0.1);
     if !(0.0..=1.0).contains(&min_moran_p) {
         return Err(ToolError::Validation(
             "'min_moran_p' must be in [0, 1]".to_string(),
@@ -932,22 +932,6 @@ fn parse_candidate_fields(args: &ToolArgs) -> Result<Vec<String>, ToolError> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect())
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {

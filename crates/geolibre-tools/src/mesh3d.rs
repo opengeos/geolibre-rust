@@ -128,7 +128,8 @@ pub(crate) fn topology(tris: &[Tri]) -> MeshTopology {
 pub(crate) fn boundary_loops(tris: &[Tri]) -> Vec<Vec<[f64; 3]>> {
     // Collect directed boundary edges, keeping real coordinates alongside keys
     // so the emitted loop carries unquantised positions.
-    let mut next: BTreeMap<VKey, Vec<([f64; 3], [f64; 3])>> = BTreeMap::new();
+    type DirectedEdge = ([f64; 3], [f64; 3]);
+    let mut next: BTreeMap<VKey, Vec<DirectedEdge>> = BTreeMap::new();
     for (key, uses) in edge_map(tris) {
         if uses.len() != 1 {
             continue;
@@ -152,10 +153,7 @@ pub(crate) fn boundary_loops(tris: &[Tri]) -> Vec<Vec<[f64; 3]>> {
     while let Some((&start_key, _)) = next.iter().find(|(_, v)| !v.is_empty()) {
         let mut ring: Vec<[f64; 3]> = Vec::new();
         let mut cursor = start_key;
-        loop {
-            let Some(bucket) = next.get_mut(&cursor) else {
-                break;
-            };
+        while let Some(bucket) = next.get_mut(&cursor) {
             let Some((p, q)) = bucket.pop() else { break };
             ring.push(p);
             cursor = vkey(q);

@@ -443,7 +443,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             }
         },
     };
-    let k = match parse_optional_f64(args, "k")? {
+    let k = match crate::args_common::opt_f64(args, "k")? {
         None => 8,
         Some(v) if v >= 1.0 => v as usize,
         Some(v) => {
@@ -452,13 +452,13 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let search_radius = parse_optional_f64(args, "search_radius")?.unwrap_or(0.0);
+    let search_radius = crate::args_common::opt_f64(args, "search_radius")?.unwrap_or(0.0);
     if neighbourhood == Neighbourhood::DistanceBand && search_radius <= 0.0 {
         return Err(ToolError::Validation(
             "'distance_band' neighbourhood requires a positive 'search_radius'".to_string(),
         ));
     }
-    let time_window = match parse_optional_f64(args, "time_window")? {
+    let time_window = match crate::args_common::opt_f64(args, "time_window")? {
         None => None,
         Some(v) if v > 0.0 => Some(v),
         Some(v) => {
@@ -491,22 +491,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         time_window,
         flag_field,
     })
-}
-
-/// Parses an optional numeric parameter accepting a JSON number OR a numeric
-/// string (host UIs post everything as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s.trim().parse::<f64>().map(Some).map_err(|_| {
-            ToolError::Validation(format!("parameter '{key}' must be a number, got '{s}'"))
-        }),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

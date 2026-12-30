@@ -757,50 +757,6 @@ fn report_csv(diag: &Diagnostics, family: Family, n: usize, p: usize) -> String 
 
 // ── Linear algebra (shared with GWR's solver) ───────────────────────────────────
 
-/// Solves the small dense system `a x = b` by Gaussian elimination with partial
-/// pivoting. Returns `None` if `a` is singular.
-#[allow(clippy::needless_range_loop)]
-pub fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
-    let n = b_in.len();
-    let mut a: Vec<Vec<f64>> = a_in.to_vec();
-    let mut b = b_in.to_vec();
-    for col in 0..n {
-        let mut piv = col;
-        let mut best = a[col][col].abs();
-        for r in col + 1..n {
-            if a[r][col].abs() > best {
-                best = a[r][col].abs();
-                piv = r;
-            }
-        }
-        if best < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        let d = a[col][col];
-        for r in col + 1..n {
-            let f = a[r][col] / d;
-            if f == 0.0 {
-                continue;
-            }
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for c in i + 1..n {
-            s -= a[i][c] * x[c];
-        }
-        x[i] = s / a[i][i];
-    }
-    Some(x)
-}
-
 /// Inverts a small dense matrix by solving against each identity column.
 #[allow(clippy::needless_range_loop)]
 pub fn invert(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
@@ -1028,6 +984,10 @@ fn parse_family(args: &ToolArgs) -> Result<Family, ToolError> {
             "unknown family '{other}' (expected gaussian, poisson or logistic)"
         ))),
     }
+}
+
+pub fn solve(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
+    crate::common::solve_linear_system(a_in, b_in)
 }
 
 #[cfg(test)]

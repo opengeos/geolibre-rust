@@ -178,7 +178,7 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let segment_length = parse_optional_f64(args, "segment_length")?;
+    let segment_length = crate::args_common::opt_f64(args, "segment_length")?;
     if let Some(v) = segment_length {
         if !(v > 0.0 && v.is_finite()) {
             return Err(ToolError::Validation(
@@ -186,7 +186,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             ));
         }
     }
-    let iterations = match parse_optional_f64(args, "iterations")? {
+    let iterations = match crate::args_common::opt_f64(args, "iterations")? {
         None => 3,
         Some(v) if v.fract() == 0.0 && (1.0..=8.0).contains(&v) => v as usize,
         Some(_) => {
@@ -197,22 +197,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     };
     let preserve_area = parse_optional_bool(args, "preserve_area")?.unwrap_or(true);
     Ok(Params { segment_length, iterations, preserve_area })
-}
-
-/// Parses an optional numeric parameter, accepting a JSON number or a numeric
-/// string (host UIs often post form values as strings).
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s.trim().parse::<f64>().map(Some).map_err(|_| {
-            ToolError::Validation(format!("parameter '{key}' must be a number"))
-        }),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 /// Parses an optional boolean parameter, accepting a JSON bool or a

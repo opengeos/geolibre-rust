@@ -285,9 +285,9 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let margin_along = parse_optional_f64(args, "margin_along")?.unwrap_or(1.0);
-    let margin_across = parse_optional_f64(args, "margin_across")?.unwrap_or(1.0);
-    let min_angle = parse_optional_f64(args, "min_angle")?.unwrap_or(15.0);
+    let margin_along = crate::args_common::opt_f64(args, "margin_along")?.unwrap_or(1.0);
+    let margin_across = crate::args_common::opt_f64(args, "margin_across")?.unwrap_or(1.0);
+    let min_angle = crate::args_common::opt_f64(args, "min_angle")?.unwrap_or(15.0);
     // NaN must be rejected explicitly: `NaN <= 0.0` is false, so a bare
     // positivity test lets "nan"/"inf" through and every mask ring comes out
     // with non-finite coordinates.
@@ -310,22 +310,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         margin_across,
         min_angle,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn required_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {

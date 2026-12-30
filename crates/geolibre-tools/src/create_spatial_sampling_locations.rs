@@ -34,7 +34,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
+use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
@@ -146,7 +146,7 @@ impl Tool for CreateSpatialSamplingLocationsTool {
         // Collect polygon features (each remembered so strata can be built).
         let mut parts: Vec<(usize, MultiPolygon)> = Vec::new();
         for (idx, f) in layer.features.iter().enumerate() {
-            if let Some(mp) = f.geometry.as_ref().and_then(to_multipolygon) {
+            if let Some(mp) = f.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) {
                 if mp.unsigned_area() > 0.0 {
                     parts.push((idx, mp));
                 }
@@ -615,38 +615,6 @@ fn bbox(mp: &MultiPolygon) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts
-                .iter()
-                .map(|(ext, ints)| rings_to_polygon(ext, ints))
-                .collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 fn field_value_string(v: &FieldValue) -> String {
     match v {
         FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s) => s.clone(),
@@ -769,9 +737,9 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let bin_size = parse_optional_f64(args, "bin_size")?.unwrap_or(0.0);
+    let bin_size = crate::args_common::opt_f64(args, "bin_size")?.unwrap_or(0.0);
     let num_clusters = parse_optional_u64(args, "num_clusters")?.unwrap_or(10) as usize;
-    let min_distance = parse_optional_f64(args, "min_distance")?.unwrap_or(0.0);
+    let min_distance = crate::args_common::opt_f64(args, "min_distance")?.unwrap_or(0.0);
     let seed = parse_optional_u64(args, "seed")?.unwrap_or(1);
 
     if matches!(method, Method::Systematic | Method::Cluster)
@@ -799,22 +767,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         min_distance,
         seed,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {

@@ -22,8 +22,8 @@
 use std::collections::BTreeMap;
 
 use geo::{
-    Area, BooleanOps, BoundingRect, Coord as GeoCoord, Euclidean, Length, LineString,
-    MultiLineString, MultiPolygon, Polygon,
+    Area, BooleanOps, BoundingRect, Coord as GeoCoord, Euclidean, Length,
+    MultiLineString, MultiPolygon,
 };
 use rstar::{RTree, RTreeObject, AABB};
 use serde_json::{json, Value};
@@ -31,7 +31,7 @@ use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
     ToolRunResult,
 };
-use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
+use wbvector::{FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 use crate::vector_common::{
     geometry_contains_point, load_input_layer, parse_optional_str, to_multilinestring,
@@ -339,7 +339,7 @@ impl Tool for SummarizeWithinTool {
             let Some(zgeom) = zf.geometry.as_ref() else {
                 continue;
             };
-            let Some(zpoly) = to_multipolygon(zgeom) else {
+            let Some(zpoly) = crate::vector_common::to_multipolygon(zgeom) else {
                 continue; // non-areal zone feature: nothing to summarize into
             };
             let zbox = zpoly.bounding_rect();
@@ -445,7 +445,7 @@ fn build_src_feat(
 ) -> Option<SrcFeat> {
     match kind {
         SummaryKind::Polygon => {
-            let mp = to_multipolygon(geom)?;
+            let mp = crate::vector_common::to_multipolygon(geom)?;
             let total = mp.unsigned_area();
             let bbox = mp.bounding_rect();
             Some(SrcFeat {
@@ -642,35 +642,6 @@ fn parse_fields(args: &ToolArgs) -> Result<Vec<(String, Stat)>, ToolError> {
 
 // ── geo <-> wbvector conversion ──────────────────────────────────────────────
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,7 +669,7 @@ mod tests {
             ],
             vec![],
         );
-        let zone = to_multipolygon(&zone_geom).unwrap();
+        let zone = crate::vector_common::to_multipolygon(&zone_geom).unwrap();
         let line = Geometry::LineString(vec![Coord::xy(-5.0, 5.0), Coord::xy(15.0, 5.0)]);
         let sf = build_src_feat(&line, SummaryKind::Line, vec![], None).unwrap();
         let (weight, length) = overlap(&zone, &zone_geom, &sf, SummaryKind::Line).unwrap();

@@ -588,7 +588,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         Some(s) => LineType::parse(s)?,
         None => LineType::Geodesic,
     };
-    let vertex_spacing = parse_optional_f64(args, "vertex_spacing")?;
+    let vertex_spacing = crate::args_common::opt_f64(args, "vertex_spacing")?;
     if let Some(vs) = vertex_spacing {
         if !(vs.is_finite() && vs > 0.0) {
             return Err(ToolError::Validation(
@@ -646,22 +646,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {

@@ -102,7 +102,7 @@ impl Tool for OptimalCorridorConnectionsTool {
         require_str(args, "input")?;
         parse_neighbor_option(args)?;
         for key in ["corridor_width", "cell_size"] {
-            if let Some(v) = parse_optional_f64(args, key)? {
+            if let Some(v) = crate::args_common::opt_f64(args, key)? {
                 // The finite check comes first: `NaN <= 0.0` is false, so a NaN
                 // would otherwise pass and then saturate the `as usize` casts.
                 if !v.is_finite() || v <= 0.0 {
@@ -165,7 +165,7 @@ impl Tool for OptimalCorridorConnectionsTool {
                     ));
                 }
                 // Pad so corridors are not clipped at the very edge.
-                let cell = parse_optional_f64(args, "cell_size")?
+                let cell = crate::args_common::opt_f64(args, "cell_size")?
                     .unwrap_or_else(|| ((max_x - min_x).max(max_y - min_y) / 200.0).max(1e-9));
                 let pad = cell * 5.0;
                 let (min_x, min_y) = (min_x - pad, min_y - pad);
@@ -213,7 +213,7 @@ impl Tool for OptimalCorridorConnectionsTool {
         };
         let rows = grid.rows;
         let cols = grid.cols;
-        let width = parse_optional_f64(args, "corridor_width")?
+        let width = crate::args_common::opt_f64(args, "corridor_width")?
             .unwrap_or_else(|| 10.0 * grid.cell_size_x.max(grid.cell_size_y));
 
         // Impassable cells: barrier polygons plus cost NoData.
@@ -698,22 +698,6 @@ fn parse_neighbor_option(args: &ToolArgs) -> Result<NeighborOption, ToolError> {
         Some("all_pairs") => Ok(NeighborOption::AllPairs),
         Some(o) => Err(ToolError::Validation(format!(
             "'neighbor_option' must be 'spanning_tree' or 'all_pairs', got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

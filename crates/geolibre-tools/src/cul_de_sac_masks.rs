@@ -107,7 +107,7 @@ impl Tool for CulDeSacMasksTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
         for (k, must_be_positive) in [("reference_scale", true), ("symbol_width", true)] {
-            let v = parse_optional_f64(args, k)?.ok_or_else(|| {
+            let v = crate::args_common::opt_f64(args, k)?.ok_or_else(|| {
                 ToolError::Validation(format!("missing required parameter '{k}'"))
             })?;
             if !v.is_finite() || (must_be_positive && v <= 0.0) {
@@ -116,7 +116,7 @@ impl Tool for CulDeSacMasksTool {
                 )));
             }
         }
-        if let Some(m) = parse_optional_f64(args, "margin")? {
+        if let Some(m) = crate::args_common::opt_f64(args, "margin")? {
             if !m.is_finite() || m < 0.0 {
                 return Err(ToolError::Validation(
                     "'margin' must be zero or greater".to_string(),
@@ -125,7 +125,7 @@ impl Tool for CulDeSacMasksTool {
         }
         parse_attributes(args)?;
         parse_page_unit(args)?;
-        if let Some(u) = parse_optional_f64(args, "map_units_per_meter")? {
+        if let Some(u) = crate::args_common::opt_f64(args, "map_units_per_meter")? {
             if !u.is_finite() || u <= 0.0 {
                 return Err(ToolError::Validation(
                     "'map_units_per_meter' must be greater than 0".to_string(),
@@ -138,16 +138,16 @@ impl Tool for CulDeSacMasksTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
-        let scale = parse_optional_f64(args, "reference_scale")?.ok_or_else(|| {
+        let scale = crate::args_common::opt_f64(args, "reference_scale")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'reference_scale'".to_string())
         })?;
-        let symbol_width = parse_optional_f64(args, "symbol_width")?.ok_or_else(|| {
+        let symbol_width = crate::args_common::opt_f64(args, "symbol_width")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'symbol_width'".to_string())
         })?;
-        let margin = parse_optional_f64(args, "margin")?.unwrap_or(0.0);
+        let margin = crate::args_common::opt_f64(args, "margin")?.unwrap_or(0.0);
         let page_unit_metres = parse_page_unit(args)?;
-        let map_units_per_meter = parse_optional_f64(args, "map_units_per_meter")?.unwrap_or(1.0);
-        let tolerance = parse_optional_f64(args, "tolerance")?.unwrap_or(0.001);
+        let map_units_per_meter = crate::args_common::opt_f64(args, "map_units_per_meter")?.unwrap_or(1.0);
+        let tolerance = crate::args_common::opt_f64(args, "tolerance")?.unwrap_or(0.001);
         let keep_all_attrs = parse_attributes(args)?;
 
         let layer = load_input_layer(input)?;
@@ -307,22 +307,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 /// Metres per page unit.

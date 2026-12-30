@@ -131,7 +131,7 @@ impl Tool for InterpolateFromSpatiotemporalPointsTool {
         parse_method(args)?;
         parse_time_step(args)?;
         for (k, lo) in [("cell_size", 0.0), ("power", 0.0)] {
-            if let Some(v) = parse_optional_f64(args, k)? {
+            if let Some(v) = crate::args_common::opt_f64(args, k)? {
                 if !v.is_finite() || v <= lo {
                     return Err(ToolError::Validation(format!(
                         "'{k}' must be greater than {lo}"
@@ -140,7 +140,7 @@ impl Tool for InterpolateFromSpatiotemporalPointsTool {
             }
         }
         for k in ["neighbors", "min_points"] {
-            if let Some(v) = parse_optional_f64(args, k)? {
+            if let Some(v) = crate::args_common::opt_f64(args, k)? {
                 if !v.is_finite() || v < 1.0 {
                     return Err(ToolError::Validation(format!("'{k}' must be at least 1")));
                 }
@@ -156,9 +156,9 @@ impl Tool for InterpolateFromSpatiotemporalPointsTool {
         let output = parse_optional_output(args, "output")?;
         let method = parse_method(args)?;
         let step = parse_time_step(args)?;
-        let power = parse_optional_f64(args, "power")?.unwrap_or(2.0);
-        let neighbors = parse_optional_f64(args, "neighbors")?.unwrap_or(8.0) as usize;
-        let min_points = parse_optional_f64(args, "min_points")?.unwrap_or(3.0) as usize;
+        let power = crate::args_common::opt_f64(args, "power")?.unwrap_or(2.0);
+        let neighbors = crate::args_common::opt_f64(args, "neighbors")?.unwrap_or(8.0) as usize;
+        let min_points = crate::args_common::opt_f64(args, "min_points")?.unwrap_or(3.0) as usize;
 
         let layer = load_input_layer(input)?;
         for f in [value_field, time_field] {
@@ -180,7 +180,7 @@ impl Tool for InterpolateFromSpatiotemporalPointsTool {
                 continue;
             };
             let (Some((x, y)), Some(v), Some(t)) =
-                (point_xy(geom), vv.as_f64(), parse_time_value(&tv))
+                (point_xy(geom), vv.as_f64(), parse_time_value(tv))
             else {
                 continue;
             };
@@ -200,7 +200,7 @@ impl Tool for InterpolateFromSpatiotemporalPointsTool {
             |(a, b, c, d), (x, y, _, _)| (a.min(*x), b.min(*y), c.max(*x), d.max(*y)),
         );
         let span = (max_x - min_x).max(max_y - min_y).max(f64::EPSILON);
-        let cell = parse_optional_f64(args, "cell_size")?.unwrap_or(span / 50.0);
+        let cell = crate::args_common::opt_f64(args, "cell_size")?.unwrap_or(span / 50.0);
         // Compute the grid size in f64 and reject before casting: a huge
         // extent-to-cell ratio saturates the `as usize` cast, which would make
         // the guard below pass on a nonsense value.
@@ -454,22 +454,6 @@ fn parse_time_step(args: &ToolArgs) -> Result<TimeStep, ToolError> {
         Some("yearly") => Ok(TimeStep::Yearly),
         Some(o) => Err(ToolError::Validation(format!(
             "'time_step' must be daily/weekly/monthly/quarterly/yearly, got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

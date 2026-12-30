@@ -573,50 +573,7 @@ fn fit_trend(
     if used < terms {
         return None;
     }
-    solve_linear(ata, atb)
-}
-
-/// Solves a small dense linear system by Gaussian elimination with partial
-/// pivoting. Returns `None` if the matrix is singular.
-#[allow(clippy::needless_range_loop)]
-fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    for col in 0..n {
-        // Partial pivot.
-        let mut piv = col;
-        let mut best = a[col][col].abs();
-        for r in (col + 1)..n {
-            if a[r][col].abs() > best {
-                best = a[r][col].abs();
-                piv = r;
-            }
-        }
-        if best < 1e-12 {
-            return None;
-        }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        let pivot = a[col][col];
-        for r in (col + 1)..n {
-            let f = a[r][col] / pivot;
-            if f == 0.0 {
-                continue;
-            }
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for c in (i + 1)..n {
-            s -= a[i][c] * x[c];
-        }
-        x[i] = s / a[i][i];
-    }
-    Some(x)
+    crate::common::solve_linear_system(&ata, &atb)
 }
 
 /// Centre/scale so normalized coordinates are ~O(1) (conditioning for the

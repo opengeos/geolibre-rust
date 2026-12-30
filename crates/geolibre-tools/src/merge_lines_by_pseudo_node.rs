@@ -189,27 +189,24 @@ impl Tool for MergeLinesByPseudoNodeTool {
 
             // Extend forward from the tail node (the current tail segment is
             // `tail_line`, so `next_link` skips it and finds the continuation).
-            loop {
-                match next_link(tail, tail_line, &incidence, &used, &dissolve_key, &seed_key) {
-                    Some((nl, other_end)) => {
-                        used[nl] = true;
-                        members.push(nl);
-                        // Append nl's coords oriented to continue from `tail`.
-                        let (na, nb) = ends[nl];
-                        if other_end == 0 {
-                            // nl starts at `tail`: append its tail-ward coords.
-                            append_skip_first(&mut coords, &lines[nl].coords, false);
-                            tail = nb;
-                        } else {
-                            append_skip_first(&mut coords, &lines[nl].coords, true);
-                            tail = na;
-                        }
-                        tail_line = nl;
-                        if tail == head {
-                            break; // closed loop
-                        }
-                    }
-                    None => break,
+            while let Some((nl, other_end)) =
+                next_link(tail, tail_line, &incidence, &used, &dissolve_key, &seed_key)
+            {
+                used[nl] = true;
+                members.push(nl);
+                // Append nl's coords oriented to continue from `tail`.
+                let (na, nb) = ends[nl];
+                if other_end == 0 {
+                    // nl starts at `tail`: append its tail-ward coords.
+                    append_skip_first(&mut coords, &lines[nl].coords, false);
+                    tail = nb;
+                } else {
+                    append_skip_first(&mut coords, &lines[nl].coords, true);
+                    tail = na;
+                }
+                tail_line = nl;
+                if tail == head {
+                    break; // closed loop
                 }
             }
             // Extend backward from the head node (prepend).
@@ -431,7 +428,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let snap_tolerance = parse_optional_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
+    let snap_tolerance = crate::args_common::opt_f64(args, "snap_tolerance")?.unwrap_or(1e-6);
     if !(snap_tolerance > 0.0 && snap_tolerance.is_finite()) {
         return Err(ToolError::Validation(
             "parameter 'snap_tolerance' must be a positive number".to_string(),
@@ -441,22 +438,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         dissolve_fields,
         snap_tolerance,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn field_value_string(v: &FieldValue) -> String {

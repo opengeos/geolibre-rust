@@ -127,17 +127,25 @@ impl Tool for PathDistanceTool {
         let prm = parse_params(args)?;
 
         let source = load_input_raster(source_path)?;
+        let band = crate::args_common::validated_band(args, "band", &source)?;
         let rows = source.rows;
         let cols = source.cols;
         let n = rows * cols;
-        let band = prm.band;
 
         let cost = match &prm.cost_path {
-            Some(p) => Some(load_input_raster(p)?),
+            Some(p) => {
+                let r = load_input_raster(p)?;
+                crate::args_common::validated_band(args, "band", &r)?;
+                Some(r)
+            }
             None => None,
         };
         let surface = match &prm.surface_path {
-            Some(p) => Some(load_input_raster(p)?),
+            Some(p) => {
+                let r = load_input_raster(p)?;
+                crate::args_common::validated_band(args, "band", &r)?;
+                Some(r)
+            }
             None => None,
         };
         for (name, r) in [("cost", &cost), ("surface", &surface)] {
@@ -185,8 +193,7 @@ impl Tool for PathDistanceTool {
 
         ctx.progress.info("accumulating path distance from source");
 
-        let cx = source.cell_size_x;
-        let cy = source.cell_size_y;
+        let (cx, cy) = crate::common::raster_metric_cell_sizes(&source);
         let d_diag = (cx * cx + cy * cy).sqrt();
         let neigh: [(isize, isize, f64); 8] = [
             (-1, 0, cy),
@@ -344,7 +351,6 @@ struct Params {
     slope_factor: f64,
     zero_factor: f64,
     max_slope: f64,
-    band: isize,
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
@@ -367,6 +373,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
+    let _ = crate::args_common::band_index(args, "band")?;
     Ok(Params {
         cost_path,
         surface_path,
@@ -374,7 +381,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         slope_factor: f64_param(args, "slope_factor")?.unwrap_or(1.0),
         zero_factor: f64_param(args, "zero_factor")?.unwrap_or(0.1),
         max_slope: f64_param(args, "max_slope")?.unwrap_or(30.0),
-        band: args.get("band").and_then(Value::as_u64).unwrap_or(1).max(1) as isize - 1,
     })
 }
 
@@ -554,7 +560,6 @@ mod tests {
             slope_factor: 1.0,
             zero_factor: 0.1,
             max_slope: 30.0,
-            band: 0,
         }
     }
 

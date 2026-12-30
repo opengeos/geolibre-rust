@@ -184,6 +184,12 @@ impl Tool for EmpiricalBayesianKrigingTool {
         }
 
         points = dedupe_points(points);
+        if points.len() < 8 {
+            return Err(ToolError::Execution(format!(
+                "need at least 8 distinct point location(s) with a numeric '{field}' value, found {}",
+                points.len()
+            )));
+        }
 
         if matches!(prm.transform, Transform::LogEmpirical) {
             if points.iter().any(|p| p.v <= 0.0) {
@@ -317,31 +323,57 @@ fn point_xy(geom: &Geometry) -> Option<(f64, f64)> {
     }
 }
 
-/// Merges bit-exact coincident points (same x,y) by averaging their value, in a
-/// stable coordinate-sorted pass so the result — and everything downstream —
-/// is independent of the input feature order and of hash-map iteration order
-/// (required for the determinism guarantee: same seed -> identical raster).
+/// Merges coincident points (exact or within `COINCIDENT_TOL`, including
+/// `-0.0` vs `+0.0`) by averaging their coordinates and values, in a
+/// deterministic coordinate-sorted pass so the result — and everything
+/// downstream — is independent of input feature order.
+const COINCIDENT_TOL: f64 = 1e-9;
+
 fn dedupe_points(mut pts: Vec<Pt>) -> Vec<Pt> {
-    pts.sort_by(|a, b| (a.x.to_bits(), a.y.to_bits()).cmp(&(b.x.to_bits(), b.y.to_bits())));
-    let mut out: Vec<Pt> = Vec::with_capacity(pts.len());
-    let mut i = 0;
-    while i < pts.len() {
-        let mut j = i + 1;
-        let mut sum = pts[i].v;
-        let mut cnt = 1usize;
-        while j < pts.len() && pts[j].x == pts[i].x && pts[j].y == pts[i].y {
-            sum += pts[j].v;
-            cnt += 1;
-            j += 1;
+    for p in &mut pts {
+        if p.x == 0.0 {
+            p.x = 0.0;
         }
-        out.push(Pt {
-            x: pts[i].x,
-            y: pts[i].y,
-            v: sum / cnt as f64,
-        });
-        i = j;
+        if p.y == 0.0 {
+            p.y = 0.0;
+        }
     }
-    out
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    let tol2 = COINCIDENT_TOL * COINCIDENT_TOL;
+    let mut groups: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(pts.len());
+    for p in pts {
+        // Points are sorted by x; only groups whose mean x is within
+        // COINCIDENT_TOL can match, so scan backwards from the tail.
+        let mut merged = false;
+        for g in groups.iter_mut().rev() {
+            let gx = g.0 / g.3 as f64;
+            if p.x - gx > COINCIDENT_TOL {
+                break;
+            }
+            let gy = g.1 / g.3 as f64;
+            let dx = p.x - gx;
+            let dy = p.y - gy;
+            if dx * dx + dy * dy <= tol2 {
+                g.0 += p.x;
+                g.1 += p.y;
+                g.2 += p.v;
+                g.3 += 1;
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            groups.push((p.x, p.y, p.v, 1));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(sx, sy, sv, cnt)| Pt {
+            x: sx / cnt as f64,
+            y: sy / cnt as f64,
+            v: sv / cnt as f64,
+        })
+        .collect()
 }
 
 // ── Local subsets ────────────────────────────────────────────────────────────
@@ -809,13 +841,29 @@ struct KrigeSystem {
     n: usize,
 }
 
+/// Semivariance for an off-diagonal pair of distinct observations at
+/// separation `h`. Even when `h == 0`, distinct observations still carry the
+/// nugget discontinuity so nugget inflation regularizes near-coincident rows.
+fn gamma_h_distinct(v: &Variogram, h: f64) -> f64 {
+    let h = h.max(0.0);
+    match v.kind {
+        Kind::Linear => v.nugget + v.scale * h,
+        Kind::Power => v.nugget + v.scale * h.powf(1.5),
+        Kind::Exponential => v.nugget + v.scale * (1.0 - (-h / v.range.max(1e-9)).exp()),
+    }
+}
+
 fn build_krige_system(pts: &[Pt], variogram: &Variogram) -> Option<KrigeSystem> {
     let n = pts.len();
     let m = n + 1;
     let mut a = vec![0.0f64; m * m];
     for i in 0..n {
         for j in 0..n {
-            a[i * m + j] = gamma_h(variogram, dist(&pts[i], pts[j].x, pts[j].y));
+            a[i * m + j] = if i == j {
+                0.0
+            } else {
+                gamma_h_distinct(variogram, dist(&pts[i], pts[j].x, pts[j].y))
+            };
         }
         a[i * m + n] = 1.0;
         a[n * m + i] = 1.0;
@@ -1518,5 +1566,51 @@ mod tests {
         let args: ToolArgs =
             serde_json::from_value(json!({ "input": path, "field": "not_a_field" })).unwrap();
         assert!(EmpiricalBayesianKrigingTool.run(&args, &ctx()).is_err());
+    }
+
+    #[test]
+    fn coincident_points_average_and_stay_invertible() {
+        // Direct check: build_krige_system with coincident points and positive
+        // nugget must invert cleanly instead of producing identical rows.
+        let vg = Variogram {
+            kind: Kind::Linear,
+            nugget: 0.25,
+            scale: 1.0,
+            range: 10.0,
+        };
+        let dup_pts = vec![
+            Pt { x: 0.0, y: 0.0, v: 10.0 },
+            Pt { x: -0.0, y: 0.0, v: 20.0 },
+            Pt { x: 1.0, y: 0.0, v: 15.0 },
+            Pt { x: 0.0, y: 1.0, v: 15.0 },
+        ];
+        assert!(
+            build_krige_system(&dup_pts, &vg).is_some(),
+            "off-diagonal nugget must make coincident pairs invertible"
+        );
+
+        // End-to-end check: exact, signed-zero, and sub-1e-9 duplicates merge
+        // cleanly and produce finite predictions everywhere.
+        let mut pts = scattered(20, 7);
+        pts.push((-0.0, 0.0, 10.0));
+        pts.push((0.0, 0.0, 20.0));
+        pts.push((1e-12, 0.0, 30.0));
+        let path = point_layer(&pts);
+        let args: ToolArgs = serde_json::from_value(json!({
+            "input": path, "field": "v", "cell_size": 2.0, "simulations": 10
+        }))
+        .unwrap();
+        let out = EmpiricalBayesianKrigingTool.run(&args, &ctx()).unwrap();
+        let pred =
+            crate::common::load_input_raster(out.outputs["output"].as_str().unwrap()).unwrap();
+        let mut valid = 0usize;
+        for row in 0..pred.rows as isize {
+            for col in 0..pred.cols as isize {
+                let v = pred.get(0, row, col);
+                assert!(v.is_finite(), "prediction at ({row},{col}) was non-finite");
+                valid += 1;
+            }
+        }
+        assert!(valid > 0);
     }
 }

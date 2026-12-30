@@ -180,7 +180,7 @@ impl Tool for ZonalCharacterizationTool {
                 "'rasters' must name at least one raster".to_string(),
             ));
         }
-        if let Some(p) = parse_optional_f64(args, "percentile")? {
+        if let Some(p) = crate::args_common::opt_f64(args, "percentile")? {
             if !p.is_finite() || !(0.0..=100.0).contains(&p) {
                 return Err(ToolError::Validation(
                     "'percentile' must be between 0 and 100".to_string(),
@@ -195,7 +195,7 @@ impl Tool for ZonalCharacterizationTool {
         let zones_path = require_str(args, "zones")?;
         let specs = parse_rasters(args)?;
         let output = parse_optional_str(args, "output")?;
-        let percentile = parse_optional_f64(args, "percentile")?.unwrap_or(50.0);
+        let percentile = crate::args_common::opt_f64(args, "percentile")?.unwrap_or(50.0);
         let zone_band = parse_band(args, "zone_band")?;
         let ignore_nodata = parse_optional_bool(args, "ignore_nodata")?.unwrap_or(true);
 
@@ -478,22 +478,6 @@ fn parse_band(args: &ToolArgs, key: &str) -> Result<isize, ToolError> {
         Some(_) => return Err(ToolError::Validation(format!("'{key}' must be an integer"))),
     };
     Ok((n.max(1) - 1) as isize)
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_bool(args: &ToolArgs, k: &str) -> Result<Option<bool>, ToolError> {

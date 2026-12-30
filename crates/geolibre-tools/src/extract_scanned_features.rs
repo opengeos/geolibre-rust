@@ -768,17 +768,17 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let foreground_value = parse_optional_f64(args, "foreground_value")?;
-    let threshold = parse_optional_f64(args, "threshold")?;
+    let foreground_value = crate::args_common::opt_f64(args, "foreground_value")?;
+    let threshold = crate::args_common::opt_f64(args, "threshold")?;
     let noise_size = parse_optional_u64(args, "noise_size")?.unwrap_or(4) as usize;
     let hole_size = parse_optional_u64(args, "hole_size")?.unwrap_or(4) as usize;
-    let gap_distance = parse_optional_f64(args, "gap_distance")?.unwrap_or(0.0);
+    let gap_distance = crate::args_common::opt_f64(args, "gap_distance")?.unwrap_or(0.0);
     if gap_distance < 0.0 {
         return Err(ToolError::Validation(
             "'gap_distance' must be non-negative".to_string(),
         ));
     }
-    let simplify_tolerance = parse_optional_f64(args, "simplify_tolerance")?;
+    let simplify_tolerance = crate::args_common::opt_f64(args, "simplify_tolerance")?;
     if let Some(t) = simplify_tolerance {
         if t < 0.0 {
             return Err(ToolError::Validation(
@@ -797,22 +797,6 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         simplify_tolerance,
         band,
     })
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {

@@ -106,7 +106,7 @@ impl Tool for SplitByFeaturesTool {
         let mut zones: HashMap<String, MultiPolygon> = HashMap::new();
         for f in splits.iter() {
             let Some(g) = &f.geometry else { continue };
-            let Some(mp) = to_multipolygon(g) else { continue };
+            let Some(mp) = crate::vector_common::to_multipolygon(g) else { continue };
             let key = key_of(f.attributes.get(sidx));
             match zones.get_mut(&key) {
                 Some(acc) => *acc = acc.union(&mp),
@@ -259,7 +259,7 @@ fn clip_geometry(g: &Geometry, zone: &MultiPolygon, zone_geom: &Geometry) -> Opt
             &MultiLineString(ls.iter().map(|l| coords_to_linestring(l)).collect()),
         ),
         Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => {
-            let mp = to_multipolygon(g)?;
+            let mp = crate::vector_common::to_multipolygon(g)?;
             let cut = zone.intersection(&mp);
             (!cut.0.is_empty()).then(|| multipolygon_to_geometry(&cut))
         }
@@ -345,38 +345,6 @@ fn key_of(v: Option<&FieldValue>) -> String {
 }
 
 // ── geo <-> wbvector conversion ─────────────────────────────────────────────
-
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts
-                .iter()
-                .map(|(ext, ints)| rings_to_polygon(ext, ints))
-                .collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
 
 fn coords_to_linestring(cs: &[Coord]) -> LineString {
     LineString::new(cs.iter().map(|c| GeoCoord { x: c.x, y: c.y }).collect())
@@ -547,7 +515,7 @@ mod tests {
             use geo::Area;
             let l = load_input_layer(p).unwrap();
             l.iter()
-                .filter_map(|f| f.geometry.as_ref().and_then(to_multipolygon))
+                .filter_map(|f| f.geometry.as_ref().and_then(crate::vector_common::to_multipolygon))
                 .map(|mp| mp.unsigned_area())
                 .sum()
         };

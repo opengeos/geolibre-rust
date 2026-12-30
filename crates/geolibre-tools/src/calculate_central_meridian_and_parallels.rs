@@ -68,7 +68,7 @@ impl Tool for CalculateCentralMeridianAndParallelsTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
-        if let Some(off) = parse_optional_f64(args, "standard_offset")? {
+        if let Some(off) = crate::args_common::opt_f64(args, "standard_offset")? {
             if !off.is_finite() || !(0.0..0.5).contains(&off) {
                 return Err(ToolError::Validation(
                     "'standard_offset' must be in [0, 0.5)".to_string(),
@@ -82,7 +82,7 @@ impl Tool for CalculateCentralMeridianAndParallelsTool {
         let input = require_str(args, "input")?;
         let output = parse_optional_str(args, "output")?;
         let field = parse_optional_str(args, "field")?.unwrap_or("central_meridian");
-        let offset = parse_optional_f64(args, "standard_offset")?.unwrap_or(1.0 / 6.0);
+        let offset = crate::args_common::opt_f64(args, "standard_offset")?.unwrap_or(1.0 / 6.0);
 
         let layer = load_input_layer(input)?;
         if layer
@@ -320,22 +320,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         Some(s) if !s.trim().is_empty() => Ok(s),
         _ => Err(ToolError::Validation(format!(
             "missing required string parameter '{key}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

@@ -114,6 +114,7 @@ impl Tool for LineOfSightTool {
 
         ctx.progress.info("reading DEM and points");
         let dem = load_input_raster(dem_path)?;
+        let _band = crate::args_common::validated_band(args, "band", &dem)?;
         // A geographic DEM would mix degrees (distance) and metres (height).
         if dem.crs.epsg == Some(4326) {
             return Err(ToolError::Validation(
@@ -429,8 +430,8 @@ struct Params {
 }
 
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
-    let observer_offset = parse_optional_f64(args, "observer_offset")?.unwrap_or(1.75);
-    let target_offset = parse_optional_f64(args, "target_offset")?.unwrap_or(0.0);
+    let observer_offset = crate::args_common::opt_f64(args, "observer_offset")?.unwrap_or(1.75);
+    let target_offset = crate::args_common::opt_f64(args, "target_offset")?.unwrap_or(0.0);
     if !observer_offset.is_finite() || !target_offset.is_finite() {
         return Err(ToolError::Validation(
             "offsets must be finite numbers".to_string(),
@@ -438,7 +439,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     }
     let pair_field = parse_optional_str(args, "pair_field")?.map(str::to_string);
     // Users pass a 1-based band; `Raster::get` is 0-based.
-    let band_1based = parse_optional_f64(args, "band")?
+    let band_1based = crate::args_common::opt_f64(args, "band")?
         .map(|v| v as i64)
         .unwrap_or(1);
     if band_1based < 1 {
@@ -458,22 +459,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

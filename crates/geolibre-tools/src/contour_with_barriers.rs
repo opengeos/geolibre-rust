@@ -436,7 +436,7 @@ fn resolve_levels(args: &ToolArgs, vmin: f64, vmax: f64) -> Result<Vec<f64>, Too
         v.dedup();
         return Ok(v);
     }
-    let interval = parse_optional_f64(args, "interval")?.unwrap_or_else(|| {
+    let interval = crate::args_common::opt_f64(args, "interval")?.unwrap_or_else(|| {
         // Default: ~10 contours across the range.
         let span = vmax - vmin;
         if span > 0.0 {
@@ -450,7 +450,7 @@ fn resolve_levels(args: &ToolArgs, vmin: f64, vmax: f64) -> Result<Vec<f64>, Too
             "parameter 'interval' must be a positive number".to_string(),
         ));
     }
-    let base = parse_optional_f64(args, "base")?.unwrap_or(0.0);
+    let base = crate::args_common::opt_f64(args, "base")?.unwrap_or(0.0);
     // First level >= vmin.
     let mut k = ((vmin - base) / interval).ceil();
     let mut levels = Vec::new();
@@ -473,22 +473,6 @@ fn resolve_levels(args: &ToolArgs, vmin: f64, vmax: f64) -> Result<Vec<f64>, Too
         ));
     }
     Ok(levels)
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 fn parse_optional_u64(args: &ToolArgs, key: &str) -> Result<Option<u64>, ToolError> {

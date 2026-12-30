@@ -28,6 +28,7 @@
 //! false positives out of ordinary prose.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use serde_json::{json, Value};
 use wbcore::{
@@ -38,6 +39,9 @@ use wbvector::{FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 use crate::convert_coordinate_notation::mgrs_to_geodetic;
 use crate::vector_common::{parse_optional_str, write_or_store_layer};
+
+/// Maximum UTF-8 file size accepted via `input_file` (16 MiB).
+const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct ExtractLocationsFromTextTool;
 
@@ -52,8 +56,13 @@ impl Tool for ExtractLocationsFromTextTool {
             params: vec![
                 ToolParamSpec {
                     name: "input_text",
-                    description: "The free-form text to scan. Either the literal text, or a path to a UTF-8 text file (read when the value resolves to an existing file).",
-                    required: true,
+                    description: "Literal free-form text to scan. Always treated as text (never read as a file path). Supply either 'input_text' or 'input_file'.",
+                    required: false,
+                },
+                ToolParamSpec {
+                    name: "input_file",
+                    description: "Path to a UTF-8 text file to scan (up to 16 MiB). Mutually exclusive with 'input_text'.",
+                    required: false,
                 },
                 ToolParamSpec {
                     name: "notations",
@@ -70,18 +79,20 @@ impl Tool for ExtractLocationsFromTextTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        require_str(args, "input_text")?;
+        parse_input_source(args)?;
         parse_notations(args)?;
         Ok(())
     }
 
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
-        let raw = require_str(args, "input_text")?;
+        let source = parse_input_source(args)?;
         let output = parse_optional_str(args, "output")?;
         let enabled = parse_notations(args)?;
 
-        // Accept either literal text or a path to a UTF-8 text file.
-        let text = read_text(raw)?;
+        let text = match source {
+            InputSource::Text(s) => s.to_string(),
+            InputSource::File(p) => read_text_file(p)?,
+        };
 
         let hits = extract_locations(&text, &enabled);
         ctx.progress
@@ -578,22 +589,60 @@ fn is_grid_letter(c: char) -> bool {
 
 // ── Parameters ────────────────────────────────────────────────────────────────
 
-/// Reads `input_text` either as a literal string or, when it resolves to an
-/// existing file, as that file's UTF-8 contents.
-fn read_text(raw: &str) -> Result<String, ToolError> {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty() && !trimmed.contains('\n') && std::path::Path::new(trimmed).is_file() {
-        return std::fs::read_to_string(trimmed)
-            .map_err(|e| ToolError::Execution(format!("failed reading input_text file: {e}")));
-    }
-    Ok(raw.to_string())
+enum InputSource<'a> {
+    Text(&'a str),
+    File(&'a str),
 }
 
-fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
+fn opt_nonempty_str<'a>(args: &'a ToolArgs, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ToolError::Validation(format!(
+            "parameter '{key}' must be a string"
+        ))),
+    }
+}
+
+fn parse_input_source(args: &ToolArgs) -> Result<InputSource<'_>, ToolError> {
+    let text = opt_nonempty_str(args, "input_text")?;
+    let file = opt_nonempty_str(args, "input_file")?;
+    match (text, file) {
+        (Some(t), None) => Ok(InputSource::Text(t)),
+        (None, Some(f)) => Ok(InputSource::File(f.trim())),
+        (Some(_), Some(_)) => Err(ToolError::Validation(
+            "provide either 'input_text' or 'input_file', not both".to_string(),
+        )),
+        (None, None) => Err(ToolError::Validation(
+            "missing required parameter: provide 'input_text' or 'input_file'".to_string(),
+        )),
+    }
+}
+
+/// Reads a UTF-8 text file up to [`MAX_INPUT_BYTES`].
+fn read_text_file(path: &str) -> Result<String, ToolError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| ToolError::Execution(format!("failed opening input_file '{path}': {e}")))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_INPUT_BYTES {
+            return Err(ToolError::Execution(format!(
+                "input_file '{path}' is {} bytes, exceeding the {MAX_INPUT_BYTES}-byte limit",
+                meta.len()
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| ToolError::Execution(format!("failed reading input_file '{path}': {e}")))?;
+    if buf.len() as u64 > MAX_INPUT_BYTES {
+        return Err(ToolError::Execution(format!(
+            "input_file '{path}' exceeds the {MAX_INPUT_BYTES}-byte limit"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ToolError::Execution(format!("input_file '{path}' is not valid UTF-8: {e}")))
 }
 
 #[cfg(test)]
@@ -705,11 +754,50 @@ mod tests {
             let args: ToolArgs = serde_json::from_value(v).unwrap();
             ExtractLocationsFromTextTool.validate(&args)
         };
-        // Missing input_text.
+        // Missing both input_text and input_file.
         assert!(bad(json!({ "notations": "DD" })).is_err());
+        // Supplying both input_text and input_file.
+        assert!(bad(json!({ "input_text": "38.0, -77.0", "input_file": "a.txt" })).is_err());
         // Unknown notation.
         assert!(bad(json!({ "input_text": "x", "notations": "FOO" })).is_err());
         // Valid.
         assert!(bad(json!({ "input_text": "38.0, -77.0" })).is_ok());
+        assert!(bad(json!({ "input_file": "notes.txt" })).is_ok());
+    }
+
+    #[test]
+    fn input_text_does_not_read_local_files_and_input_file_reads_with_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "geolibre_extract_loc_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("coords.txt");
+        std::fs::write(&file_path, "Target at 38.8977, -77.0365 (DD)").unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        // Passing a real file path as `input_text` must treat it as literal
+        // text (finding 0 coordinates) rather than reading the file from disk.
+        let (out_literal, _layer) = run(json!({ "input_text": path_str }));
+        assert_eq!(out_literal.outputs["count"], json!(0));
+
+        // Passing the same path via `input_file` reads the file.
+        let (out_file, layer_file) = run(json!({ "input_file": path_str }));
+        assert_eq!(out_file.outputs["count"], json!(1));
+        assert_eq!(feats(&layer_file)[0].0, "DD");
+
+        // Oversized input_file is rejected before loading unbounded data.
+        let big_path = dir.join("too_big.txt");
+        let big_file = std::fs::File::create(&big_path).unwrap();
+        big_file.set_len(MAX_INPUT_BYTES + 1).unwrap();
+        let args: ToolArgs =
+            serde_json::from_value(json!({ "input_file": big_path.to_str().unwrap() })).unwrap();
+        let err = ExtractLocationsFromTextTool
+            .run(&args, &ctx())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("limit"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

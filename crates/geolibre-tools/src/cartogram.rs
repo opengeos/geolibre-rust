@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use geo::{Area, Centroid, Coord as GeoCoord, LineString, MultiPolygon, Polygon};
+use geo::{Area, Centroid};
 use serde_json::{json, Value};
 use wbcore::{
     LicenseTier, Tool, ToolArgs, ToolCategory, ToolContext, ToolError, ToolMetadata, ToolParamSpec,
@@ -115,7 +115,7 @@ impl Tool for CartogramTool {
         }
         let mut nodes: Vec<Node> = Vec::new();
         for (fi, feature) in layer.features.iter().enumerate() {
-            let Some(mp) = feature.geometry.as_ref().and_then(to_multipolygon) else {
+            let Some(mp) = feature.geometry.as_ref().and_then(crate::vector_common::to_multipolygon) else {
                 continue;
             };
             let value = feature
@@ -276,35 +276,6 @@ fn circle(cx: f64, cy: f64, r: f64) -> Geometry {
 
 // ── Conversion ────────────────────────────────────────────────────────────────
 
-fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon> {
-    match geom {
-        Geometry::Polygon {
-            exterior,
-            interiors,
-        } => Some(MultiPolygon(vec![rings_to_polygon(exterior, interiors)])),
-        Geometry::MultiPolygon(parts) => Some(MultiPolygon(
-            parts.iter().map(|(e, i)| rings_to_polygon(e, i)).collect(),
-        )),
-        _ => None,
-    }
-}
-
-fn rings_to_polygon(exterior: &Ring, interiors: &[Ring]) -> Polygon {
-    Polygon::new(
-        ring_to_linestring(exterior),
-        interiors.iter().map(ring_to_linestring).collect(),
-    )
-}
-
-fn ring_to_linestring(ring: &Ring) -> LineString {
-    LineString::new(
-        ring.coords()
-            .iter()
-            .map(|c| GeoCoord { x: c.x, y: c.y })
-            .collect(),
-    )
-}
-
 // ── Parameters ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,7 +311,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             )))
         }
     };
-    let iterations = match parse_optional_f64(args, "iterations")? {
+    let iterations = match crate::args_common::opt_f64(args, "iterations")? {
         None => 100,
         Some(v) if v.fract() == 0.0 && (0.0..=100_000.0).contains(&v) => v as usize,
         Some(_) => {
@@ -358,22 +329,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .filter(|s| !s.trim().is_empty())
         .map(str::trim)
         .ok_or_else(|| ToolError::Validation(format!("missing required parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]
@@ -425,7 +380,7 @@ mod tests {
     }
 
     fn area(layer: &Layer, i: usize) -> f64 {
-        to_multipolygon(layer.features[i].geometry.as_ref().unwrap())
+        crate::vector_common::to_multipolygon(layer.features[i].geometry.as_ref().unwrap())
             .unwrap()
             .unsigned_area()
     }
@@ -504,7 +459,7 @@ mod tests {
         );
         // Centres (centroids of the output circles) must be pairwise separated.
         let cen = |i: usize| {
-            let mp = to_multipolygon(layer.features[i].geometry.as_ref().unwrap()).unwrap();
+            let mp = crate::vector_common::to_multipolygon(layer.features[i].geometry.as_ref().unwrap()).unwrap();
             let c = mp.centroid().unwrap();
             (c.x(), c.y())
         };

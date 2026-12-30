@@ -461,7 +461,7 @@ fn focal_pass(
             let mut window: Vec<f64> = Vec::with_capacity(offsets.len());
             for r in (0..rows).filter(|row| row % num_procs == tid) {
                 let mut row_out = vec![nodata; cols];
-                for c in 0..cols {
+                for (c, cell_out) in row_out.iter_mut().enumerate().take(cols) {
                     window.clear();
                     let mut saw_nodata = false;
                     for &(dr, dc) in offsets.iter() {
@@ -480,7 +480,7 @@ fn focal_pass(
                     if (!ignore_nodata && saw_nodata) || window.is_empty() {
                         continue; // stays nodata
                     }
-                    row_out[c] = reduce(&mut window, statistic, percentile);
+                    *cell_out = reduce(&mut window, statistic, percentile);
                 }
                 let _ = tx.send((r, row_out));
             }
@@ -631,6 +631,7 @@ where
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn run_focal(
         src: &[f64],
         rows: usize,

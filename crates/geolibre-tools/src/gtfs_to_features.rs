@@ -12,9 +12,9 @@
 //! is pure CSV parsing plus geometry assembly — squarely in-stack — and the
 //! GeoJSON/PMTiles outputs drop straight into the web map.
 //!
-//! `input` is a path to an **extracted** GTFS feed directory (a folder of the
-//! `*.txt` files). GTFS coordinates are always WGS84, so output is EPSG:4326.
-//! v1 reads an unzipped feed; zip support is future work.
+//! `input` is a path to either an extracted GTFS feed directory (a folder of
+//! `*.txt` files) or a `.zip` GTFS archive (decompressed with bounded size
+//! limits). GTFS coordinates are always WGS84, so output is EPSG:4326.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,6 +25,7 @@ use wbcore::{
 };
 use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
+use crate::gtfs_common::{parse_gtfs_time, GtfsFeed, Table};
 use crate::vector_common::{parse_optional_str, write_or_store_layer};
 
 pub struct GtfsToFeaturesTool;
@@ -40,7 +41,7 @@ impl Tool for GtfsToFeaturesTool {
             params: vec![
                 ToolParamSpec {
                     name: "input",
-                    description: "Path to an extracted GTFS feed directory (folder of *.txt files: stops.txt, shapes.txt, trips.txt, ...).",
+                    description: "Path to a GTFS feed directory (folder of *.txt files) or a .zip GTFS archive.",
                     required: true,
                 },
                 ToolParamSpec {
@@ -105,10 +106,12 @@ impl Tool for GtfsToFeaturesTool {
             .map(parse_gtfs_time)
             .transpose()?;
 
+        let mut feed = GtfsFeed::open(dir)?;
+
         // Optional per-stop departure counts.
         let mut departures: HashMap<String, u64> = HashMap::new();
         if frequency {
-            let table = read_table(dir, "stop_times.txt")?;
+            let table = feed.read_table("stop_times.txt")?;
             let sid = table.col("stop_id")?;
             let dep = table.col("departure_time")?;
             for row in &table.rows {
@@ -124,7 +127,7 @@ impl Tool for GtfsToFeaturesTool {
         }
 
         // ── Stops layer ─────────────────────────────────────────────────────
-        let stops_tbl = read_table(dir, "stops.txt")?;
+        let stops_tbl = feed.read_table("stops.txt")?;
         let (i_id, i_name, i_lat, i_lon) = (
             stops_tbl.col("stop_id")?,
             stops_tbl.col("stop_name").unwrap_or(usize::MAX),
@@ -184,8 +187,8 @@ impl Tool for GtfsToFeaturesTool {
         let mut shape_count = 0usize;
         let mut shapes_path: Option<String> = None;
         if shapes_output.is_some() {
-            if let Ok(shapes_tbl) = read_table(dir, "shapes.txt") {
-                let shapes = build_shapes(dir, &shapes_tbl)?;
+            if let Ok(shapes_tbl) = feed.read_table("shapes.txt") {
+                let shapes = build_shapes(&mut feed, &shapes_tbl)?;
                 shape_count = shapes.len();
                 let path = write_or_store_layer(shapes, shapes_output)?;
                 shapes_path = Some(path);
@@ -226,7 +229,7 @@ impl Tool for GtfsToFeaturesTool {
 
 /// Builds route-shape polylines from `shapes.txt`, attributed with the route
 /// each shape belongs to (via `trips.txt` + `routes.txt` when present).
-fn build_shapes(dir: &str, shapes_tbl: &Table) -> Result<Layer, ToolError> {
+fn build_shapes(feed: &mut GtfsFeed, shapes_tbl: &Table) -> Result<Layer, ToolError> {
     let s_id = shapes_tbl.col("shape_id")?;
     let s_lat = shapes_tbl.col("shape_pt_lat")?;
     let s_lon = shapes_tbl.col("shape_pt_lon")?;
@@ -248,7 +251,7 @@ fn build_shapes(dir: &str, shapes_tbl: &Table) -> Result<Layer, ToolError> {
 
     // shape_id -> route_id (first trip using the shape).
     let mut shape_route: HashMap<String, String> = HashMap::new();
-    if let Ok(trips) = read_table(dir, "trips.txt") {
+    if let Ok(trips) = feed.read_table("trips.txt") {
         if let (Ok(t_route), Ok(t_shape)) = (trips.col("route_id"), trips.col("shape_id")) {
             for row in &trips.rows {
                 if let (Some(sh), Some(rt)) = (row.get(t_shape), row.get(t_route)) {
@@ -261,7 +264,7 @@ fn build_shapes(dir: &str, shapes_tbl: &Table) -> Result<Layer, ToolError> {
     }
     // route_id -> display name.
     let mut route_name: HashMap<String, String> = HashMap::new();
-    if let Ok(routes) = read_table(dir, "routes.txt") {
+    if let Ok(routes) = feed.read_table("routes.txt") {
         if let Ok(r_id) = routes.col("route_id") {
             let short = routes.col("route_short_name").ok();
             let long = routes.col("route_long_name").ok();
@@ -307,97 +310,6 @@ fn build_shapes(dir: &str, shapes_tbl: &Table) -> Result<Layer, ToolError> {
             .map_err(|e| ToolError::Execution(format!("failed adding shape: {e}")))?;
     }
     Ok(layer)
-}
-
-// ── Minimal CSV table ────────────────────────────────────────────────────────
-
-/// A parsed CSV file: header column names + rows of string cells.
-struct Table {
-    header: HashMap<String, usize>,
-    rows: Vec<Vec<String>>,
-}
-
-impl Table {
-    /// Column index for `name`, or a validation error if absent.
-    fn col(&self, name: &str) -> Result<usize, ToolError> {
-        self.header
-            .get(name)
-            .copied()
-            .ok_or_else(|| ToolError::Validation(format!("GTFS column '{name}' not found")))
-    }
-}
-
-/// Reads and parses one GTFS `*.txt` CSV file from the feed directory.
-fn read_table(dir: &str, file: &str) -> Result<Table, ToolError> {
-    let path = std::path::Path::new(dir).join(file);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| ToolError::Execution(format!("failed reading {}: {e}", path.display())))?;
-    // Strip a UTF-8 BOM if present.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut lines = text.lines();
-    let header_line = lines
-        .next()
-        .ok_or_else(|| ToolError::Execution(format!("{file} is empty")))?;
-    let header: HashMap<String, usize> = split_csv(header_line)
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| (name.trim().to_string(), i))
-        .collect();
-    let rows: Vec<Vec<String>> = lines
-        .filter(|l| !l.trim().is_empty())
-        .map(split_csv)
-        .collect();
-    Ok(Table { header, rows })
-}
-
-/// Splits one CSV line, honouring double-quoted fields (with `""` escapes) and
-/// a trailing carriage return.
-fn split_csv(line: &str) -> Vec<String> {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else {
-            match c {
-                '"' => in_quotes = true,
-                ',' => out.push(std::mem::take(&mut cur)),
-                _ => cur.push(c),
-            }
-        }
-    }
-    out.push(cur);
-    out
-}
-
-/// Parses a GTFS `HH:MM:SS` time to seconds since midnight (hours may exceed 24).
-fn parse_gtfs_time(s: &str) -> Result<i64, ToolError> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() != 3 {
-        return Err(ToolError::Validation(format!(
-            "time '{s}' must be HH:MM:SS"
-        )));
-    }
-    let h: i64 = parts[0].parse().map_err(|_| bad_time(s))?;
-    let m: i64 = parts[1].parse().map_err(|_| bad_time(s))?;
-    let sec: i64 = parts[2].parse().map_err(|_| bad_time(s))?;
-    Ok(h * 3600 + m * 60 + sec)
-}
-
-fn bad_time(s: &str) -> ToolError {
-    ToolError::Validation(format!("time '{s}' must be HH:MM:SS"))
 }
 
 fn parse_optional_bool(args: &ToolArgs, key: &str) -> Result<Option<bool>, ToolError> {
@@ -580,5 +492,32 @@ mod tests {
         };
         assert!(bad(json!({})).is_err());
         assert!(bad(json!({ "input": "/some/dir" })).is_ok());
+    }
+
+    #[test]
+    fn reads_gtfs_directly_from_zip_archive() {
+        use std::io::Write;
+        let dir = write_feed();
+        let zip_path = dir.join("feed.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ["stops.txt", "routes.txt", "trips.txt", "shapes.txt", "stop_times.txt"] {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                zw.start_file(format!("nested/{name}"), opts).unwrap();
+                zw.write_all(&bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let shapes_out = dir.join("zip_shapes.geojson");
+        let out = run(json!({
+            "input": zip_path.to_str().unwrap(),
+            "frequency": true,
+            "shapes_output": shapes_out.to_str().unwrap(),
+        }));
+        assert_eq!(out.outputs["stop_count"], json!(2));
+        assert_eq!(out.outputs["shape_count"], json!(1));
+        assert_eq!(out.outputs["total_departures"], json!(3));
     }
 }

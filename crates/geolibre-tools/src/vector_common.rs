@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use geo::{Coord as GeoCoord, LineString, MultiLineString};
+use geo::{Coord as GeoCoord, LineString, MultiLineString, MultiPolygon, Polygon};
 use rstar::{RTreeObject, AABB};
 use serde_json::Value;
 use wbcore::{ToolArgs, ToolError};
@@ -214,6 +214,68 @@ pub(crate) fn multilinestring_to_geometry(ml: &MultiLineString) -> Geometry {
         Geometry::LineString(parts.pop().expect("len checked"))
     } else {
         Geometry::MultiLineString(parts)
+    }
+}
+
+/// Converts a `wbvector::Geometry` into a `geo::MultiPolygon<f64>`, returning
+/// `None` if the geometry contains no valid polygon rings (fewer than 3
+/// vertices). Supports `Polygon`, `MultiPolygon`, and nested
+/// `GeometryCollection`.
+pub(crate) fn to_multipolygon(geom: &Geometry) -> Option<MultiPolygon<f64>> {
+    fn ring_to_ls(coords: &[Coord]) -> Option<LineString<f64>> {
+        if coords.len() < 3 {
+            return None;
+        }
+        let mut pts: Vec<GeoCoord<f64>> = coords
+            .iter()
+            .map(|c| GeoCoord { x: c.x, y: c.y })
+            .collect();
+        if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
+            if first != last {
+                pts.push(first);
+            }
+        }
+        Some(LineString::new(pts))
+    }
+
+    fn collect(geom: &Geometry, out: &mut Vec<Polygon<f64>>) {
+        match geom {
+            Geometry::Polygon {
+                exterior,
+                interiors,
+            } => {
+                if let Some(ext) = ring_to_ls(&exterior.0) {
+                    let holes: Vec<LineString<f64>> = interiors
+                        .iter()
+                        .filter_map(|r| ring_to_ls(&r.0))
+                        .collect();
+                    out.push(Polygon::new(ext, holes));
+                }
+            }
+            Geometry::MultiPolygon(polys) => {
+                for (ext, holes) in polys {
+                    if let Some(ext) = ring_to_ls(&ext.0) {
+                        let hs: Vec<LineString<f64>> =
+                            holes.iter().filter_map(|r| ring_to_ls(&r.0)).collect();
+                        out.push(Polygon::new(ext, hs));
+                    }
+                }
+            }
+            Geometry::GeometryCollection(gs) => {
+                for g in gs {
+                    collect(g, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut polys = Vec::new();
+    collect(geom, &mut polys);
+    if polys.is_empty() {
+        None
+    } else {
+        Some(MultiPolygon(polys))
     }
 }
 

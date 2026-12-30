@@ -465,18 +465,6 @@ impl Graph {
         Some(mid)
     }
 
-    #[cfg(test)]
-    fn nearest_node(&self, x: f64, y: f64, tolerance: f64) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, (nx, ny)) in self.nodes.iter().enumerate() {
-            let d = ((nx - x).powi(2) + (ny - y).powi(2)).sqrt();
-            if d <= tolerance && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((i, d));
-            }
-        }
-        best.map(|(i, _)| i)
-    }
-
     /// Shortest network impedance from `start` to every node within `cutoff`.
     fn dijkstra(&self, start: usize, cutoff: f64) -> BTreeMap<usize, f64> {
         let mut dist: BTreeMap<usize, f64> = BTreeMap::new();

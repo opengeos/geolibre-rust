@@ -98,7 +98,7 @@ impl Tool for MergeDividedRoadsTool {
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         require_str(args, "input")?;
         require_str(args, "merge_field")?;
-        let d = parse_optional_f64(args, "merge_distance")?.ok_or_else(|| {
+        let d = crate::args_common::opt_f64(args, "merge_distance")?.ok_or_else(|| {
             ToolError::Validation("missing required parameter 'merge_distance'".to_string())
         })?;
         if d <= 0.0 {
@@ -112,7 +112,7 @@ impl Tool for MergeDividedRoadsTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = require_str(args, "input")?;
         let merge_field = require_str(args, "merge_field")?;
-        let merge_distance = parse_optional_f64(args, "merge_distance")?.unwrap_or(0.0);
+        let merge_distance = crate::args_common::opt_f64(args, "merge_distance")?.unwrap_or(0.0);
         let output = parse_optional_str(args, "output")?;
 
         let layer = load_input_layer(input)?;
@@ -642,22 +642,6 @@ fn key_str(v: Option<&FieldValue>) -> String {
         Some(FieldValue::Boolean(b)) => b.to_string(),
         Some(FieldValue::Date(s)) | Some(FieldValue::DateTime(s)) => s.clone(),
         Some(FieldValue::Blob(b)) => format!("blob[{}]", b.len()),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
     }
 }
 

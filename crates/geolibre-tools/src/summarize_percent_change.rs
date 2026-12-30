@@ -75,7 +75,7 @@ impl Tool for SummarizePercentChangeTool {
         require_str(args, "input")?;
         require_str(args, "current_features")?;
         require_str(args, "previous_features")?;
-        if let Some(r) = parse_optional_f64(args, "search_radius")? {
+        if let Some(r) = crate::args_common::opt_f64(args, "search_radius")? {
             if r < 0.0 {
                 return Err(ToolError::Validation(
                     "'search_radius' must be non-negative".to_string(),
@@ -90,7 +90,7 @@ impl Tool for SummarizePercentChangeTool {
         let cur_path = require_str(args, "current_features")?;
         let prev_path = require_str(args, "previous_features")?;
         let output = parse_optional_str(args, "output")?;
-        let radius = parse_optional_f64(args, "search_radius")?.unwrap_or(0.0);
+        let radius = crate::args_common::opt_f64(args, "search_radius")?.unwrap_or(0.0);
 
         let areas = load_input_layer(input)?;
         if areas.features.is_empty() {
@@ -334,22 +334,6 @@ fn centroid(g: &Geometry) -> Option<Pt> {
 }
 
 // ── Params ──────────────────────────────────────────────────────────────────
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
-}
 
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)

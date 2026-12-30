@@ -515,17 +515,20 @@ mod tests {
     }
 
     fn cloud_of(pts: &[(f64, f64, f64)]) -> String {
-        let mut cloud = PointCloud::default();
-        cloud.crs = Some(wblidar::Crs {
-            epsg: Some(32610),
-            wkt: None,
-        });
+        let mut cloud = PointCloud {
+            crs: Some(wblidar::Crs {
+                epsg: Some(32610),
+                wkt: None,
+            }),
+            ..Default::default()
+        };
         for &(x, y, z) in pts {
-            let mut p = PointRecord::default();
-            p.x = x;
-            p.y = y;
-            p.z = z;
-            cloud.points.push(p);
+            cloud.points.push(PointRecord {
+                x,
+                y,
+                z,
+                ..Default::default()
+            });
         }
         let id = memory_store::put_lidar(cloud);
         memory_store::make_lidar_memory_path(&id)

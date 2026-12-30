@@ -121,14 +121,14 @@ impl Tool for LocalPolynomialInterpolationTool {
         let order = parse_order(args)?;
         parse_kernel(args)?;
         parse_output_type(args)?;
-        if let Some(b) = parse_optional_f64(args, "bandwidth")? {
+        if let Some(b) = crate::args_common::opt_f64(args, "bandwidth")? {
             if b <= 0.0 {
                 return Err(ToolError::Validation(
                     "'bandwidth' must be positive".to_string(),
                 ));
             }
         }
-        if let Some(n) = parse_optional_f64(args, "neighbors")? {
+        if let Some(n) = crate::args_common::opt_f64(args, "neighbors")? {
             let terms = n_terms(order);
             if (n as usize) < terms {
                 return Err(ToolError::Validation(format!(
@@ -136,7 +136,7 @@ impl Tool for LocalPolynomialInterpolationTool {
                 )));
             }
         }
-        if let Some(c) = parse_optional_f64(args, "cell_size")? {
+        if let Some(c) = crate::args_common::opt_f64(args, "cell_size")? {
             if c <= 0.0 {
                 return Err(ToolError::Validation(
                     "'cell_size' must be positive".to_string(),
@@ -153,12 +153,12 @@ impl Tool for LocalPolynomialInterpolationTool {
         let order = parse_order(args)?;
         let kernel = parse_kernel(args)?;
         let out_type = parse_output_type(args)?;
-        let fixed_bw = parse_optional_f64(args, "bandwidth")?;
+        let fixed_bw = crate::args_common::opt_f64(args, "bandwidth")?;
         let terms = n_terms(order);
-        let neighbors = parse_optional_f64(args, "neighbors")?
+        let neighbors = crate::args_common::opt_f64(args, "neighbors")?
             .map(|v| v as usize)
             .unwrap_or(terms * 3);
-        let cond_limit = parse_optional_f64(args, "condition_number")?;
+        let cond_limit = crate::args_common::opt_f64(args, "condition_number")?;
         let weight_field = parse_optional_str(args, "weight_field")?;
 
         let layer = load_input_layer(input)?;
@@ -204,7 +204,7 @@ impl Tool for LocalPolynomialInterpolationTool {
         // Output grid from the sample extent.
         let (min_x, max_x) = bounds(&xs);
         let (min_y, max_y) = bounds(&ys);
-        let cell = match parse_optional_f64(args, "cell_size")? {
+        let cell = match crate::args_common::opt_f64(args, "cell_size")? {
             Some(c) => c,
             None => ((max_x - min_x).max(max_y - min_y) / 200.0).max(f64::MIN_POSITIVE),
         };
@@ -291,7 +291,7 @@ impl Tool for LocalPolynomialInterpolationTool {
             ctx.progress.progress((row as f64 + 1.0) / rows as f64);
         }
 
-        let epsg = parse_optional_f64(args, "epsg")?
+        let epsg = crate::args_common::opt_f64(args, "epsg")?
             .map(|v| v as u32)
             .or_else(|| layer.crs_epsg());
         let crs = epsg.map(CrsInfo::from_epsg).unwrap_or_default();
@@ -370,7 +370,7 @@ fn weighted_fit(design: &[Vec<f64>], obs: &[f64], wts: &[f64], p: usize) -> Opti
         }
     }
     let condition = condition_number(&ata, p);
-    let beta = solve(&ata.clone(), &atb, p)?;
+    let beta = crate::common::solve_flat_linear_system(&ata.clone(), &atb, p)?;
 
     // Weighted residual sum of squares -> sigma^2 -> Var(beta_0).
     let mut wrss = 0.0;
@@ -385,7 +385,7 @@ fn weighted_fit(design: &[Vec<f64>], obs: &[f64], wts: &[f64], p: usize) -> Opti
         // [(X'WX)^-1]_00 via solving (X'WX) v = e0.
         let mut e0 = vec![0.0; p];
         e0[0] = 1.0;
-        match solve(&ata, &e0, p) {
+        match crate::common::solve_flat_linear_system(&ata, &e0, p) {
             Some(v) if v[0] >= 0.0 => (sigma2 * v[0]).sqrt(),
             _ => f64::NAN,
         }
@@ -398,49 +398,6 @@ fn weighted_fit(design: &[Vec<f64>], obs: &[f64], wts: &[f64], p: usize) -> Opti
         std_error,
         condition,
     })
-}
-
-/// Gaussian elimination with partial pivoting; `None` when singular.
-fn solve(a_in: &[f64], b_in: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut a = a_in.to_vec();
-    let mut b = b_in.to_vec();
-    for col in 0..n {
-        let mut piv = col;
-        for r in (col + 1)..n {
-            if a[r * n + col].abs() > a[piv * n + col].abs() {
-                piv = r;
-            }
-        }
-        if a[piv * n + col].abs() < 1e-14 {
-            return None;
-        }
-        if piv != col {
-            for c in 0..n {
-                a.swap(col * n + c, piv * n + c);
-            }
-            b.swap(col, piv);
-        }
-        let d = a[col * n + col];
-        for r in (col + 1)..n {
-            let f = a[r * n + col] / d;
-            if f == 0.0 {
-                continue;
-            }
-            for c in col..n {
-                a[r * n + c] -= f * a[col * n + c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for row in (0..n).rev() {
-        let mut s = b[row];
-        for c in (row + 1)..n {
-            s -= a[row * n + c] * x[c];
-        }
-        x[row] = s / a[row * n + row];
-    }
-    Some(x)
 }
 
 /// 2-norm condition number of the weighted design matrix, i.e.
@@ -562,7 +519,7 @@ impl OutputType {
 }
 
 fn parse_order(args: &ToolArgs) -> Result<usize, ToolError> {
-    match parse_optional_f64(args, "order")? {
+    match crate::args_common::opt_f64(args, "order")? {
         None => Ok(1),
         Some(v) if (v - 1.0).abs() < 1e-9 => Ok(1),
         Some(v) if (v - 2.0).abs() < 1e-9 => Ok(2),
@@ -606,22 +563,6 @@ fn parse_output_type(args: &ToolArgs) -> Result<OutputType, ToolError> {
         Some("condition_number") => Ok(OutputType::ConditionNumber),
         Some(o) => Err(ToolError::Validation(format!(
             "'output_type' must be 'prediction', 'standard_error' or 'condition_number', got '{o}'"
-        ))),
-    }
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
         ))),
     }
 }

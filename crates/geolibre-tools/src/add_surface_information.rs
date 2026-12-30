@@ -103,10 +103,11 @@ impl Tool for AddSurfaceInformationTool {
         let input = require_str(args, "input")?;
         let surface = require_str(args, "surface")?;
         let output = parse_optional_str(args, "output")?;
-        let prm = parse_params(args)?;
+        let mut prm = parse_params(args)?;
 
         ctx.progress.info("reading surface and vector");
         let dem = load_input_raster(surface)?;
+        prm.band = crate::args_common::validated_band(args, "band", &dem)?;
         let mut layer = load_input_layer(input)?;
 
         let step = prm
@@ -801,7 +802,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         }
     };
 
-    let sample_distance = parse_optional_f64(args, "sample_distance")?;
+    let sample_distance = crate::args_common::opt_f64(args, "sample_distance")?;
     if let Some(v) = sample_distance {
         if !(v > 0.0 && v.is_finite()) {
             return Err(ToolError::Validation(
@@ -823,18 +824,13 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
         },
     };
 
-    let band_1based = parse_optional_f64(args, "band")?
-        .map(|v| v as i64)
-        .unwrap_or(1);
-    if band_1based < 1 {
-        return Err(ToolError::Validation("'band' must be >= 1".to_string()));
-    }
+    let band_0based = crate::args_common::band_index(args, "band")?;
 
     Ok(Params {
         properties,
         sample_distance,
         method,
-        band: (band_1based - 1) as isize,
+        band: band_0based,
     })
 }
 
@@ -844,22 +840,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

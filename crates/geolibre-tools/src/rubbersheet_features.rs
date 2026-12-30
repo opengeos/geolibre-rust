@@ -527,7 +527,7 @@ struct Params {
 fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
     let links = parse_optional_str(args, "links")?.map(str::to_string);
     let target = parse_optional_str(args, "target")?.map(str::to_string);
-    let search_distance = parse_optional_f64(args, "search_distance")?;
+    let search_distance = crate::args_common::opt_f64(args, "search_distance")?;
     let method = match parse_optional_str(args, "method")? {
         None => Method::Linear,
         Some(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -540,7 +540,7 @@ fn parse_params(args: &ToolArgs) -> Result<Params, ToolError> {
             }
         },
     };
-    let power = parse_optional_f64(args, "power")?.unwrap_or(2.0);
+    let power = crate::args_common::opt_f64(args, "power")?.unwrap_or(2.0);
     if !(power > 0.0 && power.is_finite()) {
         return Err(ToolError::Validation(
             "'power' must be a positive number".to_string(),
@@ -561,22 +561,6 @@ fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::Validation(format!("missing required string parameter '{key}'")))
-}
-
-fn parse_optional_f64(args: &ToolArgs, key: &str) -> Result<Option<f64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| ToolError::Validation(format!("parameter '{key}' must be a number"))),
-        Some(_) => Err(ToolError::Validation(format!(
-            "parameter '{key}' must be a number"
-        ))),
-    }
 }
 
 #[cfg(test)]

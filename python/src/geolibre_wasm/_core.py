@@ -28,7 +28,10 @@ from typing import Any, Optional, Union
 
 import wasmtime
 
-from ._pmtiles import DEFAULT_MAX_TILES, extract_pmtiles_url
+from ._pmtiles import DEFAULT_MAX_TILES, _RANGE_OPENER, extract_pmtiles_url
+
+#: Maximum uncompressed Overpass JSON bytes read per chunk (64 MiB).
+_MAX_OVERPASS_RESPONSE_BYTES = 64 * 1024 * 1024
 
 #: Magic header of every WebAssembly module ("\0asm").
 _WASM_MAGIC = b"\x00asm"
@@ -628,13 +631,18 @@ def _http_post_overpass(endpoint: str, query: str, timeout_seconds: float) -> by
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds + 5.0) as resp:  # noqa: S310
-                return resp.read()
+            with _RANGE_OPENER.open(req, timeout=timeout_seconds + 5.0) as resp:  # noqa: S310
+                body = resp.read(_MAX_OVERPASS_RESPONSE_BYTES + 1)
+                if len(body) > _MAX_OVERPASS_RESPONSE_BYTES:
+                    raise RuntimeError(
+                        f"Overpass response exceeded {_MAX_OVERPASS_RESPONSE_BYTES}-byte limit"
+                    )
+                return body
         except urllib.error.HTTPError as exc:
             last_error = RuntimeError(f"Overpass returned HTTP {exc.code}")
             if exc.code != 429 and exc.code < 500:
                 raise last_error from exc
-        except Exception as exc:  # noqa: BLE001
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = exc
         if attempt < 3:
             time.sleep(1.0 * (2**attempt))

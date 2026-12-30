@@ -695,3 +695,54 @@ def test_pmtiles_http_range_enforces_size_limit() -> None:
             0,
             _pmtiles.MAX_DECOMPRESSED_BYTES + 1,
         )
+
+
+def test_pmtiles_extract_recompresses_uncompressed_metadata() -> None:
+    # Build a synthetic archive with internal_compression=COMPRESSION_NONE.
+    tid = _pmtiles.zxy_to_tile_id(0, 0, 0)
+    payload = b"z0-tile"
+    root_raw = _pmtiles.serialize_directory([_pmtiles.DirEntry(tid, 0, len(payload), 1)])
+    meta_plain = b'{"name":"uncompressed"}'
+    root_off = _pmtiles.HEADER_LEN
+    meta_off = root_off + len(root_raw)
+    tile_off = meta_off + len(meta_plain)
+    hdr = _pmtiles.PmtilesHeader(
+        root_dir_offset=root_off,
+        root_dir_length=len(root_raw),
+        metadata_offset=meta_off,
+        metadata_length=len(meta_plain),
+        leaf_dirs_offset=tile_off,
+        leaf_dirs_length=0,
+        tile_data_offset=tile_off,
+        tile_data_length=len(payload),
+        num_addressed_tiles=1,
+        num_tile_entries=1,
+        num_tile_contents=1,
+        clustered=True,
+        internal_compression=_pmtiles.COMPRESSION_NONE,
+        tile_compression=_pmtiles.COMPRESSION_NONE,
+        tile_type=1,
+        min_zoom=0,
+        max_zoom=0,
+        min_lon_e7=-180_0000000,
+        min_lat_e7=-85_0000000,
+        max_lon_e7=180_0000000,
+        max_lat_e7=85_0000000,
+        center_zoom=0,
+        center_lon_e7=0,
+        center_lat_e7=0,
+    )
+    archive = hdr.to_bytes() + root_raw + meta_plain + payload
+    out = _pmtiles.extract_pmtiles_url(
+        "https://example.com/plain.pmtiles",
+        (-10.0, -10.0, 10.0, 10.0),
+        min_zoom=0,
+        max_zoom=0,
+        fetch_range=lambda _u, off, length, _t: archive[off : off + length],
+    )
+    out_hdr = _pmtiles.PmtilesHeader.parse(out)
+    assert out_hdr.internal_compression == _pmtiles.COMPRESSION_GZIP
+    out_meta = gzip.decompress(
+        out[out_hdr.metadata_offset : out_hdr.metadata_offset + out_hdr.metadata_length]
+    )
+    assert out_meta == meta_plain

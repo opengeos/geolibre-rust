@@ -568,14 +568,25 @@ def extract_pmtiles_url(
 
     matched.sort(key=lambda e: e.tile_id)
 
-    # Fetch metadata (from prelude when already buffered, otherwise via Range).
+    # Fetch metadata (from prelude when already buffered, otherwise via Range)
+    # and normalize to gzip so it matches the output header's internal_compression.
     meta_end = header.metadata_offset + header.metadata_length
     if header.metadata_length == 0:
         metadata_bytes = b""
-    elif meta_end <= len(prelude):
-        metadata_bytes = prelude[header.metadata_offset : meta_end]
     else:
-        metadata_bytes = range_fn(url, header.metadata_offset, header.metadata_length, timeout)
+        if meta_end <= len(prelude):
+            metadata_raw = prelude[header.metadata_offset : meta_end]
+        else:
+            metadata_raw = range_fn(
+                url, header.metadata_offset, header.metadata_length, timeout
+            )
+        if header.internal_compression == COMPRESSION_GZIP:
+            metadata_bytes = metadata_raw
+        else:
+            metadata_plain = _decompress_internal(
+                header.internal_compression, metadata_raw
+            )
+            metadata_bytes = gzip.compress(metadata_plain)
 
     # Deduplicate source tile spans and fetch them in coalesced Range requests.
     unique_spans = sorted({(header.tile_data_offset + e.offset, e.length) for e in matched})

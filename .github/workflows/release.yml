@@ -275,8 +275,8 @@ jobs:
 
   # One upload for all platforms, and only when every one of them built: a
   # release never ends up with some platforms silently missing. It waits for
-  # `publish-github` so the two never create the release concurrently, while
-  # still running if the WASM publish path failed.
+  # `publish-github` so the two never race to create the GitHub Release, while
+  # still running if `publish-github` failed.
   native-publish:
     needs: [native, publish-github]
     if: ${{ !cancelled() && needs.native.result == 'success' }}

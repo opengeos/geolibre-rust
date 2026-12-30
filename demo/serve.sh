@@ -36,6 +36,7 @@ trap 'rm -rf "$STAGE"' EXIT
 sed 's/__BUILD__/dev/g' "$DEMO_DIR/index.html" > "$STAGE/index.html"
 sed 's/__BUILD__/dev/g' "$DEMO_DIR/benchmark.html" > "$STAGE/benchmark.html"
 cp "$TOOLS_MJS" "$CLI_WASM" "$LIB_JS" "$LIB_WASM" "$SAMPLE" "$STAGE/"
+bash "$ROOT/scripts/vendor_wasi_shim.sh" "$STAGE/vendor/browser_wasi_shim"
 
 echo "Serving demo at http://127.0.0.1:$PORT/  (Ctrl-C to stop)"
 cd "$STAGE"

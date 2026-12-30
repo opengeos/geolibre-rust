@@ -110,6 +110,7 @@
       let sampleBytes = null; // lazily-fetched bundled sample.tif
       let selected = null;
       let activeDownloadUrl = null;
+      let runGeneration = 0;
 
       function revokeDownloadUrl() {
         if (activeDownloadUrl) {
@@ -117,7 +118,9 @@
           activeDownloadUrl = null;
         }
       }
-      window.addEventListener("pagehide", revokeDownloadUrl);
+      window.addEventListener("pagehide", (event) => {
+        if (!event.persisted) revokeDownloadUrl();
+      });
 
       const basename = (p) => String(p).split(/[\\/]/).pop();
       const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -368,6 +371,7 @@
       ];
 
       function renderDetail() {
+        runGeneration += 1;
         revokeDownloadUrl();
         const t = selected;
         $("placeholder").hidden = true;
@@ -525,17 +529,22 @@
       }
 
       async function run() {
+        const gen = ++runGeneration;
         const t = selected;
-        $("run").disabled = true;
-        $("output").hidden = false;
-        $("output").textContent = `Running ${t.id}...`;
+        const runBtn = $("run");
+        const outEl = $("output");
         const dl = $("download");
+        runBtn.disabled = true;
+        outEl.hidden = false;
+        outEl.textContent = `Running ${t.id}...`;
         dl.hidden = true;
         revokeDownloadUrl();
         try {
           const { args, inputs, outputs } = await buildInvocation();
+          if (gen !== runGeneration || !dl.isConnected) return;
           const t0 = performance.now();
           const { exitCode, stdout, files } = await runTool(t.id, { args, input: inputs });
+          if (gen !== runGeneration || !dl.isConnected) return;
           const ms = Math.round(performance.now() - t0);
 
           const produced = Object.entries(files);
@@ -543,7 +552,7 @@
             `exit code: ${exitCode}  (${ms} ms)\n\n` +
             `stdout:\n${stdout.length ? stdout.join("\n") : "(no output)"}\n\n` +
             `files written: ${produced.length ? produced.map(([n, b]) => `${n} (${b.length} bytes)`).join(", ") : "(none)"}`;
-          $("output").textContent = report;
+          outEl.textContent = report;
 
           // Offer the declared output (or, failing that, the first new file) for download.
           const pick =
@@ -558,11 +567,12 @@
             dl.hidden = false;
           }
         } catch (e) {
+          if (gen !== runGeneration || !outEl.isConnected) return;
           // Prefer the message: for a guest trap runTool folds the tool's own
           // stderr into it, whereas the stack is just wasm-function offsets.
-          $("output").textContent = "Error: " + (e && e.message ? e.message : e);
+          outEl.textContent = "Error: " + (e && e.message ? e.message : e);
         } finally {
-          $("run").disabled = false;
+          if (gen === runGeneration && runBtn.isConnected) runBtn.disabled = false;
         }
       }
 

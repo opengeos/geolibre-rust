@@ -76,13 +76,30 @@ fn sample_format_str(sf: SampleFormat) -> String {
 }
 
 /// Axis-aligned bounds `[min_x, min_y, max_x, max_y]` (dataset CRS) from an
-/// affine geo-transform and image size.
+/// affine geo-transform and image size, accounting for rotation and shear by
+/// transforming all four corners `(0,0)`, `(w,0)`, `(0,h)`, `(w,h)`.
 fn bbox_from_gt(g: &GeoTransform, width: u32, height: u32) -> [f64; 4] {
-    let x0 = g.x_origin;
-    let x1 = g.x_origin + width as f64 * g.pixel_width;
-    let y0 = g.y_origin;
-    let y1 = g.y_origin + height as f64 * g.pixel_height;
-    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+    let w = width as f64;
+    let h = height as f64;
+    let corners = [
+        (0.0, 0.0),
+        (w, 0.0),
+        (0.0, h),
+        (w, h),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (col, row) in corners {
+        let x = g.x_origin + col * g.pixel_width + row * g.row_rotation;
+        let y = g.y_origin + col * g.col_rotation + row * g.pixel_height;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    [min_x, min_y, max_x, max_y]
 }
 
 /// Build the source CRS for lon/lat conversion using the pure-Rust
@@ -189,12 +206,19 @@ pub fn transform_bbox_epsg(src_epsg: u32, dst_epsg: u32, bbox: Vec<f64>) -> Resu
     if bbox.len() != 4 {
         return Err(JsValue::from_str("bbox must contain [min_x,min_y,max_x,max_y]"));
     }
-    if src_epsg == dst_epsg {
-        return Ok(bbox);
+    let (min_x, min_y, max_x, max_y) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        || min_x >= max_x
+        || min_y >= max_y
+    {
+        return Err(JsValue::from_str("bbox must be finite and ordered min < max"));
     }
 
     let src = wbprojection::Crs::from_epsg(src_epsg)
         .map_err(|e| JsValue::from_str(&format!("invalid source EPSG:{src_epsg}: {e}")))?;
+    if src_epsg == dst_epsg {
+        return Ok(bbox);
+    }
     let dst = wbprojection::Crs::from_epsg(dst_epsg)
         .map_err(|e| JsValue::from_str(&format!("invalid destination EPSG:{dst_epsg}: {e}")))?;
 
@@ -202,13 +226,11 @@ pub fn transform_bbox_epsg(src_epsg: u32, dst_epsg: u32, bbox: Vec<f64>) -> Resu
 }
 
 fn transform_points_between_crs(src: &wbprojection::Crs, dst: &wbprojection::Crs, xy: &[f64]) -> Result<Vec<f64>, JsValue> {
-    if xy.len() % 2 != 0 {
+    if !xy.len().is_multiple_of(2) {
         return Err(JsValue::from_str("coordinates must contain x,y pairs"));
     }
     let mut out = Vec::with_capacity(xy.len());
-    for pair in xy.chunks_exact(2) {
-        let x = pair[0];
-        let y = pair[1];
+    for &[x, y] in xy.as_chunks::<2>().0 {
         if !(x.is_finite() && y.is_finite()) {
             out.push(f64::NAN);
             out.push(f64::NAN);
@@ -226,11 +248,24 @@ fn transform_points_between_crs(src: &wbprojection::Crs, dst: &wbprojection::Crs
 /// Reproject x,y coordinate pairs between two EPSG CRSs.
 #[wasm_bindgen]
 pub fn transform_points_epsg(src_epsg: u32, dst_epsg: u32, xy: Vec<f64>) -> Result<Vec<f64>, JsValue> {
-    if src_epsg == dst_epsg {
-        return Ok(xy);
+    if !xy.len().is_multiple_of(2) {
+        return Err(JsValue::from_str("coordinates must contain x,y pairs"));
     }
     let src = wbprojection::Crs::from_epsg(src_epsg)
         .map_err(|e| JsValue::from_str(&format!("invalid source EPSG:{src_epsg}: {e}")))?;
+    if src_epsg == dst_epsg {
+        let mut out = Vec::with_capacity(xy.len());
+        for &[x, y] in xy.as_chunks::<2>().0 {
+            if x.is_finite() && y.is_finite() {
+                out.push(x);
+                out.push(y);
+            } else {
+                out.push(f64::NAN);
+                out.push(f64::NAN);
+            }
+        }
+        return Ok(out);
+    }
     let dst = wbprojection::Crs::from_epsg(dst_epsg)
         .map_err(|e| JsValue::from_str(&format!("invalid destination EPSG:{dst_epsg}: {e}")))?;
 
@@ -261,20 +296,82 @@ Use geotiff_info for metadata, or stream tiles with CogStream.",
     }
 }
 
-/// Compute min/max/mean/valid over band 0, returned as a JSON string.
-fn stats_json_from(gt: &GeoTiff) -> String {
+/// Decode a single band as `Vec<f64>` using native per-band reads whenever
+/// supported by `wbgeotiff`, avoiding a full multi-band `read_all_f64()` decode
+/// on multi-band imagery.
+fn read_single_band_f64(gt: &GeoTiff, band: usize) -> Result<Vec<f64>, String> {
+    let (w, h, bands) = (gt.width(), gt.height(), gt.band_count());
+    if band >= bands {
+        return Err(format!("band {band} out of range (bands={bands})"));
+    }
+    let bps = gt.bits_per_sample();
+    let sf = gt.sample_format();
+    match (sf, bps) {
+        (SampleFormat::Uint, 8) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_u8(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        (SampleFormat::Int, 8) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_i8(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        (SampleFormat::Uint, 16) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_u16(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        (SampleFormat::Int, 16) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_i16(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        (SampleFormat::Uint, 32) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_u32(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        (SampleFormat::Int, 32) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_i32(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        (SampleFormat::IeeeFloat, 32) => {
+            guard_full_read(w, h, 1, 8)?;
+            gt.read_band_f32(band)
+                .map(|v| v.into_iter().map(f64::from).collect())
+                .map_err(|e| format!("read: {e}"))
+        }
+        _ => {
+            guard_full_read(w, h, bands, 8)?;
+            let all = gt.read_all_f64().map_err(|e| format!("read: {e}"))?;
+            if bands <= 1 {
+                Ok(all)
+            } else {
+                Ok(all.into_iter().skip(band).step_by(bands).collect())
+            }
+        }
+    }
+}
+
+/// Compute min/max/mean/valid over `band` (0-based), returned as a JSON string.
+fn band_stats_json_from(gt: &GeoTiff, band: usize) -> String {
     let (w, h, bands) = (gt.width(), gt.height(), gt.band_count());
     let epsg = gt.epsg().map(|e| e.to_string()).unwrap_or_else(|| "null".into());
-    if let Err(e) = guard_full_read(w, h, bands, 8) {
-        return err_json(&e);
-    }
-    let values = match gt.read_all_f64() {
+    let values = match read_single_band_f64(gt, band) {
         Ok(v) => v,
-        Err(e) => return err_json(&format!("read: {e}")),
+        Err(e) => return err_json(&e),
     };
     let nodata = gt.no_data();
     let (mut min, mut max, mut sum, mut count) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, 0u64);
-    for &v in values.iter().step_by(bands.max(1)) {
+    for v in values {
         if !v.is_finite() { continue; }
         if let Some(nd) = nodata { if v == nd { continue; } }
         if v < min { min = v; }
@@ -284,15 +381,73 @@ fn stats_json_from(gt: &GeoTiff) -> String {
     }
     if count == 0 {
         return format!(
-            "{{\"ok\":true,\"width\":{w},\"height\":{h},\"bands\":{bands},\"epsg\":{epsg},\
+            "{{\"ok\":true,\"width\":{w},\"height\":{h},\"bands\":{bands},\"band\":{band},\"epsg\":{epsg},\
 \"valid\":0,\"min\":null,\"max\":null,\"mean\":null}}"
         );
     }
     let mean = sum / count as f64;
     format!(
-        "{{\"ok\":true,\"width\":{w},\"height\":{h},\"bands\":{bands},\"epsg\":{epsg},\
+        "{{\"ok\":true,\"width\":{w},\"height\":{h},\"bands\":{bands},\"band\":{band},\"epsg\":{epsg},\
 \"valid\":{count},\"min\":{},\"max\":{},\"mean\":{}}}",
         json_f64(min), json_f64(max), json_f64(mean)
+    )
+}
+
+/// Compute min/max/mean/valid over band 0, returned as a JSON string.
+fn stats_json_from(gt: &GeoTiff) -> String {
+    band_stats_json_from(gt, 0)
+}
+
+/// Format shared GeoTIFF metadata JSON used by both [`geotiff_info`] and
+/// [`GeoTiffReader::info_json`].
+#[allow(clippy::too_many_arguments)]
+fn format_geotiff_info(
+    width: u32,
+    height: u32,
+    bands: usize,
+    epsg: Option<u16>,
+    proj_string: Option<&str>,
+    nodata: Option<f64>,
+    bits_per_sample: u16,
+    sample_format: SampleFormat,
+    compression: Compression,
+    tiled: bool,
+    is_bigtiff: bool,
+    geo_transform: Option<&GeoTransform>,
+) -> String {
+    let epsg_json = epsg.map(|e| e.to_string()).unwrap_or_else(|| "null".into());
+    let (bbox, center, center_lonlat, bbox_lonlat) = match geo_transform {
+        Some(g) => {
+            let b = bbox_from_gt(g, width, height);
+            let cx = (b[0] + b[2]) / 2.0;
+            let cy = (b[1] + b[3]) / 2.0;
+            let bbox = format!(
+                "[{},{},{},{}]",
+                json_f64(b[0]), json_f64(b[1]), json_f64(b[2]), json_f64(b[3])
+            );
+            let center = format!("[{},{}]", json_f64(cx), json_f64(cy));
+            let cll = match to_lonlat(epsg, proj_string, cx, cy) {
+                Some((lon, lat)) => format!("[{},{}]", json_f64(lon), json_f64(lat)),
+                None => "null".into(),
+            };
+            let bll = match bounds_lonlat(epsg, proj_string, b).as_slice() {
+                [a, c, d, e] => format!(
+                    "[{},{},{},{}]",
+                    json_f64(*a), json_f64(*c), json_f64(*d), json_f64(*e)
+                ),
+                _ => "null".into(),
+            };
+            (bbox, center, cll, bll)
+        }
+        None => ("null".into(), "null".into(), "null".into(), "null".into()),
+    };
+    format!(
+        "{{\"ok\":true,\"width\":{width},\"height\":{height},\"bands\":{bands},\"epsg\":{epsg_json},\"nodata\":{},\
+\"bits_per_sample\":{bits_per_sample},\"sample_format\":\"{}\",\"compression\":\"{}\",\"tiled\":{tiled},\"bigtiff\":{is_bigtiff},\
+\"bbox\":{bbox},\"center\":{center},\"center_lonlat\":{center_lonlat},\"bbox_lonlat\":{bbox_lonlat}}}",
+        json_opt_f64(nodata),
+        json_escape(&sample_format_str(sample_format)),
+        json_escape(&format!("{compression:?}")),
     )
 }
 
@@ -310,50 +465,37 @@ pub fn geotiff_info(data: &[u8]) -> String {
         Ok(m) => m,
         Err(e) => return err_json(&format!("decode: {e}")),
     };
-    let epsg = m.epsg.map(|e| e.to_string()).unwrap_or_else(|| "null".into());
-    let (bbox, center, center_lonlat, bbox_lonlat) = match m.geo_transform.as_ref() {
-        Some(g) => {
-            let b = bbox_from_gt(g, m.width, m.height);
-            let cx = (b[0] + b[2]) / 2.0;
-            let cy = (b[1] + b[3]) / 2.0;
-            let bbox = format!(
-                "[{},{},{},{}]",
-                json_f64(b[0]), json_f64(b[1]), json_f64(b[2]), json_f64(b[3])
-            );
-            let center = format!("[{},{}]", json_f64(cx), json_f64(cy));
-            let ps = m.proj_string.as_deref();
-            let cll = match to_lonlat(m.epsg, ps, cx, cy) {
-                Some((lon, lat)) => format!("[{},{}]", json_f64(lon), json_f64(lat)),
-                None => "null".into(),
-            };
-            let bll = match bounds_lonlat(m.epsg, ps, b).as_slice() {
-                [a, c, d, e] => format!(
-                    "[{},{},{},{}]",
-                    json_f64(*a), json_f64(*c), json_f64(*d), json_f64(*e)
-                ),
-                _ => "null".into(),
-            };
-            (bbox, center, cll, bll)
-        }
-        None => ("null".into(), "null".into(), "null".into(), "null".into()),
-    };
-    format!(
-        "{{\"ok\":true,\"width\":{},\"height\":{},\"bands\":{},\"epsg\":{},\"nodata\":{},\
-\"bits_per_sample\":{},\"sample_format\":\"{}\",\"compression\":\"{}\",\"tiled\":{},\"bigtiff\":{},\
-\"bbox\":{},\"center\":{},\"center_lonlat\":{},\"bbox_lonlat\":{}}}",
-        m.width, m.height, m.bands, epsg, json_opt_f64(m.no_data),
-        m.bits_per_sample, json_escape(&sample_format_str(m.sample_format)),
-        json_escape(&format!("{:?}", m.compression)), m.tiled, m.is_bigtiff,
-        bbox, center, center_lonlat, bbox_lonlat
+    format_geotiff_info(
+        m.width,
+        m.height,
+        m.bands.into(),
+        m.epsg,
+        m.proj_string.as_deref(),
+        m.no_data,
+        m.bits_per_sample,
+        m.sample_format,
+        m.compression,
+        m.tiled,
+        m.is_bigtiff,
+        m.geo_transform.as_ref(),
     )
 }
 
 /// Decode a GeoTIFF and return band-0 summary statistics as JSON:
-/// `{"ok":true,"width","height","bands","epsg","valid","min","max","mean"}`.
+/// `{"ok":true,"width","height","bands","band","epsg","valid","min","max","mean"}`.
 #[wasm_bindgen]
 pub fn geotiff_stats(data: &[u8]) -> String {
     match GeoTiff::from_bytes(data) {
         Ok(gt) => stats_json_from(&gt),
+        Err(e) => err_json(&format!("decode: {e}")),
+    }
+}
+
+/// Decode a GeoTIFF and return summary statistics for 0-based `band` as JSON.
+#[wasm_bindgen]
+pub fn geotiff_band_stats(data: &[u8], band: usize) -> String {
+    match GeoTiff::from_bytes(data) {
+        Ok(gt) => band_stats_json_from(&gt, band),
         Err(e) => err_json(&format!("decode: {e}")),
     }
 }
@@ -378,6 +520,7 @@ pub fn version() -> String {
 #[wasm_bindgen]
 pub struct GeoTiffReader {
     inner: GeoTiff,
+    tiled: bool,
 }
 
 #[wasm_bindgen]
@@ -385,8 +528,9 @@ impl GeoTiffReader {
     /// Parse a GeoTIFF / BigTIFF / COG from raw bytes.
     #[wasm_bindgen(constructor)]
     pub fn new(data: &[u8]) -> Result<GeoTiffReader, JsValue> {
+        let tiled = GeoTiff::peek_meta(data).map(|m| m.tiled).unwrap_or(false);
         let inner = GeoTiff::from_bytes(data).map_err(jerr("decode"))?;
-        Ok(GeoTiffReader { inner })
+        Ok(GeoTiffReader { inner, tiled })
     }
 
     // ── metadata accessors ──
@@ -425,18 +569,24 @@ impl GeoTiffReader {
         }
     }
 
+    fn computed_bbox(&self) -> Option<[f64; 4]> {
+        self.inner
+            .geo_transform()
+            .map(|g| bbox_from_gt(g, self.inner.width(), self.inner.height()))
+    }
+
     /// Bounding box as `[min_x, min_y, max_x, max_y]`, or empty if not georeferenced.
     pub fn bounding_box(&self) -> Vec<f64> {
-        match self.inner.bounding_box() {
-            Some(b) => vec![b.min_x, b.min_y, b.max_x, b.max_y],
+        match self.computed_bbox() {
+            Some(b) => b.to_vec(),
             None => Vec::new(),
         }
     }
 
     /// Image center `[x, y]` in the dataset CRS, or empty if not georeferenced.
     pub fn center(&self) -> Vec<f64> {
-        match self.inner.bounding_box() {
-            Some(b) => vec![(b.min_x + b.max_x) / 2.0, (b.min_y + b.max_y) / 2.0],
+        match self.computed_bbox() {
+            Some(b) => vec![(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0],
             None => Vec::new(),
         }
     }
@@ -444,9 +594,9 @@ impl GeoTiffReader {
     /// Image center `[lon, lat]` in WGS84 degrees, or empty if not georeferenced
     /// or the CRS is not convertible.
     pub fn center_lonlat(&self) -> Vec<f64> {
-        let b = match self.inner.bounding_box() { Some(b) => b, None => return Vec::new() };
-        let cx = (b.min_x + b.max_x) / 2.0;
-        let cy = (b.min_y + b.max_y) / 2.0;
+        let Some(b) = self.computed_bbox() else { return Vec::new() };
+        let cx = (b[0] + b[2]) / 2.0;
+        let cy = (b[1] + b[3]) / 2.0;
         match to_lonlat(self.inner.epsg(), self.inner.proj_string().as_deref(), cx, cy) {
             Some((lon, lat)) => vec![lon, lat],
             None => Vec::new(),
@@ -456,9 +606,8 @@ impl GeoTiffReader {
     /// Bounds `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees, or empty
     /// if not convertible.
     pub fn bounds_lonlat(&self) -> Vec<f64> {
-        match self.inner.bounding_box() {
-            Some(b) => bounds_lonlat(self.inner.epsg(), self.inner.proj_string().as_deref(),
-                                     [b.min_x, b.min_y, b.max_x, b.max_y]),
+        match self.computed_bbox() {
+            Some(b) => bounds_lonlat(self.inner.epsg(), self.inner.proj_string().as_deref(), b),
             None => Vec::new(),
         }
     }
@@ -474,18 +623,29 @@ impl GeoTiffReader {
 
     /// Full metadata as a JSON string (same shape as [`geotiff_info`]).
     pub fn info_json(&self) -> String {
-        let epsg = self.inner.epsg().map(|e| e.to_string()).unwrap_or_else(|| "null".into());
-        format!(
-            "{{\"ok\":true,\"width\":{},\"height\":{},\"bands\":{},\"epsg\":{},\"nodata\":{},\
-\"bits_per_sample\":{},\"sample_format\":\"{}\",\"compression\":\"{:?}\"}}",
-            self.inner.width(), self.inner.height(), self.inner.band_count(), epsg,
-            json_opt_f64(self.inner.no_data()), self.inner.bits_per_sample(),
-            sample_format_str(self.inner.sample_format()), self.inner.compression()
+        format_geotiff_info(
+            self.inner.width(),
+            self.inner.height(),
+            self.inner.band_count(),
+            self.inner.epsg(),
+            self.inner.proj_string().as_deref(),
+            self.inner.no_data(),
+            self.inner.bits_per_sample(),
+            self.inner.sample_format(),
+            self.inner.compression(),
+            self.tiled,
+            self.inner.is_bigtiff,
+            self.inner.geo_transform(),
         )
     }
 
     /// Band-0 statistics as a JSON string (same shape as [`geotiff_stats`]).
     pub fn stats_json(&self) -> String { stats_json_from(&self.inner) }
+
+    /// Statistics for 0-based `band` as a JSON string (same shape as [`geotiff_band_stats`]).
+    pub fn band_stats_json(&self, band: usize) -> String {
+        band_stats_json_from(&self.inner, band)
+    }
 
     // ── data reads ──
     fn check_band(&self, band: usize) -> Result<(), JsValue> {
@@ -497,13 +657,9 @@ impl GeoTiffReader {
     }
 
     /// Read a band as `f64`, converting from any on-disk type. `Float64Array`.
+    /// Uses single-band decoding when supported to avoid decoding unrelated bands.
     pub fn read_band_f64(&self, band: usize) -> Result<Vec<f64>, JsValue> {
-        self.check_band(band)?;
-        let bands = self.inner.band_count();
-        guard_full_read(self.inner.width(), self.inner.height(), bands, 8)
-            .map_err(|e| JsValue::from_str(&e))?;
-        let all = self.inner.read_all_f64().map_err(jerr("read"))?;
-        if bands == 1 { Ok(all) } else { Ok(all.into_iter().skip(band).step_by(bands).collect()) }
+        read_single_band_f64(&self.inner, band).map_err(|e| JsValue::from_str(&e))
     }
 
     /// Read every band as `f64`, interleaved per pixel (`band0,band1,...`).
@@ -523,7 +679,7 @@ impl GeoTiffReader {
 
     /// Read a band's raw, undecoded-to-native bytes. `Uint8Array`.
     pub fn read_band_bytes(&self, band: usize) -> Result<Vec<u8>, JsValue> {
-        self.guard_native(band, (self.inner.bits_per_sample() as usize + 7) / 8)?;
+        self.guard_native(band, (self.inner.bits_per_sample() as usize).div_ceil(8))?;
         self.inner.read_band_bytes(band).map_err(jerr("read"))
     }
 
@@ -1000,8 +1156,43 @@ mod tests {
         check(builder.write_i16(&i16s).unwrap(), "int", 16, i16s.iter().step_by(2).map(|v| *v as f64).collect());
         let u32s: Vec<u32> = (0..n).map(|i| 4_000_000_000 + i as u32 * 1_000).collect();
         check(builder.write_u32(&u32s).unwrap(), "uint", 32, u32s.iter().step_by(2).map(|v| *v as f64).collect());
-        let i32s: Vec<i32> = (0..n).map(|i| -2_000_000_000 + i as i32 * 1_000).collect();
+        let i32s: Vec<i32> = (0..n).map(|i| -2_000_000_000 + i * 1_000).collect();
         check(builder.write_i32(&i32s).unwrap(), "int", 32, i32s.iter().step_by(2).map(|v| *v as f64).collect());
+    }
+
+    #[test]
+    fn bbox_from_gt_handles_rotation_and_shear() {
+        let gt = GeoTransform {
+            x_origin: 100.0,
+            pixel_width: 0.0,
+            row_rotation: 10.0,
+            y_origin: 200.0,
+            col_rotation: -5.0,
+            pixel_height: 0.0,
+        };
+        let b = bbox_from_gt(&gt, 4, 2);
+        // Corners: (100,200), (100,180), (120,200), (120,180)
+        assert_eq!(b, [100.0, 180.0, 120.0, 200.0]);
+    }
+
+    #[test]
+    fn band_stats_json_and_info_json_alignment() {
+        let mut builder = CogBuilder::new(2, 2, 2);
+        builder.set_epsg(4326);
+        builder.set_origin(0.0, 2.0, 1.0);
+        builder.set_overview_levels(Vec::new());
+        // Band 0 = [1, 2, 3, 4], Band 1 = [10, 20, 30, 40]
+        let pixels: Vec<f32> = vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0];
+        let bytes = builder.write_f32(&pixels).unwrap();
+
+        let reader = GeoTiffReader::new(&bytes).unwrap();
+        assert_eq!(reader.info_json(), geotiff_info(&bytes));
+
+        let s0 = reader.band_stats_json(0);
+        let s1 = reader.band_stats_json(1);
+        assert!(s0.contains("\"band\":0") && s0.contains("\"mean\":2.5"), "{s0}");
+        assert!(s1.contains("\"band\":1") && s1.contains("\"mean\":25"), "{s1}");
+        assert!(reader.band_stats_json(2).contains("\"ok\":false"));
     }
 
     #[test]

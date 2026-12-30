@@ -27,6 +27,7 @@
 //! Exit codes: `0` success, `1` tool/execution error, `2` usage error.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use geolibre_cli::wbcore::{AllowAllCapabilities, ProgressSink, ToolArgs, ToolContext};
@@ -64,8 +65,23 @@ fn main() -> ExitCode {
     }
 }
 
+fn decode_os_args(raw: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, String> {
+    raw.into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|bad| format!("invalid UTF-8 argument: {}", bad.to_string_lossy()))
+        })
+        .collect()
+}
+
 fn run_command() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let argv = match decode_os_args(std::env::args_os().skip(1)) {
+        Ok(argv) => argv,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
     run(&argv)
 }
 
@@ -124,12 +140,18 @@ fn run(argv: &[String]) -> ExitCode {
 /// Runs a single tool, mapping `--key=value` CLI flags onto the JSON [`ToolArgs`]
 /// the registry expects.
 fn run_tool(tool_id: &str, flags: &[String]) -> ExitCode {
-    let mut args = parse_args(flags);
+    let mut args = match parse_args(flags) {
+        Ok(args) => args,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
     let registry = build_registry();
     infer_args(&mut args, || text_keys(&registry, tool_id));
     decode_json_args(&mut args, || json_default_keys(&registry, tool_id));
 
-    let progress = StdoutProgress::default();
+    let progress = StdoutProgress;
     let capabilities = AllowAllCapabilities;
     let ctx = ToolContext {
         progress: &progress,
@@ -155,20 +177,28 @@ fn run_tool(tool_id: &str, flags: &[String]) -> ExitCode {
 /// Parses `--key=value`, `--key value`, and bare `--flag` tokens into
 /// [`ToolArgs`].
 ///
-/// Values are kept as text; a bare `--flag` with no value is treated as `true`.
-/// [`infer_args`] and [`decode_json_args`] then type them, which needs the tool's
-/// manifest.
-fn parse_args(flags: &[String]) -> ToolArgs {
+/// Rejects stray positional tokens, single-dash flags, and empty flag names
+/// (`--` or `--=value`). Values are kept as text; a bare `--flag` with no
+/// value is treated as `true`. [`infer_args`] and [`decode_json_args`] then
+/// type them, which needs the tool's manifest.
+fn parse_args(flags: &[String]) -> Result<ToolArgs, String> {
     let mut args: BTreeMap<String, Value> = BTreeMap::new();
     let mut i = 0;
     while i < flags.len() {
         let token = &flags[i];
         let Some(stripped) = token.strip_prefix("--") else {
-            i += 1;
-            continue;
+            return Err(format!(
+                "unexpected argument (expected --key=value): {token}"
+            ));
         };
+        if stripped.is_empty() {
+            return Err("empty flag name '--' is not allowed".to_string());
+        }
 
         if let Some((key, value)) = stripped.split_once('=') {
+            if key.is_empty() {
+                return Err(format!("missing flag name in argument: {token}"));
+            }
             args.insert(key.to_string(), Value::from(value));
             i += 1;
         } else if i + 1 < flags.len() && !flags[i + 1].starts_with("--") {
@@ -180,7 +210,7 @@ fn parse_args(flags: &[String]) -> ToolArgs {
             i += 1;
         }
     }
-    args
+    Ok(args)
 }
 
 /// Types the values in `args` to match the JSON shapes tools expect: `true`/`false`
@@ -344,7 +374,6 @@ fn text_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> {
 /// Progress sink that forwards tool messages to stdout (captured by the WASI
 /// shim and surfaced to JS). Per-percent progress is dropped to keep stdout
 /// quiet; flip `EMIT_PROGRESS` if you want it.
-#[derive(Default)]
 struct StdoutProgress;
 
 const EMIT_PROGRESS: bool = false;
@@ -392,7 +421,8 @@ mod tests {
             "--grid_size=64".to_string(),
             "--sea=true".to_string(),
             "--flag".to_string(),
-        ]);
+        ])
+        .unwrap();
         infer_args(&mut args, || keys(&["value_field", "prefix"]));
         assert_eq!(args["value_field"], Value::from("2020"));
         assert_eq!(args["prefix"], Value::from("001"));
@@ -442,7 +472,7 @@ mod tests {
             "--input=/work/[dem].tif".to_string(),
             "--expression={dem} * 2".to_string(),
         ];
-        let mut args = parse_args(&flags);
+        let mut args = parse_args(&flags).unwrap();
         let json = keys(&["scales", "background_clr", "library", "input", "expression"]);
         decode_json_args(&mut args, || json);
         assert_eq!(args["scales"], serde_json::json!([8, 16]));
@@ -458,7 +488,8 @@ mod tests {
         let mut args = parse_args(&[
             r#"--lags_json=[{"lag":1}]"#.to_string(),
             r#"--pca_report={"eigenvalues":[1]}"#.to_string(),
-        ]);
+        ])
+        .unwrap();
         decode_json_args(&mut args, || keys(&["scales"]));
         assert_eq!(args["lags_json"], Value::from(r#"[{"lag":1}]"#));
         assert_eq!(args["pca_report"], Value::from(r#"{"eigenvalues":[1]}"#));
@@ -466,7 +497,7 @@ mod tests {
 
     #[test]
     fn skips_manifest_lookup_without_json_values() {
-        let mut args = parse_args(&["--input=dem.tif".to_string(), "--z=2".to_string()]);
+        let mut args = parse_args(&["--input=dem.tif".to_string(), "--z=2".to_string()]).unwrap();
         decode_json_args(&mut args, || panic!("manifests built for plain args"));
         assert_eq!(args["input"], Value::from("dem.tif"));
     }
@@ -491,9 +522,40 @@ mod tests {
             "degrees".to_string(),
             "--zero-background".to_string(),
         ];
-        let args = parse_args(&flags);
+        let args = parse_args(&flags).unwrap();
         assert_eq!(args["input"], Value::String("/work/dem.tif".to_string()));
         assert_eq!(args["units"], Value::String("degrees".to_string()));
         assert_eq!(args["zero-background"], Value::Bool(true));
+    }
+
+    #[test]
+    fn rejects_stray_tokens_and_empty_flag_names() {
+        for bad in [
+            vec!["stray".to_string()],
+            vec!["-x".to_string()],
+            vec!["--input=a.tif".to_string(), "extra".to_string()],
+            vec!["--".to_string()],
+            vec!["--=value".to_string()],
+        ] {
+            assert!(parse_args(&bad).is_err(), "expected error for {bad:?}");
+        }
+        assert_eq!(
+            run(&["slope".to_string(), "stray".to_string()]),
+            ExitCode::from(2)
+        );
+    }
+
+    #[test]
+    fn decode_os_args_accepts_utf8_and_rejects_invalid_bytes() {
+        let ok = decode_os_args([OsString::from("list"), OsString::from("--flag")]).unwrap();
+        assert_eq!(ok, vec!["list".to_string(), "--flag".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![b'a', 0xff, b'b']);
+            let err = decode_os_args([bad]).unwrap_err();
+            assert!(err.contains("UTF-8"), "{err}");
+        }
     }
 }

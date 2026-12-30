@@ -40,6 +40,8 @@ export interface ExtractCogSubsetOptions {
   initialHeaderBytes?: number;
   /** Maximum COG header prefix size in bytes. Default 8388608. */
   maxHeaderBytes?: number;
+  /** Maximum number of concurrent tile range fetches. Default 6. */
+  concurrency?: number;
 }
 
 export interface ExtractWmsSubsetOptions {
@@ -92,6 +94,8 @@ export interface ExtractXyzTileSubsetOptions {
   nodata?: number;
   /** Extra fetch options used for tile requests. */
   fetchOptions?: RequestInit;
+  /** Maximum number of concurrent tile fetches. Default 6. */
+  concurrency?: number;
 }
 
 /** A single parameter in a tool manifest. */
@@ -114,6 +118,10 @@ export interface ToolManifest {
 /** Compile the WASI tool runner once. Omit `source` in browsers/bundlers; pass
  *  the wasm bytes or a URL/Response in Node. */
 export function initTools(source?: URL | Response | BufferSource | string): Promise<WebAssembly.Module>;
+
+/** Initialize the `geolibre-wasm` library once. Omit `source` in browsers/bundlers;
+ *  pass `geolibre_wasm_bg.wasm` bytes, a WebAssembly.Module, or a URL/Response in Node. */
+export function initLibrary(source?: URL | Response | BufferSource | WebAssembly.Module | string): Promise<unknown>;
 
 /** List every available tool id. */
 export function listTools(): Promise<string[]>;

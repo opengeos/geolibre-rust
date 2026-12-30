@@ -27,27 +27,28 @@ const OSM_DOWNLOAD_TOOL_ID = "download_osm_vector";
 // "Use map extent" / "Draw on map" bbox affordance the COG/WMS/XYZ extractors
 // get. The native `geolibre` CLI keeps its local file→file behaviour.
 const PMTILES_EXTRACT_EXTRA_PARAMS = [
-  { name: "url", description: "HTTP(S) PMTiles URL. Provide either url or input; HTTP sources use byte-range requests (the host must allow cross-origin Range reads).", required: false, schema: { type: "string" } },
-  { name: "bbox_crs", description: "EPSG code of the bbox coordinates. Defaults to 4326 (WGS84 lon/lat); other CRSs are reprojected to 4326.", required: false, schema: { kind: "scalar", scalar: "integer" } },
+  { name: "url", description: "HTTP(S) PMTiles URL. Provide either url or input; HTTP sources use byte-range requests (the host must allow cross-origin Range reads).", required: false, data_kind: "string", schema: { kind: "string" } },
+  { name: "bbox_crs", description: "EPSG code of the bbox coordinates. Defaults to 4326 (WGS84 lon/lat); other CRSs are reprojected to 4326.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
 ];
 const COG_SUBSET_MANIFEST = {
   id: COG_SUBSET_TOOL_ID,
   display_name: "Extract COG Subset",
   summary: "Extract a bbox subset from a local or HTTP Cloud Optimized GeoTIFF.",
   category: "Raster",
+  taxonomy: { category: "Raster", subcategory: "General" },
   license_tier: "Open",
   source: "geolibre",
   params: [
-    { name: "input", description: "Local COG file. Provide either input or url.", required: false, schema: { kind: "input", data_kind: "raster", sample_default: false } },
-    { name: "url", description: "HTTP(S) COG URL. Provide either url or input; HTTP sources use byte-range requests.", required: false, schema: { type: "string" } },
-    { name: "bbox", description: "Bounding box as minX,minY,maxX,maxY in bbox_crs.", required: true, schema: { type: "string" } },
-    { name: "bbox_crs", description: "EPSG code of bbox coordinates.", required: true, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "output", description: "Output COG path.", required: false, schema: { type: "string" } },
-    { name: "bands", description: "Bands to write, as 1-based numbers separated by commas (for example 1 or 4,3,2). They are written in the order given. Defaults to all bands.", required: false, schema: { type: "string" } },
-    { name: "level", description: "COG overview level to read; 0 is full resolution.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "resolution", description: "Target output pixel size. Uses output_crs units when output_crs is set; otherwise bbox_crs units. Selects the closest COG overview when level is omitted.", required: false, schema: { kind: "scalar", scalar: "float" } },
-    { name: "output_crs", description: "Optional output EPSG code. When set, the subset is reprojected to this CRS. For source CRSs that cannot be written as EPSG metadata, defaults to bbox_crs.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "nodata", description: "Optional output nodata value. Used as reprojection fill and written as output nodata metadata.", required: false, schema: { kind: "scalar", scalar: "float" } },
+    { name: "input", description: "Local COG file. Provide either input or url.", required: false, io_role: "input", data_kind: "raster", schema: { kind: "input", data_kind: "raster", sample_default: false } },
+    { name: "url", description: "HTTP(S) COG URL. Provide either url or input; HTTP sources use byte-range requests.", required: false, data_kind: "string", schema: { kind: "string" } },
+    { name: "bbox", description: "Bounding box as minX,minY,maxX,maxY in bbox_crs.", required: true, data_kind: "string", schema: { kind: "string" } },
+    { name: "bbox_crs", description: "EPSG code of bbox coordinates.", required: true, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "output", description: "Output COG path.", required: false, io_role: "output", data_kind: "raster", schema: { kind: "output", data_kind: "raster" } },
+    { name: "bands", description: "Bands to write, as 1-based numbers separated by commas (for example 1 or 4,3,2). They are written in the order given. Defaults to all bands.", required: false, data_kind: "string", schema: { kind: "string" } },
+    { name: "level", description: "COG overview level to read; 0 is full resolution.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "resolution", description: "Target output pixel size. Uses output_crs units when output_crs is set; otherwise bbox_crs units. Selects the closest COG overview when level is omitted.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "float" } },
+    { name: "output_crs", description: "Optional output EPSG code. When set, the subset is reprojected to this CRS. For source CRSs that cannot be written as EPSG metadata, defaults to bbox_crs.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "nodata", description: "Optional output nodata value. Used as reprojection fill and written as output nodata metadata.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "float" } },
   ],
 };
 const WMS_SUBSET_MANIFEST = {
@@ -55,22 +56,23 @@ const WMS_SUBSET_MANIFEST = {
   display_name: "Extract WMS Subset",
   summary: "Request a bbox subset from a WMS GetMap endpoint and write it as a Deflate COG.",
   category: "Raster",
+  taxonomy: { category: "Raster", subcategory: "General" },
   license_tier: "Open",
   source: "geolibre",
   params: [
-    { name: "url", description: "WMS endpoint URL.", required: true, schema: { type: "string" } },
-    { name: "layers", description: "WMS layer name(s), comma-separated.", required: true, schema: { type: "string" } },
-    { name: "styles", description: "WMS style name(s), comma-separated. Defaults to empty.", required: false, schema: { type: "string" } },
-    { name: "bbox", description: "Bounding box as minX,minY,maxX,maxY in bbox_crs.", required: true, schema: { type: "string" } },
-    { name: "bbox_crs", description: "EPSG code of bbox coordinates.", required: true, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "output", description: "Output COG path.", required: false, schema: { type: "string" } },
-    { name: "resolution", description: "Target output pixel size in output_crs units when output_crs is set; otherwise bbox_crs units.", required: false, schema: { kind: "scalar", scalar: "float" } },
-    { name: "width", description: "Output request width in pixels. Used when resolution is omitted.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "height", description: "Output request height in pixels. Used when resolution is omitted.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "output_crs", description: "Optional output/request EPSG code. Defaults to bbox_crs.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "format", description: "WMS image format. Defaults to image/geotiff.", required: false, schema: { type: "string" } },
-    { name: "version", description: "WMS version. Defaults to 1.1.1.", required: false, schema: { type: "string" } },
-    { name: "nodata", description: "Optional output nodata value.", required: false, schema: { kind: "scalar", scalar: "float" } },
+    { name: "url", description: "WMS endpoint URL.", required: true, data_kind: "string", schema: { kind: "string" } },
+    { name: "layers", description: "WMS layer name(s), comma-separated.", required: true, data_kind: "string", schema: { kind: "string" } },
+    { name: "styles", description: "WMS style name(s), comma-separated. Defaults to empty.", required: false, data_kind: "string", schema: { kind: "string" } },
+    { name: "bbox", description: "Bounding box as minX,minY,maxX,maxY in bbox_crs.", required: true, data_kind: "string", schema: { kind: "string" } },
+    { name: "bbox_crs", description: "EPSG code of bbox coordinates.", required: true, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "output", description: "Output COG path.", required: false, io_role: "output", data_kind: "raster", schema: { kind: "output", data_kind: "raster" } },
+    { name: "resolution", description: "Target output pixel size in output_crs units when output_crs is set; otherwise bbox_crs units.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "float" } },
+    { name: "width", description: "Output request width in pixels. Used when resolution is omitted.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "height", description: "Output request height in pixels. Used when resolution is omitted.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "output_crs", description: "Optional output/request EPSG code. Defaults to bbox_crs.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "format", description: "WMS image format. Defaults to image/geotiff.", required: false, data_kind: "string", schema: { kind: "string" } },
+    { name: "version", description: "WMS version. Defaults to 1.1.1.", required: false, data_kind: "string", schema: { kind: "string" } },
+    { name: "nodata", description: "Optional output nodata value.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "float" } },
   ],
 };
 const XYZ_SUBSET_MANIFEST = {
@@ -78,21 +80,22 @@ const XYZ_SUBSET_MANIFEST = {
   display_name: "Extract XYZ Tile Subset",
   summary: "Fetch XYZ raster tiles for a bbox, mosaic them, and write a Deflate RGB COG.",
   category: "Raster",
+  taxonomy: { category: "Raster", subcategory: "General" },
   license_tier: "Open",
   source: "geolibre",
   params: [
-    { name: "url", description: "XYZ tile URL template, e.g. https://.../{z}/{x}/{y}.png.", required: true, schema: { type: "string" } },
-    { name: "zoom", description: "XYZ zoom level.", required: true, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "bbox", description: "Bounding box as minX,minY,maxX,maxY in bbox_crs.", required: true, schema: { type: "string" } },
-    { name: "bbox_crs", description: "EPSG code of bbox coordinates.", required: true, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "output", description: "Output COG path.", required: false, schema: { type: "string" } },
-    { name: "resolution", description: "Target output pixel size in output_crs units. Defaults to native tile resolution.", required: false, schema: { kind: "scalar", scalar: "float" } },
-    { name: "width", description: "Output width in pixels. Used when resolution is omitted.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "height", description: "Output height in pixels. Used when resolution is omitted.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "output_crs", description: "Optional output EPSG code. Defaults to bbox_crs.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "tile_size", description: "Tile size in pixels. Defaults to 256.", required: false, schema: { kind: "scalar", scalar: "integer" } },
-    { name: "subdomains", description: "Optional subdomain letters for {s}, e.g. abc.", required: false, schema: { type: "string" } },
-    { name: "nodata", description: "Optional output nodata value used for missing/transparent pixels.", required: false, schema: { kind: "scalar", scalar: "float" } },
+    { name: "url", description: "XYZ tile URL template, e.g. https://.../{z}/{x}/{y}.png.", required: true, data_kind: "string", schema: { kind: "string" } },
+    { name: "zoom", description: "XYZ zoom level.", required: true, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "bbox", description: "Bounding box as minX,minY,maxX,maxY in bbox_crs.", required: true, data_kind: "string", schema: { kind: "string" } },
+    { name: "bbox_crs", description: "EPSG code of bbox coordinates.", required: true, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "output", description: "Output COG path.", required: false, io_role: "output", data_kind: "raster", schema: { kind: "output", data_kind: "raster" } },
+    { name: "resolution", description: "Target output pixel size in output_crs units. Defaults to native tile resolution.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "float" } },
+    { name: "width", description: "Output width in pixels. Used when resolution is omitted.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "height", description: "Output height in pixels. Used when resolution is omitted.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "output_crs", description: "Optional output EPSG code. Defaults to bbox_crs.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "tile_size", description: "Tile size in pixels. Defaults to 256.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "integer" } },
+    { name: "subdomains", description: "Optional subdomain letters for {s}, e.g. abc.", required: false, data_kind: "string", schema: { kind: "string" } },
+    { name: "nodata", description: "Optional output nodata value used for missing/transparent pixels.", required: false, data_kind: "number", schema: { kind: "scalar", scalar: "float" } },
   ],
 };
 
@@ -128,14 +131,46 @@ export function initTools(source) {
   return _modulePromise;
 }
 
-function initLibrary() {
+/**
+ * Initialize the `geolibre-wasm` library once. In browsers/bundlers it fetches
+ * `geolibre_wasm_bg.wasm` relative to this module. In Node, pass the wasm bytes
+ * (Uint8Array / ArrayBuffer / WebAssembly.Module) or a URL/Response explicitly.
+ * @param {URL|Response|BufferSource|WebAssembly.Module|string} [source]
+ * @returns {Promise<unknown>}
+ */
+export function initLibrary(source) {
   if (!_libraryReady) {
-    _libraryReady = Promise.resolve().then(() => initGeoLibre()).catch((err) => {
-      _libraryReady = null;
-      throw err;
-    });
+    _libraryReady = Promise.resolve()
+      .then(() => (source === undefined ? initGeoLibre() : initGeoLibre(source)))
+      .catch((err) => {
+        _libraryReady = null;
+        throw err;
+      });
   }
   return _libraryReady;
+}
+
+const DEFAULT_TILE_CONCURRENCY = 6;
+const MAX_TILE_CONCURRENCY = 16;
+
+async function runWithConcurrency(items, limit, worker) {
+  if (items.length === 0) return;
+  const concurrency = Math.max(1, Math.min(limit, MAX_TILE_CONCURRENCY, items.length));
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (!failed && next < items.length) {
+        const index = next++;
+        try {
+          await worker(items[index], index);
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
+      }
+    }),
+  );
 }
 
 function toUint8Array(value) {
@@ -464,7 +499,18 @@ async function runOsmDownloadTool(args, inputFiles) {
       kumi: "https://overpass.kumi.systems/api/interpreter",
       fr: "https://overpass.openstreetmap.fr/api/interpreter",
     };
-    const endpoint = String(flags.overpass_url || endpointProfiles[String(flags.overpass_profile ?? "main")] || endpointProfiles.main);
+    let endpoint;
+    if (flags.overpass_url != null && flags.overpass_url !== true && String(flags.overpass_url).trim() !== "") {
+      endpoint = String(flags.overpass_url).trim();
+    } else {
+      const profile = String(flags.overpass_profile ?? "main").trim().toLowerCase();
+      if (!Object.hasOwn(endpointProfiles, profile)) {
+        throw new Error(
+          `unsupported overpass_profile: ${profile} (expected one of: ${Object.keys(endpointProfiles).join(", ")})`,
+        );
+      }
+      endpoint = endpointProfiles[profile];
+    }
     const endpointUrl = new URL(endpoint);
     if (endpointUrl.protocol !== "https:" || endpointUrl.username || endpointUrl.password) {
       throw new Error("Overpass endpoints must be credential-free HTTPS URLs");
@@ -1444,26 +1490,33 @@ export async function extractXyzTileSubset(url, opts) {
     mosaic[i + 3] = 0;
   }
 
+  const tileCoords = [];
   for (let ty = minTileY; ty <= maxTileY; ty++) {
     for (let tx = minTileX; tx <= maxTileX; tx++) {
-      const tileUrl = xyzTileUrl(url, tx, ty, zoom, subdomains);
-      const tile = await fetchTileRgba(tileUrl, opts.fetchOptions);
-      const copyW = Math.min(tileSize, tile.width);
-      const copyH = Math.min(tileSize, tile.height);
-      const dstX = (tx - minTileX) * tileSize;
-      const dstY = (ty - minTileY) * tileSize;
-      for (let row = 0; row < copyH; row++) {
-        for (let col = 0; col < copyW; col++) {
-          const src = (row * tile.width + col) * 4;
-          const dst = ((dstY + row) * mosaicWidth + dstX + col) * 4;
-          mosaic[dst] = tile.data[src];
-          mosaic[dst + 1] = tile.data[src + 1];
-          mosaic[dst + 2] = tile.data[src + 2];
-          mosaic[dst + 3] = tile.data[src + 3];
-        }
-      }
+      tileCoords.push([tx, ty]);
     }
   }
+  const tileConcurrency = Number.isInteger(opts.concurrency) && opts.concurrency > 0
+    ? opts.concurrency
+    : DEFAULT_TILE_CONCURRENCY;
+  await runWithConcurrency(tileCoords, tileConcurrency, async ([tx, ty]) => {
+    const tileUrl = xyzTileUrl(url, tx, ty, zoom, subdomains);
+    const tile = await fetchTileRgba(tileUrl, opts.fetchOptions);
+    const copyW = Math.min(tileSize, tile.width);
+    const copyH = Math.min(tileSize, tile.height);
+    const dstX = (tx - minTileX) * tileSize;
+    const dstY = (ty - minTileY) * tileSize;
+    for (let row = 0; row < copyH; row++) {
+      for (let col = 0; col < copyW; col++) {
+        const src = (row * tile.width + col) * 4;
+        const dst = ((dstY + row) * mosaicWidth + dstX + col) * 4;
+        mosaic[dst] = tile.data[src];
+        mosaic[dst + 1] = tile.data[src + 1];
+        mosaic[dst + 2] = tile.data[src + 2];
+        mosaic[dst + 3] = tile.data[src + 3];
+      }
+    }
+  });
 
   const mb0 = tileMercatorBounds(minTileX, maxTileY, zoom);
   const mb1 = tileMercatorBounds(maxTileX, minTileY, zoom);
@@ -1617,8 +1670,11 @@ export async function extractCogSubset(source, opts) {
     const tileSpecs = JSON.parse(stream.tiles_for_window(level, win.x, win.y, win.width, win.height));
     const out = new Float64Array(win.width * win.height * outBands);
     const tileStride = selected.tile_width * selected.tile_height * selected.bands;
+    const tileConcurrency = Number.isInteger(opts.concurrency) && opts.concurrency > 0
+      ? opts.concurrency
+      : DEFAULT_TILE_CONCURRENCY;
 
-    for (const tile of tileSpecs) {
+    await runWithConcurrency(tileSpecs, tileConcurrency, async (tile) => {
       const bytes = await reader.range(tile.offset, tile.length);
       const decoded = stream.decode_tile_f64(level, bytes);
       if (decoded.length !== tileStride) {
@@ -1641,7 +1697,7 @@ export async function extractCogSubset(source, opts) {
           }
         }
       }
-    }
+    });
 
     const subsetX0 = gt[0] + win.x * win.pixelWidth;
     const subsetY0 = gt[3] + win.y * win.pixelHeight;

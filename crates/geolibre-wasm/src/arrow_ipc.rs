@@ -245,11 +245,15 @@ fn build_geometry(layer: &Layer, encoding: Encoding, dims: i32) -> Result<ArrayR
                         exterior,
                         interiors,
                     }) => {
-                        coords.push_ring(exterior);
-                        part_offsets.push(coords.len());
-                        for hole in interiors {
-                            coords.push_ring(hole);
+                        if !exterior.coords().is_empty() {
+                            coords.push_ring(exterior);
                             part_offsets.push(coords.len());
+                            for hole in interiors {
+                                if !hole.coords().is_empty() {
+                                    coords.push_ring(hole);
+                                    part_offsets.push(coords.len());
+                                }
+                            }
                         }
                     }
                     Some(Geometry::MultiLineString(paths)) => {
@@ -275,11 +279,16 @@ fn build_geometry(layer: &Layer, encoding: Encoding, dims: i32) -> Result<ArrayR
             for g in geoms() {
                 if let Some(Geometry::MultiPolygon(parts)) = g {
                     for (exterior, interiors) in parts {
+                        if exterior.coords().is_empty() {
+                            continue;
+                        }
                         coords.push_ring(exterior);
                         ring_offsets.push(coords.len());
                         for hole in interiors {
-                            coords.push_ring(hole);
-                            ring_offsets.push(coords.len());
+                            if !hole.coords().is_empty() {
+                                coords.push_ring(hole);
+                                ring_offsets.push(coords.len());
+                            }
                         }
                         poly_offsets.push((ring_offsets.len() - 1) as i32);
                     }
@@ -374,9 +383,26 @@ pub fn to_ipc(layer: &Layer) -> Result<Vec<u8>, String> {
     let mut fields: Vec<Field> = Vec::with_capacity(layer.schema.len() + 1);
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(layer.schema.len() + 1);
 
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Reserve "geometry" for the GeoArrow geometry column so an attribute
+    // column named "geometry" never creates a duplicate Arrow schema name.
+    used_names.insert("geometry".to_string());
+
     for (i, def) in layer.schema.fields().iter().enumerate() {
         let col = build_attribute(layer, i, def.field_type);
-        fields.push(Field::new(def.name.clone(), col.data_type().clone(), true));
+        let mut name = def.name.clone();
+        if !used_names.insert(name.clone()) {
+            let mut suffix = 1usize;
+            loop {
+                let candidate = format!("{}_{suffix}", def.name);
+                if used_names.insert(candidate.clone()) {
+                    name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        fields.push(Field::new(name, col.data_type().clone(), true));
         columns.push(col);
     }
 
@@ -634,5 +660,33 @@ mod tests {
         let meta = extension_metadata(&layer);
         assert!(meta.contains("\\\"quoted\\\""), "unescaped WKT: {meta}");
         assert!(!meta.contains("crs_type"));
+    }
+
+    #[test]
+    fn empty_polygon_emits_zero_rings_and_disambiguates_geometry_attribute() {
+        let mut layer = Layer::new("dup_and_empty");
+        layer.add_field(FieldDef::new("geometry", FieldType::Text));
+        layer
+            .add_feature(
+                Some(Geometry::polygon(vec![], vec![])),
+                &[("geometry", FieldValue::Text("attr_val".into()))],
+            )
+            .unwrap();
+
+        let batch = read_back(&to_ipc(&layer).unwrap());
+        let schema = batch.schema();
+        let names: Vec<&str> = schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["geometry_1", "geometry"]);
+
+        let polys = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(polys.value_length(0), 0, "empty polygon must have 0 rings");
     }
 }

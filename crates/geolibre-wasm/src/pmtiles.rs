@@ -26,9 +26,326 @@
 use wasm_bindgen::prelude::*;
 
 use geolibre_pmtiles::extract::{ExtractOptions, Extractor};
+use geolibre_pmtiles::format::{
+    decompress, parse_directory, Entry, Header, TILETYPE_MVT, TILETYPE_PNG,
+};
+use geolibre_pmtiles::tilemath::zxy_to_tile_id;
+use geolibre_pmtiles::writer::{build_mvt, build_png, Tile};
 use geolibre_pmtiles::LonLatBounds;
 
 use crate::jerr;
+
+/// Maximum leaf directory hops when looking up a tile in a PMTiles archive.
+const MAX_LEAF_DEPTH: usize = 4;
+
+fn slice_checked<'a>(data: &'a [u8], offset: u64, length: u64, what: &str) -> Result<&'a [u8], String> {
+    let start = usize::try_from(offset).map_err(|_| format!("{what}: offset overflows usize"))?;
+    let len = usize::try_from(length).map_err(|_| format!("{what}: length overflows usize"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| format!("{what}: range overflow"))?;
+    data.get(start..end)
+        .ok_or_else(|| format!("{what}: range {start}..{end} out of bounds (len={})", data.len()))
+}
+
+fn pmtiles_info_impl(data: &[u8]) -> Result<String, String> {
+    let h = Header::parse(data).map_err(|e| format!("pmtiles: {e}"))?;
+    let b = h.bounds();
+    let meta_json = if h.metadata_length > 0 {
+        let raw = slice_checked(data, h.metadata_offset, h.metadata_length, "metadata")?;
+        let dec = decompress(raw, h.internal_compression).map_err(|e| format!("pmtiles: {e}"))?;
+        let s = std::str::from_utf8(&dec)
+            .map_err(|e| format!("pmtiles: metadata is not UTF-8: {e}"))?;
+        format!("\"{}\"", crate::json_escape(s))
+    } else {
+        "null".to_string()
+    };
+    Ok(format!(
+        "{{\"ok\":true,\"tile_type\":{},\"tile_compression\":{},\"internal_compression\":{},\
+         \"min_zoom\":{},\"max_zoom\":{},\"num_addressed_tiles\":{},\"num_tile_entries\":{},\
+         \"num_tile_contents\":{},\"clustered\":{},\"bounds\":[{},{},{},{}],\
+         \"center\":[{},{},{}],\"metadata\":{}}}",
+        h.tile_type,
+        h.tile_compression,
+        h.internal_compression,
+        h.min_zoom,
+        h.max_zoom,
+        h.num_addressed_tiles,
+        h.num_tile_entries,
+        h.num_tile_contents,
+        h.clustered,
+        crate::json_f64(b.min_lon),
+        crate::json_f64(b.min_lat),
+        crate::json_f64(b.max_lon),
+        crate::json_f64(b.max_lat),
+        crate::json_f64(h.center_lon_e7 as f64 / 1e7),
+        crate::json_f64(h.center_lat_e7 as f64 / 1e7),
+        h.center_zoom,
+        meta_json,
+    ))
+}
+
+fn find_entry(entries: &[Entry], tile_id: u64) -> Option<Entry> {
+    if entries.is_empty() {
+        return None;
+    }
+    let idx = entries.partition_point(|e| e.tile_id <= tile_id);
+    if idx == 0 {
+        return None;
+    }
+    let e = entries[idx - 1];
+    if e.run_length == 0 || tile_id < e.tile_id.saturating_add(u64::from(e.run_length)) {
+        Some(e)
+    } else {
+        None
+    }
+}
+
+fn check_zxy(z: u8, x: u32, y: u32) -> Result<u64, String> {
+    if z > 26 {
+        return Err(format!("pmtiles: zoom {z} out of range (max 26)"));
+    }
+    let dim = 1u32 << z;
+    if x >= dim || y >= dim {
+        return Err(format!("pmtiles: tile ({z}, {x}, {y}) out of range for zoom {z}"));
+    }
+    Ok(zxy_to_tile_id(z, x, y))
+}
+
+fn pmtiles_get_tile_impl(data: &[u8], z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, String> {
+    let h = Header::parse(data).map_err(|e| format!("pmtiles: {e}"))?;
+    let tile_id = check_zxy(z, x, y)?;
+    let mut dir_offset = h.root_dir_offset;
+    let mut dir_length = h.root_dir_length;
+    for _ in 0..=MAX_LEAF_DEPTH {
+        let raw_dir = slice_checked(data, dir_offset, dir_length, "directory")?;
+        let dec = decompress(raw_dir, h.internal_compression).map_err(|e| format!("pmtiles: {e}"))?;
+        let entries = parse_directory(&dec).map_err(|e| format!("pmtiles: {e}"))?;
+        let Some(entry) = find_entry(&entries, tile_id) else {
+            return Ok(None);
+        };
+        if entry.run_length > 0 {
+            let abs_off = h
+                .tile_data_offset
+                .checked_add(entry.offset)
+                .ok_or_else(|| "pmtiles: tile offset overflow".to_string())?;
+            let bytes = slice_checked(data, abs_off, u64::from(entry.length), "tile")?;
+            return Ok(Some(bytes.to_vec()));
+        }
+        dir_offset = h
+            .leaf_dirs_offset
+            .checked_add(entry.offset)
+            .ok_or_else(|| "pmtiles: leaf directory offset overflow".to_string())?;
+        dir_length = u64::from(entry.length);
+    }
+    Err("pmtiles: exceeded maximum leaf directory depth".to_string())
+}
+
+/// Inspect a PMTiles v3 archive held in memory and return its header + metadata
+/// as a JSON string.
+#[wasm_bindgen]
+pub fn pmtiles_info(data: &[u8]) -> Result<String, JsValue> {
+    pmtiles_info_impl(data).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Fetch one tile `(z, x, y)` from an in-memory PMTiles v3 archive. Returns
+/// `undefined` when the tile is not present.
+///
+/// Tile bytes are returned verbatim as stored in the archive (they may still be
+/// compressed according to the `tile_compression` field reported by
+/// [`pmtiles_info`]).
+#[wasm_bindgen]
+pub fn pmtiles_get_tile(data: &[u8], z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, JsValue> {
+    pmtiles_get_tile_impl(data, z, x, y).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Stateful builder that packs PNG or MVT tiles into a complete PMTiles v3
+/// archive in memory.
+#[wasm_bindgen]
+pub struct PmtilesWriter {
+    tile_type: u8,
+    tiles: Vec<Tile>,
+    seen_coords: std::collections::HashSet<(u8, u32, u32)>,
+    bounds: Option<LonLatBounds>,
+    metadata_json: Option<String>,
+}
+
+#[wasm_bindgen]
+impl PmtilesWriter {
+    /// Create a writer for `"png"` or `"mvt"` tiles.
+    #[wasm_bindgen(constructor)]
+    pub fn new(tile_type: &str) -> Result<PmtilesWriter, JsValue> {
+        let tt = match tile_type.trim().to_ascii_lowercase().as_str() {
+            "png" => TILETYPE_PNG,
+            "mvt" | "pbf" => TILETYPE_MVT,
+            other => {
+                return Err(JsValue::from_str(&format!(
+                    "unsupported tile_type '{other}' (expected 'png' or 'mvt')"
+                )))
+            }
+        };
+        Ok(PmtilesWriter {
+            tile_type: tt,
+            tiles: Vec::new(),
+            seen_coords: std::collections::HashSet::new(),
+            bounds: None,
+            metadata_json: None,
+        })
+    }
+
+    /// Override the WGS84 geographic bounds `[min_lon, min_lat, max_lon, max_lat]`.
+    pub fn set_bounds(
+        &mut self,
+        min_lon: f64,
+        min_lat: f64,
+        max_lon: f64,
+        max_lat: f64,
+    ) -> Result<(), JsValue> {
+        self.set_bounds_impl(min_lon, min_lat, max_lon, max_lat)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Optional JSON metadata string (used for MVT archives). Validated as JSON
+    /// immediately so malformed metadata fails before `finish()`.
+    pub fn set_metadata(&mut self, metadata_json: &str) -> Result<(), JsValue> {
+        self.set_metadata_impl(metadata_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Add one tile at `(z, x, y)`. Rejects out-of-range or duplicate `(z, x, y)`
+    /// coordinates immediately.
+    pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> Result<(), JsValue> {
+        self.add_tile_impl(z, x, y, data)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Number of tiles buffered so far.
+    #[wasm_bindgen(getter)]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Assemble and return the complete `.pmtiles` archive bytes. Preserves
+    /// buffered tiles if assembly fails so callers can inspect or retry.
+    pub fn finish(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.finish_impl().map_err(|e| JsValue::from_str(&e))
+    }
+}
+
+impl PmtilesWriter {
+    fn set_bounds_impl(
+        &mut self,
+        min_lon: f64,
+        min_lat: f64,
+        max_lon: f64,
+        max_lat: f64,
+    ) -> Result<(), String> {
+        if !(min_lon.is_finite()
+            && min_lat.is_finite()
+            && max_lon.is_finite()
+            && max_lat.is_finite())
+            || min_lon > max_lon
+            || min_lat > max_lat
+        {
+            return Err("bounds must be finite and ordered min <= max".to_string());
+        }
+        if !(-180.0..=180.0).contains(&min_lon)
+            || !(-180.0..=180.0).contains(&max_lon)
+            || !(-90.0..=90.0).contains(&min_lat)
+            || !(-90.0..=90.0).contains(&max_lat)
+        {
+            return Err(
+                "bounds must be within WGS84 ranges (lon in [-180, 180], lat in [-90, 90])"
+                    .to_string(),
+            );
+        }
+        self.bounds = Some(LonLatBounds {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        });
+        Ok(())
+    }
+
+    fn set_metadata_impl(&mut self, metadata_json: &str) -> Result<(), String> {
+        let parsed: serde_json::Value = serde_json::from_str(metadata_json)
+            .map_err(|e| format!("invalid metadata JSON: {e}"))?;
+        if self.tile_type == TILETYPE_MVT {
+            validate_mvt_metadata(&parsed)?;
+        }
+        self.metadata_json = Some(metadata_json.to_string());
+        Ok(())
+    }
+
+    fn add_tile_impl(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> Result<(), String> {
+        check_zxy(z, x, y)?;
+        if !self.seen_coords.insert((z, x, y)) {
+            return Err(format!("duplicate tile coordinate ({z}, {x}, {y})"));
+        }
+        self.tiles.push(Tile {
+            z,
+            x,
+            y,
+            data: data.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn finish_impl(&mut self) -> Result<Vec<u8>, String> {
+        if self.tiles.is_empty() {
+            return Err("PmtilesWriter: no tiles added".to_string());
+        }
+        // Validate everything before taking ownership of `self.tiles` so any
+        // validation error preserves buffered tiles without doubling memory
+        // via a deep clone.
+        match self.tile_type {
+            TILETYPE_PNG => {}
+            TILETYPE_MVT => {
+                let raw = self.metadata_json.as_deref().ok_or_else(|| {
+                    "PmtilesWriter: MVT archives require metadata JSON with a 'vector_layers' array (call set_metadata first)".to_string()
+                })?;
+                let parsed: serde_json::Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid metadata JSON: {e}"))?;
+                validate_mvt_metadata(&parsed)?;
+            }
+            other => return Err(format!("unsupported tile_type code: {other}")),
+        }
+        let min_zoom = self.tiles.iter().map(|t| t.z).min().unwrap_or(0);
+        let max_zoom = self.tiles.iter().map(|t| t.z).max().unwrap_or(0);
+        let bounds = self.bounds.unwrap_or(LonLatBounds {
+            min_lon: -180.0,
+            min_lat: -85.051_128_78,
+            max_lon: 180.0,
+            max_lat: 85.051_128_78,
+        });
+        let tiles = std::mem::take(&mut self.tiles);
+        self.seen_coords.clear();
+        match self.tile_type {
+            TILETYPE_PNG => build_png(tiles, &bounds, min_zoom, max_zoom)
+                .map_err(|e| format!("pmtiles write: {e}")),
+            TILETYPE_MVT => {
+                let meta = self.metadata_json.as_deref().unwrap_or("{}");
+                build_mvt(tiles, &bounds, min_zoom, max_zoom, meta.as_bytes())
+                    .map_err(|e| format!("pmtiles write: {e}"))
+            }
+            other => Err(format!("unsupported tile_type code: {other}")),
+        }
+    }
+}
+
+fn validate_mvt_metadata(value: &serde_json::Value) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("MVT metadata must be a JSON object with a 'vector_layers' array".to_string());
+    };
+    let Some(layers) = obj.get("vector_layers").and_then(|v| v.as_array()) else {
+        return Err("MVT metadata must include a 'vector_layers' array".to_string());
+    };
+    if layers.is_empty() {
+        return Err("MVT metadata 'vector_layers' array must not be empty".to_string());
+    }
+    Ok(())
+}
 
 #[wasm_bindgen]
 pub struct PmtilesExtractor {
@@ -263,5 +580,73 @@ mod tests {
             }
         }
         assert!(ex.finish_impl().is_ok());
+    }
+
+    #[test]
+    fn pmtiles_writer_info_and_get_tile_roundtrip() {
+        let mut writer = PmtilesWriter {
+            tile_type: TILETYPE_PNG,
+            tiles: Vec::new(),
+            seen_coords: std::collections::HashSet::new(),
+            bounds: Some(LonLatBounds {
+                min_lon: -10.0,
+                min_lat: -10.0,
+                max_lon: 10.0,
+                max_lat: 10.0,
+            }),
+            metadata_json: None,
+        };
+        writer.add_tile_impl(0, 0, 0, b"tile-z0").unwrap();
+        writer.add_tile_impl(1, 1, 0, b"tile-z1").unwrap();
+        // Duplicate tile rejected immediately.
+        assert!(writer.add_tile_impl(0, 0, 0, b"dup").is_err());
+        // Invalid metadata JSON rejected immediately.
+        assert!(writer.set_metadata_impl("{not valid json").is_err());
+        writer.set_metadata_impl("{\"name\":\"demo\"}").unwrap();
+        assert_eq!(writer.tile_count(), 2);
+
+        let bytes = writer.finish_impl().unwrap();
+        assert_eq!(writer.tile_count(), 0);
+
+        let info = pmtiles_info_impl(&bytes).unwrap();
+        assert!(info.contains("\"ok\":true"), "{info}");
+        assert!(info.contains("\"min_zoom\":0"), "{info}");
+        assert!(info.contains("\"max_zoom\":1"), "{info}");
+        assert!(info.contains("\"num_addressed_tiles\":2"), "{info}");
+
+        assert_eq!(
+            pmtiles_get_tile_impl(&bytes, 0, 0, 0).unwrap(),
+            Some(b"tile-z0".to_vec())
+        );
+        assert_eq!(
+            pmtiles_get_tile_impl(&bytes, 1, 1, 0).unwrap(),
+            Some(b"tile-z1".to_vec())
+        );
+        assert_eq!(pmtiles_get_tile_impl(&bytes, 1, 0, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn pmtiles_writer_preserves_tiles_on_failed_finish() {
+        let mut writer = PmtilesWriter {
+            tile_type: TILETYPE_MVT,
+            tiles: Vec::new(),
+            seen_coords: std::collections::HashSet::new(),
+            bounds: None,
+            metadata_json: None,
+        };
+        // Out-of-range WGS84 bounds rejected.
+        assert!(writer.set_bounds_impl(-300.0, -90.0, 300.0, 90.0).is_err());
+        writer.set_bounds_impl(-10.0, -10.0, 10.0, 10.0).unwrap();
+
+        writer.add_tile_impl(0, 0, 0, b"tile-z0").unwrap();
+        // MVT finish without vector_layers metadata fails and preserves tiles.
+        assert!(writer.finish_impl().is_err());
+        assert_eq!(writer.tile_count(), 1);
+        assert!(writer.set_metadata_impl("{}").is_err());
+        writer
+            .set_metadata_impl(r#"{"vector_layers":[{"id":"roads"}]}"#)
+            .unwrap();
+        assert!(writer.finish_impl().is_ok());
+        assert_eq!(writer.tile_count(), 0);
     }
 }

@@ -13,15 +13,17 @@ pub fn convex_hull(points_xy: &[f64]) -> Result<Vec<f64>, JsValue> {
 }
 
 fn convex_hull_impl(points_xy: &[f64]) -> Result<Vec<f64>, String> {
-    if points_xy.len() % 2 != 0 || points_xy.len() < 6 {
+    if !points_xy.len().is_multiple_of(2) || points_xy.len() < 6 {
         return Err("need >= 3 points as a flat [x0,y0,x1,y1,...] array".into());
     }
     if points_xy.iter().any(|v| !v.is_finite()) {
         return Err("points_xy must contain only finite coordinates".into());
     }
     let coords: Vec<Coord> = points_xy
-        .chunks_exact(2)
-        .map(|c| Coord { x: c[0], y: c[1], z: None })
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[x, y]| Coord { x, y, z: None })
         .collect();
     let ring = match wbtopology::convex_hull(&coords, 0.0) {
         Geometry::Polygon(p) => p.exterior.coords,
@@ -83,7 +85,7 @@ fn morans_i_impl(points_xy: &[f64], values: &[f64], distance_threshold: f64) -> 
     if values.iter().any(|v| !v.is_finite()) {
         return Err("values must contain only finite numbers".into());
     }
-    let pts: Vec<(f64, f64)> = points_xy.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+    let pts: Vec<(f64, f64)> = points_xy.as_chunks::<2>().0.iter().map(|&[x, y]| (x, y)).collect();
     let t2 = distance_threshold * distance_threshold;
     let mut neighbors: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for i in 0..n {

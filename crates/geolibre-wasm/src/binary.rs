@@ -439,32 +439,31 @@ fn write_geometry(
             points.push_coord(c, size, local, global);
         }
         Geometry::MultiPoint(cs) => {
+            if cs.is_empty() {
+                return;
+            }
             let local = *ids.0.get_or_insert_with(|| points.claim(global));
             for c in cs {
                 points.push_coord(c, size, local, global);
             }
         }
         Geometry::LineString(cs) => {
-            let local = *ids.1.get_or_insert_with(|| lines.claim(global));
-            write_path(cs, size, local, global, lines);
+            write_path(cs, size, global, &mut ids.1, lines);
         }
         Geometry::MultiLineString(paths) => {
-            let local = *ids.1.get_or_insert_with(|| lines.claim(global));
             for cs in paths {
-                write_path(cs, size, local, global, lines);
+                write_path(cs, size, global, &mut ids.1, lines);
             }
         }
         Geometry::Polygon {
             exterior,
             interiors,
         } => {
-            let local = *ids.2.get_or_insert_with(|| polygons.claim(global));
-            write_polygon(exterior, interiors, size, local, global, polygons);
+            write_polygon(exterior, interiors, size, global, &mut ids.2, polygons);
         }
         Geometry::MultiPolygon(parts) => {
-            let local = *ids.2.get_or_insert_with(|| polygons.claim(global));
             for (exterior, interiors) in parts {
-                write_polygon(exterior, interiors, size, local, global, polygons);
+                write_polygon(exterior, interiors, size, global, &mut ids.2, polygons);
             }
         }
         Geometry::GeometryCollection(gs) => {
@@ -475,10 +474,17 @@ fn write_geometry(
     }
 }
 
-fn write_path(coords: &[Coord], size: usize, local: u32, global: u32, buf: &mut ClassBuf) {
+fn write_path(
+    coords: &[Coord],
+    size: usize,
+    global: u32,
+    local_slot: &mut Option<u32>,
+    buf: &mut ClassBuf,
+) {
     if coords.is_empty() {
         return;
     }
+    let local = *local_slot.get_or_insert_with(|| buf.claim(global));
     buf.part_indices.push(buf.vertex_count(size));
     for c in coords {
         buf.push_coord(c, size, local, global);
@@ -489,13 +495,14 @@ fn write_polygon(
     exterior: &Ring,
     interiors: &[Ring],
     size: usize,
-    local: u32,
     global: u32,
+    local_slot: &mut Option<u32>,
     buf: &mut ClassBuf,
 ) {
     if exterior.coords().is_empty() {
         return;
     }
+    let local = *local_slot.get_or_insert_with(|| buf.claim(global));
     buf.polygon_indices.push(buf.vertex_count(size));
     buf.part_indices.push(buf.vertex_count(size));
     buf.push_ring(exterior, size, local, global);
@@ -699,5 +706,27 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(v[0]["name"], name);
         }
+    }
+
+    #[test]
+    fn empty_geometries_do_not_leave_ghost_feature_indices() {
+        let mut layer = Layer::new("empty_mix");
+        layer
+            .add_feature(Some(Geometry::MultiPoint(vec![])), &[])
+            .unwrap();
+        layer
+            .add_feature(Some(Geometry::LineString(vec![])), &[])
+            .unwrap();
+        layer
+            .add_feature(Some(Geometry::polygon(vec![], vec![])), &[])
+            .unwrap();
+        layer
+            .add_feature(Some(Geometry::point(1.0, 2.0)), &[])
+            .unwrap();
+        let b = build(&layer);
+        // Only the real point (global feature 3) should claim an entry.
+        assert_eq!(b.point_feature_index(), vec![3]);
+        assert!(b.line_feature_index().is_empty());
+        assert!(b.polygon_feature_index().is_empty());
     }
 }

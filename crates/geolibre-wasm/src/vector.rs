@@ -78,6 +78,22 @@ pub fn vector_to_geojson(data: &[u8], format: &str) -> Result<String, JsValue> {
     Ok(wbvector::geojson::to_string(&read_layer(data, format)?))
 }
 
+/// Read a GeoParquet dataset filtered to `[min_x, min_y, max_x, max_y]` using
+/// GeoParquet 1.1 `bbox` row-group pruning, and return a GeoJSON string.
+#[cfg(feature = "geoparquet")]
+#[wasm_bindgen]
+pub fn geoparquet_to_geojson_bbox(
+    data: &[u8],
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Result<String, JsValue> {
+    let layer = crate::geoparquet_mem::from_bytes_bbox(data, min_x, min_y, max_x, max_y)
+        .map_err(|e| JsValue::from_str(&format!("read: {e}")))?;
+    Ok(wbvector::geojson::to_string(&layer))
+}
+
 /// Read a vector dataset, reproject it to `dst_epsg`, and return GeoJSON.
 /// Uses the bundled pure-Rust projection engine (full EPSG support).
 ///

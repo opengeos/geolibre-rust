@@ -493,6 +493,13 @@ type-inferred: `true`/`false` -> bool, numbers -> number, everything else
 (including `/work/...` paths) -> string. Parameters that take text, such as field
 names, prefixes and expressions, keep the value as typed (`--field=2020`).
 
+Parameters with an array or object default accept JSON. `ascii_to_las` also
+requires a JSON array of input paths, even for one file.
+
+```bash
+geolibre ascii_to_las --inputs='["one.txt","two.txt"]' --pattern=x,y,z --output_directory=las
+```
+
 ### Native runner
 
 The same `geolibre` command also builds natively, for desktop hosts that run the

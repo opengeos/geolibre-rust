@@ -56,7 +56,7 @@ impl Tool for FindSpaceTimeMatchesTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Timestamp field present in BOTH layers (numeric or ISO-8601).",
+                    description: "Timestamp field present in BOTH layers (numeric or ISO-8601). UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {

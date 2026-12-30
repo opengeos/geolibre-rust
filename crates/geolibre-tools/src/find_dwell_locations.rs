@@ -68,7 +68,7 @@ impl Tool for FindDwellLocationsTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Timestamp field (numeric seconds or ISO-8601 text).",
+                    description: "Timestamp field (numeric seconds or ISO-8601 text). UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {

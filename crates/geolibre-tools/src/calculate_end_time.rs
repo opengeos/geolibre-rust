@@ -43,7 +43,7 @@ use wbcore::{
 use wbvector::{FieldDef, FieldType, FieldValue, Layer};
 
 use crate::args_common::{choice_or, opt_f64};
-use crate::time_common::parse_time_value;
+use crate::time_common::{parse_iso8601_zoned, parse_time_value};
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 const LAST_RECORD: [&str; 3] = ["null", "same_as_start", "duration"];
@@ -75,12 +75,12 @@ impl Tool for CalculateEndTimeTool {
                 },
                 ToolParamSpec {
                     name: "start_field",
-                    description: "Timestamp field: a numeric epoch, or an ISO-8601 date/date-time string.",
+                    description: "Timestamp field: a numeric epoch, or an ISO-8601 date/date-time string. UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {
                     name: "end_field",
-                    description: "Field receiving the end time (default 'END_TIME'). Created if absent, overwritten if present.",
+                    description: "Field receiving the end time (default 'END_TIME'). Created if absent, overwritten if present. Text end times are written in the UTC offset of the row's own start time.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -293,7 +293,17 @@ impl Tool for CalculateEndTimeTool {
             }
             attrs[end_idx] = match (ends[i], out_kind) {
                 (None, _) => FieldValue::Null,
-                (Some(v), EndKind::Text) => FieldValue::Text(format_iso8601(v)),
+                (Some(v), EndKind::Text) => {
+                    // Written in the zone of the row's own start, so the two
+                    // ends of an interval read alike.
+                    let offset = f
+                        .attributes
+                        .get(start_idx)
+                        .and_then(FieldValue::as_str)
+                        .and_then(parse_iso8601_zoned)
+                        .and_then(|(_, offset)| offset);
+                    FieldValue::Text(format_iso8601(v, offset))
+                }
                 (Some(v), EndKind::Integer) => {
                     // Rounding would move the endpoint: a next start of 10.4
                     // stored as 10 leaves an interval that no longer reaches
@@ -330,14 +340,25 @@ impl Tool for CalculateEndTimeTool {
 }
 
 /// Formats epoch seconds back as `YYYY-MM-DDTHH:MM:SS`, the inverse of the
-/// parser in `time_common`.
-fn format_iso8601(secs: f64) -> String {
-    let total = secs.floor() as i64;
+/// parser in `time_common`. With a UTC `offset` in seconds, the time is written
+/// in that zone and followed by it (`Z` or `+HH:MM`).
+fn format_iso8601(secs: f64, offset: Option<i64>) -> String {
+    let total = secs.floor() as i64 + offset.unwrap_or(0);
     let days = total.div_euclid(86_400);
     let rem = total.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
+    let zone = match offset {
+        None => String::new(),
+        Some(0) => "Z".to_string(),
+        Some(o) => format!(
+            "{}{:02}:{:02}",
+            if o < 0 { '-' } else { '+' },
+            o.abs() / 3600,
+            (o.abs() % 3600) / 60
+        ),
+    };
     format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}{zone}",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
@@ -541,6 +562,30 @@ mod tests {
         );
     }
 
+    /// Mixed offsets sort by instant, and each end keeps its row's own zone.
+    #[test]
+    fn mixed_offsets_are_ordered_by_instant() {
+        let mut l = Layer::new("t");
+        l.add_field(FieldDef::new("t", FieldType::Text));
+        // 13:00 UTC, 12:30 UTC and 13:45 UTC.
+        for t in [
+            "2024-05-01T13:00:00Z",
+            "2024-05-01T14:30:00+02:00",
+            "2024-05-01T08:45:00-05:00",
+        ] {
+            l.add_feature(None, &[("t", t.into())]).unwrap();
+        }
+        let (layer, _) = run(json!({"input": store(l), "start_field": "t"}));
+        assert_eq!(
+            col(&layer, "END_TIME"),
+            [
+                FieldValue::Text("2024-05-01T13:45:00Z".into()),
+                FieldValue::Text("2024-05-01T15:00:00+02:00".into()),
+                FieldValue::Null,
+            ]
+        );
+    }
+
     #[test]
     fn the_iso_formatter_inverts_the_parser() {
         // Round-trip across a leap day and a year boundary, which is where a
@@ -550,9 +595,12 @@ mod tests {
             "2000-01-01T00:00:00",
             "1970-01-01T00:00:00",
             "2038-12-31T12:00:00",
+            "2024-02-29T23:59:59Z",
+            "2024-03-01T00:30:00+05:30",
+            "2023-12-31T22:00:00-03:30",
         ] {
-            let secs = crate::time_common::parse_iso8601_seconds(s).unwrap();
-            assert_eq!(format_iso8601(secs), s, "round trip failed for {s}");
+            let (secs, offset) = parse_iso8601_zoned(s).unwrap();
+            assert_eq!(format_iso8601(secs, offset), s, "round trip failed for {s}");
         }
     }
 

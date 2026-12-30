@@ -63,7 +63,7 @@ impl Tool for FindMeetingLocationsTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Field holding each point's time: numeric seconds or an ISO-8601 timestamp.",
+                    description: "Field holding each point's time: numeric seconds or an ISO-8601 timestamp. UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {

@@ -47,7 +47,7 @@ impl Tool for TimeSeriesSmoothingTool {
             params: vec![
                 ToolParamSpec { name: "input", description: "Input feature layer of timestamped observations.", required: true },
                 ToolParamSpec { name: "value_field", description: "Numeric field whose series is smoothed.", required: true },
-                ToolParamSpec { name: "time_field", description: "Field ordering each series: a number or an ISO-8601 timestamp.", required: true },
+                ToolParamSpec { name: "time_field", description: "Field ordering each series: a number or an ISO-8601 timestamp. UTC offsets are applied; times without one are read as UTC.", required: true },
                 ToolParamSpec { name: "id_field", description: "Field identifying each location/series. If omitted, all features form one series.", required: false },
                 ToolParamSpec { name: "method", description: "'moving_average' (default) or 'local_linear' (adaptive-bandwidth LOESS).", required: false },
                 ToolParamSpec { name: "window", description: "moving_average: number of points in the averaging window (default 3).", required: false },

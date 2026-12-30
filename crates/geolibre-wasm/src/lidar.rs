@@ -549,7 +549,7 @@ impl LidarReader {
         let mut p = PointRecord::default();
         let mut out = Vec::with_capacity(target_points.min(1_000_000).saturating_mul(3));
 
-        if let Some(total) = self.points {
+        if let Some(total) = self.points.filter(|&n| n > 0) {
             let stride = if total > target_points as u64 {
                 total.div_ceil(target_points as u64)
             } else {

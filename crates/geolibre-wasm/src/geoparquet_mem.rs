@@ -1039,13 +1039,6 @@ fn epsg_from_wkt_lenient(wkt: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use arrow_array::{
-        Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
-        TimestampMillisecondArray,
-    };
-    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTU};
-    use parquet::arrow::ArrowWriter;
 
     #[test]
     fn epsg_from_wkt_ignores_nested_unit_authority_and_reads_root_id() {
@@ -1108,8 +1101,18 @@ mod tests {
         assert_eq!(m2.epsg, Some(32617));
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     fn decodes_nested_struct_date_timestamp_native_point_and_prunes_bbox_row_groups() {
+        use std::sync::Arc;
+        use arrow_array::{
+            Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+            TimestampMillisecondArray,
+        };
+        use arrow_schema::{
+            DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTU,
+        };
+        use parquet::arrow::ArrowWriter;
         // Build a 2-row-group GeoParquet 1.1 file with:
         // - native point geometry struct {x, y}
         // - bbox covering struct {xmin, ymin, xmax, ymax}

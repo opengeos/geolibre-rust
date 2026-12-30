@@ -201,24 +201,8 @@ impl PmtilesWriter {
         max_lon: f64,
         max_lat: f64,
     ) -> Result<(), JsValue> {
-        if !(min_lon.is_finite()
-            && min_lat.is_finite()
-            && max_lon.is_finite()
-            && max_lat.is_finite())
-            || min_lon > max_lon
-            || min_lat > max_lat
-        {
-            return Err(JsValue::from_str(
-                "bounds must be finite and ordered min <= max",
-            ));
-        }
-        self.bounds = Some(LonLatBounds {
-            min_lon,
-            min_lat,
-            max_lon,
-            max_lat,
-        });
-        Ok(())
+        self.set_bounds_impl(min_lon, min_lat, max_lon, max_lat)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Optional JSON metadata string (used for MVT archives). Validated as JSON
@@ -249,9 +233,47 @@ impl PmtilesWriter {
 }
 
 impl PmtilesWriter {
+    fn set_bounds_impl(
+        &mut self,
+        min_lon: f64,
+        min_lat: f64,
+        max_lon: f64,
+        max_lat: f64,
+    ) -> Result<(), String> {
+        if !(min_lon.is_finite()
+            && min_lat.is_finite()
+            && max_lon.is_finite()
+            && max_lat.is_finite())
+            || min_lon > max_lon
+            || min_lat > max_lat
+        {
+            return Err("bounds must be finite and ordered min <= max".to_string());
+        }
+        if !(-180.0..=180.0).contains(&min_lon)
+            || !(-180.0..=180.0).contains(&max_lon)
+            || !(-90.0..=90.0).contains(&min_lat)
+            || !(-90.0..=90.0).contains(&max_lat)
+        {
+            return Err(
+                "bounds must be within WGS84 ranges (lon in [-180, 180], lat in [-90, 90])"
+                    .to_string(),
+            );
+        }
+        self.bounds = Some(LonLatBounds {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        });
+        Ok(())
+    }
+
     fn set_metadata_impl(&mut self, metadata_json: &str) -> Result<(), String> {
-        serde_json::from_str::<serde_json::Value>(metadata_json)
+        let parsed: serde_json::Value = serde_json::from_str(metadata_json)
             .map_err(|e| format!("invalid metadata JSON: {e}"))?;
+        if self.tile_type == TILETYPE_MVT {
+            validate_mvt_metadata(&parsed)?;
+        }
         self.metadata_json = Some(metadata_json.to_string());
         Ok(())
     }
@@ -274,6 +296,21 @@ impl PmtilesWriter {
         if self.tiles.is_empty() {
             return Err("PmtilesWriter: no tiles added".to_string());
         }
+        // Validate everything before taking ownership of `self.tiles` so any
+        // validation error preserves buffered tiles without doubling memory
+        // via a deep clone.
+        match self.tile_type {
+            TILETYPE_PNG => {}
+            TILETYPE_MVT => {
+                let raw = self.metadata_json.as_deref().ok_or_else(|| {
+                    "PmtilesWriter: MVT archives require metadata JSON with a 'vector_layers' array (call set_metadata first)".to_string()
+                })?;
+                let parsed: serde_json::Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid metadata JSON: {e}"))?;
+                validate_mvt_metadata(&parsed)?;
+            }
+            other => return Err(format!("unsupported tile_type code: {other}")),
+        }
         let min_zoom = self.tiles.iter().map(|t| t.z).min().unwrap_or(0);
         let max_zoom = self.tiles.iter().map(|t| t.z).max().unwrap_or(0);
         let bounds = self.bounds.unwrap_or(LonLatBounds {
@@ -282,30 +319,32 @@ impl PmtilesWriter {
             max_lon: 180.0,
             max_lat: 85.051_128_78,
         });
-        let tiles: Vec<Tile> = self
-            .tiles
-            .iter()
-            .map(|t| Tile {
-                z: t.z,
-                x: t.x,
-                y: t.y,
-                data: t.data.clone(),
-            })
-            .collect();
-        let archive = match self.tile_type {
+        let tiles = std::mem::take(&mut self.tiles);
+        self.seen_coords.clear();
+        match self.tile_type {
             TILETYPE_PNG => build_png(tiles, &bounds, min_zoom, max_zoom)
-                .map_err(|e| format!("pmtiles write: {e}"))?,
+                .map_err(|e| format!("pmtiles write: {e}")),
             TILETYPE_MVT => {
                 let meta = self.metadata_json.as_deref().unwrap_or("{}");
                 build_mvt(tiles, &bounds, min_zoom, max_zoom, meta.as_bytes())
-                    .map_err(|e| format!("pmtiles write: {e}"))?
+                    .map_err(|e| format!("pmtiles write: {e}"))
             }
-            other => return Err(format!("unsupported tile_type code: {other}")),
-        };
-        self.tiles.clear();
-        self.seen_coords.clear();
-        Ok(archive)
+            other => Err(format!("unsupported tile_type code: {other}")),
+        }
     }
+}
+
+fn validate_mvt_metadata(value: &serde_json::Value) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("MVT metadata must be a JSON object with a 'vector_layers' array".to_string());
+    };
+    let Some(layers) = obj.get("vector_layers").and_then(|v| v.as_array()) else {
+        return Err("MVT metadata must include a 'vector_layers' array".to_string());
+    };
+    if layers.is_empty() {
+        return Err("MVT metadata 'vector_layers' array must not be empty".to_string());
+    }
+    Ok(())
 }
 
 #[wasm_bindgen]
@@ -589,15 +628,25 @@ mod tests {
     #[test]
     fn pmtiles_writer_preserves_tiles_on_failed_finish() {
         let mut writer = PmtilesWriter {
-            tile_type: 255, // invalid tile_type returns Err instead of panicking
+            tile_type: TILETYPE_MVT,
             tiles: Vec::new(),
             seen_coords: std::collections::HashSet::new(),
             bounds: None,
             metadata_json: None,
         };
+        // Out-of-range WGS84 bounds rejected.
+        assert!(writer.set_bounds_impl(-300.0, -90.0, 300.0, 90.0).is_err());
+        writer.set_bounds_impl(-10.0, -10.0, 10.0, 10.0).unwrap();
+
         writer.add_tile_impl(0, 0, 0, b"tile-z0").unwrap();
+        // MVT finish without vector_layers metadata fails and preserves tiles.
         assert!(writer.finish_impl().is_err());
-        // Buffered tiles must still be intact after a failed finish.
         assert_eq!(writer.tile_count(), 1);
+        assert!(writer.set_metadata_impl("{}").is_err());
+        writer
+            .set_metadata_impl(r#"{"vector_layers":[{"id":"roads"}]}"#)
+            .unwrap();
+        assert!(writer.finish_impl().is_ok());
+        assert_eq!(writer.tile_count(), 0);
     }
 }

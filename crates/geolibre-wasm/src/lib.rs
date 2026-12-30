@@ -306,6 +306,11 @@ fn read_single_band_f64(gt: &GeoTiff, band: usize) -> Result<Vec<f64>, String> {
     }
     let bps = gt.bits_per_sample();
     let sf = gt.sample_format();
+    let native_elem_bytes = (bps as usize).div_ceil(8).max(1);
+    // On chunky (interleaved) multi-band TIFFs, `wbgeotiff` decodes all bands
+    // in the native sample type before extracting one band; guard both that
+    // native allocation and the returned single-band `Vec<f64>`.
+    guard_full_read(w, h, bands, native_elem_bytes)?;
     match (sf, bps) {
         (SampleFormat::Uint, 8) => {
             guard_full_read(w, h, 1, 8)?;

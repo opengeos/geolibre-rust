@@ -28,6 +28,7 @@ struct LasMeta {
     points: u64,
     epsg: Option<u32>,
     point_format: String,
+    point_format_id: u8,
     bounds: [f64; 6],
     copc: bool,
 }
@@ -46,9 +47,26 @@ fn las_meta(data: &[u8], ctx: &str) -> Result<LasMeta, String> {
         points,
         epsg: r.crs().and_then(|c| c.epsg),
         point_format: format!("{:?}", h.point_data_format),
+        point_format_id: h.point_data_format as u8,
         bounds,
         copc,
     })
+}
+
+/// Guard LAZ Point14 formats (LAS 1.4 point formats 6..=10), which `wblidar`'s
+/// `LazReader::new` eagerly decodes into a `Vec<PointRecord>` before returning.
+fn check_laz_decode_budget(meta: &LasMeta) -> Result<(), String> {
+    if meta.copc {
+        return Err(
+            "COPC point clouds are not supported for point reads yet; \
+             use lidar_info for header metadata"
+                .into(),
+        );
+    }
+    if meta.point_format_id >= 6 {
+        check_point_budget(meta.points, std::mem::size_of::<PointRecord>() as u64)?;
+    }
+    Ok(())
 }
 
 fn open_reader<'a>(data: &'a [u8], format: &str) -> Result<Box<dyn PointReader + 'a>, String> {
@@ -58,13 +76,7 @@ fn open_reader<'a>(data: &'a [u8], format: &str) -> Result<Box<dyn PointReader +
         )),
         "laz" => {
             let meta = las_meta(data, "laz")?;
-            if meta.copc {
-                return Err(
-                    "COPC point clouds are not supported for full point reads yet; \
-                     use lidar_info for header metadata"
-                        .into(),
-                );
-            }
+            check_laz_decode_budget(&meta)?;
             Ok(Box::new(
                 LazReader::new(Cursor::new(data)).map_err(|e| format!("laz: {e}"))?,
             ))
@@ -296,13 +308,7 @@ fn open_owned_reader(data: Arc<[u8]>, format: &str) -> Result<Box<dyn PointReade
         )),
         "laz" => {
             let meta = las_meta(&data, "laz")?;
-            if meta.copc {
-                return Err(
-                    "COPC point clouds are not supported for streaming reads yet; \
-                     use lidar_info for header metadata"
-                        .into(),
-                );
-            }
+            check_laz_decode_budget(&meta)?;
             Ok(Box::new(
                 LazReader::new(Cursor::new(data)).map_err(|e| format!("laz: {e}"))?,
             ))

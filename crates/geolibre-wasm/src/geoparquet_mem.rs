@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
 use parquet::file::metadata::{FileMetaData, KeyValue, RowGroupMetaData};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
@@ -20,9 +20,6 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value};
 use wbvector::feature::{FieldDef, FieldType, FieldValue, Layer};
 use wbvector::geometry::{Coord, Geometry, Ring};
 
-/// Default name of the GeoParquet 1.1 bbox covering column
-/// (`struct<xmin, ymin, xmax, ymax>`), skipped on read as an attribute.
-const BBOX_COL: &str = "bbox";
 /// Key under which the upstream writer records exact wbvector field types.
 const WBVECTOR_FIELD_TYPES_KEY: &str = "wbvector_field_types";
 /// Hard cap on rows materialized into a single in-memory `Layer` in 32-bit WASM.
@@ -75,12 +72,14 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
         .primary_column
         .clone()
         .unwrap_or_else(|| "geometry".to_owned());
-    let bbox_paths = geo_meta
-        .bbox_covering
-        .clone()
-        .unwrap_or_else(BboxCoveringPaths::default_bbox);
-    let bbox_root_col = bbox_paths.root_column();
-    let bbox_leaf_indices = resolve_bbox_leaf_indices(file_meta, &bbox_paths);
+    // Use only explicitly declared GeoParquet 1.1 bbox covering metadata for
+    // row-group pruning, row filtering, and attribute skipping so an unrelated
+    // user column (or a geometry column) named `bbox` is never misinterpreted.
+    let bbox_paths = geo_meta.bbox_covering.clone();
+    let bbox_root_col = bbox_paths.as_ref().map(|p| p.root_column());
+    let bbox_leaf_indices = bbox_paths
+        .as_ref()
+        .and_then(|p| resolve_bbox_leaf_indices(file_meta, p));
 
     // Iterate top-level schema fields (not leaf columns) so nested struct/list
     // columns (such as Overture Maps `names`/`sources`) map 1:1 with
@@ -88,10 +87,14 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
     let top_fields = file_meta.schema_descr().root_schema().get_fields();
     let mut ordered_attr_names: Vec<String> = Vec::new();
     let mut schema_types: HashMap<String, FieldType> = HashMap::new();
+    let mut timestamp_hints: HashMap<String, TimestampHint> = HashMap::new();
     for field in top_fields {
         let name = field.name();
-        let is_covering_group = name == bbox_root_col && field.is_group();
-        if name == geom_col.as_str() || is_covering_group {
+        if name == geom_col.as_str() {
+            continue;
+        }
+        let is_covering_group = bbox_root_col == Some(name) && field.is_group();
+        if is_covering_group {
             continue;
         }
         ordered_attr_names.push(name.to_owned());
@@ -100,6 +103,9 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
             .copied()
             .unwrap_or_else(|| infer_schema_field_type(field));
         schema_types.insert(name.to_owned(), ty);
+        if let Some(ts_hint) = extract_timestamp_hint(field) {
+            timestamp_hints.insert(name.to_owned(), ts_hint);
+        }
     }
 
     let mut layer = Layer::new("layer");
@@ -135,10 +141,9 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
 
         for row_res in row_iter {
             let row = row_res.map_err(|e| format!("failed reading parquet row: {e}"))?;
-            let row_bbox = if query_bbox.is_some() {
-                extract_row_bbox(&row, &bbox_paths)
-            } else {
-                None
+            let row_bbox = match (query_bbox, bbox_paths.as_ref()) {
+                (Some(_), Some(paths)) => extract_row_bbox(&row, paths),
+                _ => None,
             };
             if let (Some(qbbox), Some(rb)) = (query_bbox, row_bbox) {
                 if !bboxes_intersect(rb, qbbox) {
@@ -150,21 +155,22 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
             let mut attrs = vec![FieldValue::Null; layer.schema.len()];
 
             for (name, field) in row.get_column_iter() {
-                if name == bbox_root_col && matches!(field, Field::Group(_)) {
-                    continue;
-                }
                 if name.as_str() == geom_col.as_str() {
                     geom = geometry_from_field(field, encoding)?;
+                } else if bbox_root_col == Some(name.as_str()) && matches!(field, Field::Group(_)) {
+                    continue;
                 } else if let Some(i) = layer.schema.field_index(name) {
                     let hinted = layer.schema.fields()[i].field_type;
-                    attrs[i] = field_to_value_with_hint(field, hinted);
+                    let ts_hint = timestamp_hints.get(name).copied();
+                    attrs[i] = field_to_value_with_hint(field, hinted, ts_hint);
                 } else {
                     let ty = declared_types
                         .get(name)
                         .copied()
                         .unwrap_or_else(|| infer_field_type(field));
                     layer.add_field(FieldDef::new(name, ty));
-                    let val = field_to_value_with_hint(field, ty);
+                    let ts_hint = timestamp_hints.get(name).copied();
+                    let val = field_to_value_with_hint(field, ty, ts_hint);
                     for existing in &mut layer.features {
                         existing.attributes.push(FieldValue::Null);
                     }
@@ -173,14 +179,14 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
             }
 
             if let Some(qbbox) = query_bbox {
-                // If the row had no covering bbox column, fall back to geometry bbox.
+                // If the row had no covering bbox, require a spatial extent on
+                // the geometry that intersects `qbbox` (skip null/empty geoms).
                 if row_bbox.is_none() {
-                    if let Some(ref g) = geom {
-                        if let Some(gb) = g.bbox() {
-                            if !bboxes_intersect([gb.min_x, gb.min_y, gb.max_x, gb.max_y], qbbox) {
-                                continue;
-                            }
-                        }
+                    let Some(gb) = geom.as_ref().and_then(Geometry::bbox) else {
+                        continue;
+                    };
+                    if !bboxes_intersect([gb.min_x, gb.min_y, gb.max_x, gb.max_y], qbbox) {
+                        continue;
                     }
                 }
             }
@@ -220,17 +226,8 @@ struct BboxCoveringPaths {
 }
 
 impl BboxCoveringPaths {
-    fn default_bbox() -> Self {
-        Self {
-            xmin: vec![BBOX_COL.into(), "xmin".into()],
-            ymin: vec![BBOX_COL.into(), "ymin".into()],
-            xmax: vec![BBOX_COL.into(), "xmax".into()],
-            ymax: vec![BBOX_COL.into(), "ymax".into()],
-        }
-    }
-
     fn root_column(&self) -> &str {
-        self.xmin.first().map(String::as_str).unwrap_or(BBOX_COL)
+        self.xmin.first().map(String::as_str).unwrap_or("")
     }
 }
 
@@ -474,6 +471,33 @@ fn decode_polygon_rings(list: &List) -> Result<(Ring, Vec<Ring>), String> {
 
 // ── Attribute schema inference and value decoding ───────────────────────────
 
+#[derive(Clone, Copy, Debug)]
+struct TimestampHint {
+    unit: TimeUnit,
+    is_utc: bool,
+}
+
+fn extract_timestamp_hint(field: &SchemaType) -> Option<TimestampHint> {
+    let info = field.get_basic_info();
+    if let Some(LogicalType::Timestamp(ts)) = info.logical_type_ref() {
+        return Some(TimestampHint {
+            unit: ts.unit,
+            is_utc: ts.is_adjusted_to_u_t_c,
+        });
+    }
+    match info.converted_type() {
+        ConvertedType::TIMESTAMP_MILLIS => Some(TimestampHint {
+            unit: TimeUnit::MILLIS,
+            is_utc: true,
+        }),
+        ConvertedType::TIMESTAMP_MICROS => Some(TimestampHint {
+            unit: TimeUnit::MICROS,
+            is_utc: true,
+        }),
+        _ => None,
+    }
+}
+
 fn infer_schema_field_type(field: &SchemaType) -> FieldType {
     if field.is_group() {
         return FieldType::Json;
@@ -481,7 +505,7 @@ fn infer_schema_field_type(field: &SchemaType) -> FieldType {
     let info = field.get_basic_info();
     if let Some(lt) = info.logical_type_ref() {
         match lt {
-            LogicalType::String => return FieldType::Text,
+            LogicalType::String | LogicalType::Time { .. } => return FieldType::Text,
             LogicalType::Json => return FieldType::Json,
             LogicalType::Date => return FieldType::Date,
             LogicalType::Timestamp { .. } => return FieldType::DateTime,
@@ -492,7 +516,9 @@ fn infer_schema_field_type(field: &SchemaType) -> FieldType {
     }
     match info.converted_type() {
         ConvertedType::JSON => return FieldType::Json,
-        ConvertedType::UTF8 => return FieldType::Text,
+        ConvertedType::UTF8 | ConvertedType::TIME_MILLIS | ConvertedType::TIME_MICROS => {
+            return FieldType::Text
+        }
         ConvertedType::DATE => return FieldType::Date,
         ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS => {
             return FieldType::DateTime
@@ -551,19 +577,28 @@ fn format_civil_date(days_since_epoch: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-fn format_utc_datetime(secs: i64, subsec_nanos: u32) -> String {
+fn format_datetime(secs: i64, subsec_nanos: u32, is_utc: bool) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hh = rem / 3600;
     let mm = (rem % 3600) / 60;
     let ss = rem % 60;
     let date = format_civil_date(days);
+    let suffix = if is_utc { "Z" } else { "" };
     if subsec_nanos == 0 {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}Z")
+        format!("{date}T{hh:02}:{mm:02}:{ss:02}{suffix}")
     } else if subsec_nanos.is_multiple_of(1_000_000) {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{:03}Z", subsec_nanos / 1_000_000)
+        format!(
+            "{date}T{hh:02}:{mm:02}:{ss:02}.{:03}{suffix}",
+            subsec_nanos / 1_000_000
+        )
+    } else if subsec_nanos.is_multiple_of(1_000) {
+        format!(
+            "{date}T{hh:02}:{mm:02}:{ss:02}.{:06}{suffix}",
+            subsec_nanos / 1_000
+        )
     } else {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{:06}Z", subsec_nanos / 1_000)
+        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{subsec_nanos:09}{suffix}")
     }
 }
 
@@ -595,31 +630,44 @@ fn format_time_micros(us: i64) -> String {
     }
 }
 
-fn format_timestamp_millis(ms: i64) -> String {
+fn format_timestamp_millis(ms: i64, is_utc: bool) -> String {
     let secs = ms.div_euclid(1_000);
     let rem_ms = ms.rem_euclid(1_000) as u32;
-    format_utc_datetime(secs, rem_ms * 1_000_000)
+    format_datetime(secs, rem_ms * 1_000_000, is_utc)
 }
 
-fn format_timestamp_micros(us: i64) -> String {
+fn format_timestamp_micros(us: i64, is_utc: bool) -> String {
     let secs = us.div_euclid(1_000_000);
     let rem_us = us.rem_euclid(1_000_000) as u32;
-    format_utc_datetime(secs, rem_us * 1_000)
+    format_datetime(secs, rem_us * 1_000, is_utc)
+}
+
+fn format_timestamp_nanos(ns: i64, is_utc: bool) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let rem_ns = ns.rem_euclid(1_000_000_000) as u32;
+    format_datetime(secs, rem_ns, is_utc)
 }
 
 fn decimal_to_f64(d: &Decimal) -> f64 {
     let scale = d.scale();
-    let bytes = d.data();
-    // Guard against decimals wider than i128 (e.g. Decimal256) so high bytes
-    // are never silently shifted out.
+    let mut bytes = d.data();
+    // Strip redundant leading two's-complement sign-extension bytes so wide
+    // fixed-length decimals (e.g. 32-byte Decimal256) holding values that fit
+    // in i128 still decode accurately.
+    let neg = bytes.first().is_some_and(|b| b & 0x80 != 0);
+    while bytes.len() > 1 {
+        let sign_byte = if neg { 0xFF } else { 0x00 };
+        let next_sign_bit = (bytes[1] & 0x80) != 0;
+        if bytes[0] == sign_byte && next_sign_bit == neg {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
     if bytes.len() > 16 {
         return f64::NAN;
     }
-    let mut unscaled: i128 = if bytes.first().is_some_and(|b| b & 0x80 != 0) {
-        -1
-    } else {
-        0
-    };
+    let mut unscaled: i128 = if neg { -1 } else { 0 };
     for &b in bytes {
         unscaled = (unscaled << 8) | i128::from(b);
     }
@@ -659,8 +707,8 @@ fn field_to_json_value(field: &Field) -> Value {
         Field::Date(days) => Value::String(format_civil_date(i64::from(*days))),
         Field::TimeMillis(ms) => Value::String(format_time_millis(*ms)),
         Field::TimeMicros(us) => Value::String(format_time_micros(*us)),
-        Field::TimestampMillis(ms) => Value::String(format_timestamp_millis(*ms)),
-        Field::TimestampMicros(us) => Value::String(format_timestamp_micros(*us)),
+        Field::TimestampMillis(ms) => Value::String(format_timestamp_millis(*ms, true)),
+        Field::TimestampMicros(us) => Value::String(format_timestamp_micros(*us, true)),
         Field::Bytes(b) => {
             let mut hex = String::with_capacity(b.data().len() * 2);
             for &byte in b.data() {
@@ -715,8 +763,8 @@ fn field_to_value(field: &Field) -> FieldValue {
         Field::Date(days) => FieldValue::Date(format_civil_date(i64::from(*days))),
         Field::TimeMillis(ms) => FieldValue::Text(format_time_millis(*ms)),
         Field::TimeMicros(us) => FieldValue::Text(format_time_micros(*us)),
-        Field::TimestampMillis(ms) => FieldValue::DateTime(format_timestamp_millis(*ms)),
-        Field::TimestampMicros(us) => FieldValue::DateTime(format_timestamp_micros(*us)),
+        Field::TimestampMillis(ms) => FieldValue::DateTime(format_timestamp_millis(*ms, true)),
+        Field::TimestampMicros(us) => FieldValue::DateTime(format_timestamp_micros(*us, true)),
         Field::Bytes(v) => FieldValue::Blob(v.data().to_vec()),
         Field::Group(_) | Field::ListInternal(_) | Field::MapInternal(_) => {
             FieldValue::Text(field_to_json_value(field).to_string())
@@ -724,7 +772,25 @@ fn field_to_value(field: &Field) -> FieldValue {
     }
 }
 
-fn field_to_value_with_hint(field: &Field, hint: FieldType) -> FieldValue {
+fn field_to_value_with_hint(
+    field: &Field,
+    hint: FieldType,
+    ts_hint: Option<TimestampHint>,
+) -> FieldValue {
+    if let Some(ts) = ts_hint {
+        match (ts.unit, field) {
+            (TimeUnit::MILLIS, Field::TimestampMillis(ms)) => {
+                return FieldValue::DateTime(format_timestamp_millis(*ms, ts.is_utc));
+            }
+            (TimeUnit::MICROS, Field::TimestampMicros(us)) => {
+                return FieldValue::DateTime(format_timestamp_micros(*us, ts.is_utc));
+            }
+            (TimeUnit::NANOS, Field::Long(ns)) => {
+                return FieldValue::DateTime(format_timestamp_nanos(*ns, ts.is_utc));
+            }
+            _ => {}
+        }
+    }
     match (hint, field_to_value(field)) {
         (FieldType::Date, FieldValue::Text(s)) => FieldValue::Date(s),
         (FieldType::DateTime, FieldValue::Text(s)) => FieldValue::DateTime(s),
@@ -930,17 +996,17 @@ fn epsg_from_wkt_lenient(wkt: &str) -> Option<u32> {
             continue;
         }
         // Only inspect AUTHORITY[...] / ID[...] nodes that are direct children
-        // of the root CRS node (bracket depth == 1).
+        // of the root CRS node (bracket depth == 1). Compare raw byte slices so
+        // multibyte UTF-8 characters at depth 1 never cause a char-boundary panic.
         if depth == 1 {
-            let rem = &wkt[i..];
-            let matched = if rem
-                .get(..10)
-                .is_some_and(|p| p.eq_ignore_ascii_case("AUTHORITY["))
+            let matched = if bytes
+                .get(i..i + 10)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"AUTHORITY["))
             {
                 Some(10)
-            } else if rem
-                .get(..3)
-                .is_some_and(|p| p.eq_ignore_ascii_case("ID["))
+            } else if bytes
+                .get(i..i + 3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ID["))
                 && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             {
                 Some(3)
@@ -948,14 +1014,15 @@ fn epsg_from_wkt_lenient(wkt: &str) -> Option<u32> {
                 None
             };
             if let Some(prefix_len) = matched {
-                let tail = &rem[prefix_len..];
-                if let Some(end) = tail.find(']') {
-                    let inner = &tail[..end];
-                    let mut parts = inner.split(',');
-                    if let (Some(auth), Some(code)) = (parts.next(), parts.next()) {
-                        if auth.trim().trim_matches('"').eq_ignore_ascii_case("EPSG") {
-                            if let Ok(epsg) = code.trim().trim_matches('"').parse::<u32>() {
-                                last_root_epsg = Some(epsg);
+                let tail = &bytes[i + prefix_len..];
+                if let Some(end) = tail.iter().position(|&c| c == b']') {
+                    if let Ok(inner) = std::str::from_utf8(&tail[..end]) {
+                        let mut parts = inner.split(',');
+                        if let (Some(auth), Some(code)) = (parts.next(), parts.next()) {
+                            if auth.trim().trim_matches('"').eq_ignore_ascii_case("EPSG") {
+                                if let Ok(epsg) = code.trim().trim_matches('"').parse::<u32>() {
+                                    last_root_epsg = Some(epsg);
+                                }
                             }
                         }
                     }
@@ -993,6 +1060,35 @@ mod tests {
         // WKT2 with root ID["EPSG",4326]:
         let wkt2 = r#"GEOGCRS["WGS 84",CS[ellipsoidal,2],AXIS["lat",north,ANGLEUNIT["deg",0.017,ID["EPSG",9122]]],ID["EPSG",4326]]"#;
         assert_eq!(epsg_from_wkt_lenient(wkt2), Some(4326));
+
+        // Multibyte UTF-8 characters outside quotes at depth 1 must not panic.
+        let wkt_utf8 = "GEOGCRS[\"WGS 84\",\u{00A0}ID[\"EPSG\",4326]]";
+        assert_eq!(epsg_from_wkt_lenient(wkt_utf8), Some(4326));
+    }
+
+    #[test]
+    fn decimal_to_f64_handles_sign_extended_32_byte_decimal() {
+        let mut raw = [0u8; 32];
+        raw[31] = 123;
+        let dec = Decimal::from_bytes(parquet::data_type::ByteArray::from(raw.to_vec()), 38, 2);
+        assert!((decimal_to_f64(&dec) - 1.23).abs() < 1e-12);
+
+        let mut neg = [0xFFu8; 32];
+        neg[31] = (-123i8) as u8;
+        let dec_neg = Decimal::from_bytes(parquet::data_type::ByteArray::from(neg.to_vec()), 38, 2);
+        assert!((decimal_to_f64(&dec_neg) + 1.23).abs() < 1e-12);
+    }
+
+    #[test]
+    fn formats_local_and_nanosecond_timestamps() {
+        assert_eq!(
+            format_timestamp_millis(1_704_067_200_000, false),
+            "2024-01-01T00:00:00"
+        );
+        assert_eq!(
+            format_timestamp_nanos(1_704_067_200_000_000_123, true),
+            "2024-01-01T00:00:00.000000123Z"
+        );
     }
 
     #[test]

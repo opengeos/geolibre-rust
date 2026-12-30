@@ -161,8 +161,15 @@ jobs:
       - name: Upgrade npm for Trusted Publishing
         run: npm install -g npm@11.5.1
 
+      # Prefix with ./ so npm-package-arg treats the tarball as a local file
+      # path rather than a GitHub "owner/repo" shorthand spec.
       - name: Publish to npm (Trusted Publishing)
-        run: npm publish npm-pack/*.tgz --provenance --access public
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tarballs=(./npm-pack/*.tgz)
+          test "${#tarballs[@]}" -eq 1
+          npm publish "${tarballs[0]}" --provenance --access public
 
   publish-pypi:
     needs: build-wasm

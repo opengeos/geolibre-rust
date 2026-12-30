@@ -74,7 +74,7 @@ impl Tool for EmergingHotSpotAnalysisTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Field holding each point's time: a numeric field (its own units) or an ISO-8601 date/datetime string.",
+                    description: "Field holding each point's time: a numeric field (its own units) or an ISO-8601 date/datetime string. UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {

@@ -53,7 +53,7 @@ impl Tool for CalculateMotionStatisticsTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Field holding each point's time: numeric seconds or an ISO-8601 timestamp.",
+                    description: "Field holding each point's time: numeric seconds or an ISO-8601 timestamp. UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {
@@ -496,6 +496,35 @@ mod tests {
         assert!((get(&l, 1, "speed") - 5.0).abs() < 1e-9);
         assert_eq!(get(&l, 2, "elapsed"), 300.0);
         assert!((get(&l, 2, "cum_dist") - 900.0).abs() < 1e-9);
+    }
+
+    /// UTC offsets are applied, so mixed zones sort and difference correctly.
+    #[test]
+    fn computes_speed_from_mixed_utc_offsets() {
+        let mut l = Layer::new("pts")
+            .with_geom_type(GeometryType::Point)
+            .with_crs_epsg(3857);
+        l.add_field(FieldDef::new("id", FieldType::Text));
+        l.add_field(FieldDef::new("t", FieldType::Text));
+        // 13:00 UTC, then 12:30 UTC.
+        for (t, x) in [
+            ("2024-05-01T13:00:00Z", 1800.0),
+            ("2024-05-01T14:30:00+02:00", 0.0),
+        ] {
+            l.add_feature(
+                Some(Geometry::point(x, 0.0)),
+                &[("id", "a".into()), ("t", t.into())],
+            )
+            .unwrap();
+        }
+        let id = memory_store::put_vector(l);
+        let l = run(json!({
+            "input": memory_store::make_vector_memory_path(&id),
+            "track_field": "id", "time_field": "t"
+        }));
+        assert_eq!(get(&l, 1, "dt"), 1800.0);
+        assert!((get(&l, 1, "speed") - 1.0).abs() < 1e-9);
+        assert_eq!(get(&l, 1, "cum_dist"), 1800.0);
     }
 
     /// Bearing due east in a projected CRS is 90 degrees.

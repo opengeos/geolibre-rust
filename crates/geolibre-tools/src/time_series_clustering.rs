@@ -61,7 +61,7 @@ impl Tool for TimeSeriesClusteringTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Timestamp field (numeric or ISO-8601 date/datetime).",
+                    description: "Timestamp field (numeric or ISO-8601 date/datetime). UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {

@@ -40,7 +40,7 @@ impl Tool for ChangePointDetectionTool {
             license_tier: LicenseTier::Open,
             params: vec![
                 ToolParamSpec { name: "input", description: "Input point layer of timestamped events (lon/lat).", required: true },
-                ToolParamSpec { name: "time_field", description: "Field holding each point's time: a number or an ISO-8601 timestamp.", required: true },
+                ToolParamSpec { name: "time_field", description: "Field holding each point's time: a number or an ISO-8601 timestamp. UTC offsets are applied; times without one are read as UTC.", required: true },
                 ToolParamSpec { name: "output", description: "Output H3 polygon layer with change-point attributes. If omitted, stored in memory.", required: false },
                 ToolParamSpec { name: "value_field", description: "Numeric field to aggregate per bin (default: point count).", required: false },
                 ToolParamSpec { name: "change_type", description: "'mean' (level shifts; default) or 'slope' (trend shifts).", required: false },

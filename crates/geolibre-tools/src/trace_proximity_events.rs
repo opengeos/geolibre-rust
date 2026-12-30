@@ -61,7 +61,7 @@ impl Tool for TraceProximityEventsTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Timestamp field (numeric seconds or ISO-8601).",
+                    description: "Timestamp field (numeric seconds or ISO-8601). UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {

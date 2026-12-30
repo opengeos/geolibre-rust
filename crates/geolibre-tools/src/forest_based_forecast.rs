@@ -31,7 +31,7 @@ use wbcore::{
 };
 use wbvector::{FieldDef, FieldType, FieldValue, Layer};
 
-use crate::time_common::{has_time_of_day, seconds_omitted};
+use crate::time_common::parse_time_value;
 use crate::vector_common::{load_input_layer, parse_optional_str, write_or_store_layer};
 
 /// Deterministic splitmix64: no platform RNG, identical results everywhere.
@@ -108,7 +108,7 @@ impl Tool for ForestBasedForecastTool {
                 },
                 ToolParamSpec {
                     name: "time_field",
-                    description: "Numeric time field used to order each location's series.",
+                    description: "Time field used to order each location's series: numeric, or ISO-8601 text. UTC offsets are applied; times without one are read as UTC.",
                     required: true,
                 },
                 ToolParamSpec {
@@ -226,9 +226,7 @@ impl Tool for ForestBasedForecastTool {
                 dropped_rows += 1;
                 continue;
             };
-            let t = tv
-                .as_f64()
-                .or_else(|| tv.as_str().and_then(parse_iso8601_seconds));
+            let t = parse_time_value(tv);
             let (Some(t), Some(v)) = (t, vv.as_f64()) else {
                 dropped_rows += 1;
                 continue;
@@ -504,41 +502,6 @@ fn field_string(v: &FieldValue) -> String {
     }
 }
 
-fn parse_iso8601_seconds(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if s.len() < 10 || s.as_bytes().get(4) != Some(&b'-') {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let (hh, mm, ss) = if s.len() >= 19 || has_time_of_day(s.as_bytes()) {
-        (
-            s.get(11..13)?.parse::<i64>().ok()?,
-            s.get(14..16)?.parse::<i64>().ok()?,
-            if seconds_omitted(s.as_bytes()) {
-                0
-            } else {
-                s.get(17..19)?.parse::<i64>().ok()?
-            },
-        )
-    } else {
-        (0, 0, 0)
-    };
-    if hh > 23 || mm > 59 || ss > 59 {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-    Some((days * 86400 + hh * 3600 + mm * 60 + ss) as f64)
-}
-
 fn require_str<'a>(args: &'a ToolArgs, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)
         .and_then(Value::as_str)
@@ -621,16 +584,6 @@ mod tests {
             .filter(|f| matches!(&f.attributes[li], FieldValue::Text(s) if s == loc))
             .map(|f| f.attributes[fi].as_f64().unwrap())
             .collect()
-    }
-
-    #[test]
-    fn timestamps_without_seconds_keep_their_time_of_day() {
-        let full = parse_iso8601_seconds("2024-05-01T14:30:00");
-        assert!(full.is_some());
-        assert_eq!(parse_iso8601_seconds("2024-05-01T14:30"), full);
-        assert_eq!(parse_iso8601_seconds("2024-05-01 14:30Z"), full);
-        assert_eq!(parse_iso8601_seconds("2024-05-01T14:30-05:00"), full);
-        assert_eq!(parse_iso8601_seconds("2024-05-01T24:30"), None);
     }
 
     /// A repeating square wave is exactly the non-linear pattern a parametric

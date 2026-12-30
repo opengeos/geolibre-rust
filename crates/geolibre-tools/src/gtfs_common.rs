@@ -46,10 +46,16 @@ impl GtfsFeed {
     /// Opens `input` as either an extracted GTFS directory or a `.zip` archive.
     pub(crate) fn open(input: &str) -> Result<Self, ToolError> {
         let path = Path::new(input);
-        if path.is_dir() {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            ToolError::Execution(format!(
+                "cannot access GTFS input '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if meta.is_dir() {
             return Ok(Self::Dir(path.to_path_buf()));
         }
-        if path.is_file() {
+        if meta.is_file() {
             let file = File::open(path).map_err(|e| {
                 ToolError::Execution(format!("failed opening GTFS archive '{}': {e}", path.display()))
             })?;
@@ -92,7 +98,7 @@ impl GtfsFeed {
             });
         }
         Err(ToolError::Execution(format!(
-            "GTFS input '{}' does not exist (expected a directory or .zip archive)",
+            "GTFS input '{}' is neither a directory nor a regular .zip file",
             path.display()
         )))
     }

@@ -230,12 +230,14 @@ impl Tool for TabulateIntersectionTool {
         struct Accum {
             measure: f64,
             geom: MultiPolygon,
+            pieces: Vec<MultiPolygon>,
             lines: MultiLineString,
             sums: Vec<f64>,
         }
         let new_accum = || Accum {
             measure: 0.0,
             geom: MultiPolygon::new(vec![]),
+            pieces: Vec::new(),
             lines: MultiLineString(vec![]),
             sums: vec![0.0; sum_fields.len()],
         };
@@ -306,7 +308,13 @@ impl Tool for TabulateIntersectionTool {
                         let frac = if cf.total > 0.0 { area / cf.total } else { 0.0 };
                         let entry = by_class.entry(cf.value.clone()).or_insert_with(new_accum);
                         entry.measure += area;
-                        entry.geom = entry.geom.union(&inter);
+                        // Defer boolean union until all pieces for this class are
+                        // collected (avoids O(k^2) incremental unions on dense zones).
+                        entry.pieces.push(inter);
+                        // Note: `sum_fields` remain additive per contributing feature
+                        // (weighted by each feature's own intersected area fraction),
+                        // while geometric `measure` / `percentage` below use the
+                        // dissolved union area of the class within the zone.
                         for (s, v) in entry.sums.iter_mut().zip(&cf.sums) {
                             *s += v * frac;
                         }
@@ -346,10 +354,27 @@ impl Tool for TabulateIntersectionTool {
             }
 
             if class_kind == ClassKind::Polygon {
-                // Recompute each class's intersected area from its dissolved
-                // union so overlapping features within the same class are not
-                // double-counted.
+                // Dissolve all pieces for each class using a balanced pairwise
+                // tree union, then compute `measure` from the union area so
+                // overlapping features within the same class are not double-counted.
                 for acc in by_class.values_mut() {
+                    let mut layer_pieces = std::mem::take(&mut acc.pieces);
+                    while layer_pieces.len() > 1 {
+                        let mut next = Vec::with_capacity(layer_pieces.len().div_ceil(2));
+                        let mut it = layer_pieces.into_iter();
+                        while let Some(a) = it.next() {
+                            if let Some(b) = it.next() {
+                                next.push(a.union(&b));
+                            } else {
+                                next.push(a);
+                            }
+                        }
+                        layer_pieces = next;
+                    }
+                    acc.geom = layer_pieces
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| MultiPolygon::new(vec![]));
                     acc.measure = acc.geom.unsigned_area();
                 }
             }

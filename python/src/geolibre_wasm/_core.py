@@ -52,7 +52,7 @@ def _http_get(url: str, timeout: int) -> bytes:
 
 #: Release whose ``geolibre-cli.wasm`` asset this wrapper downloads by default.
 #: Kept in sync with the package version's ``vMAJOR.MINOR.PATCH`` tag.
-RUNTIME_VERSION = "v1.11.0"
+RUNTIME_VERSION = "v1.12.0"
 _ASSET = f"geolibre-cli-{RUNTIME_VERSION}.wasm"
 _RELEASE_BASE = (
     "https://github.com/opengeos/geolibre-rust/releases/download/"

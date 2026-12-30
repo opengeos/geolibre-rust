@@ -759,9 +759,30 @@ def _run_pmtiles_extract_url(args: Sequence[str]) -> ToolResult:
         if raw_url is None or isinstance(raw_url, bool) or not str(raw_url).strip():
             raise ValueError("provide either --url=<http pmtiles> or --input=/work/local.pmtiles")
         url = str(raw_url).strip()
-        bbox = _parse_bbox_flag(flags.get("bbox"))
-        min_zoom = _parse_optional_zoom(flags.get("min_zoom", flags.get("minZoom")), 0)
-        assert min_zoom is not None
+        raw_bbox = _parse_bbox_flag(flags.get("bbox"))
+        raw_crs = flags.get("bbox_crs", flags.get("bboxCrs", flags.get("crs")))
+        if raw_crs is None or raw_crs == "":
+            bbox_crs = 4326
+        elif isinstance(raw_crs, bool):
+            raise ValueError("--bbox_crs must be a positive EPSG integer")
+        else:
+            crs_val = float(raw_crs)
+            if not math.isfinite(crs_val) or not crs_val.is_integer() or crs_val <= 0:
+                raise ValueError("--bbox_crs must be a positive EPSG integer")
+            bbox_crs = int(crs_val)
+        if bbox_crs == 4326:
+            bbox = raw_bbox
+        elif bbox_crs == 3857:
+            min_lon, min_lat = _mercator_to_wgs84(raw_bbox[0], raw_bbox[1])
+            max_lon, max_lat = _mercator_to_wgs84(raw_bbox[2], raw_bbox[3])
+            bbox = (min_lon, min_lat, max_lon, max_lat)
+        else:
+            raise ValueError(
+                f"unsupported bbox_crs={bbox_crs} in Python pmtiles_extract --url "
+                "(pass WGS84 EPSG:4326 or EPSG:3857 bounds)"
+            )
+        min_zoom_opt = _parse_optional_zoom(flags.get("min_zoom", flags.get("minZoom")), 0)
+        min_zoom = 0 if min_zoom_opt is None else min_zoom_opt
         max_zoom = _parse_optional_zoom(flags.get("max_zoom", flags.get("maxZoom")), None)
         max_tiles_raw = flags.get("max_tiles", flags.get("maxTiles"))
         max_tiles = (

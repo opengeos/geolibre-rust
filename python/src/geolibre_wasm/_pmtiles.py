@@ -375,9 +375,34 @@ def _clip_entry_to_wanted(
     return clipped
 
 
+class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block redirects that downgrade an HTTPS request to plain HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        orig_scheme = req.type.lower() if req.type else ""
+        if orig_scheme == "https" and newurl.lower().startswith("http://"):
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                "refusing HTTPS-to-HTTP redirect downgrade",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_RANGE_OPENER = urllib.request.build_opener(_NoHttpsDowngradeRedirectHandler())
+
+
 def _http_range(url: str, offset: int, length: int, timeout: int = 120) -> bytes:
-    if length <= 0:
+    if offset < 0 or length < 0:
+        raise ValueError(f"invalid byte range: offset={offset}, length={length}")
+    if length == 0:
         return b""
+    if length > MAX_DECOMPRESSED_BYTES:
+        raise ValueError(
+            f"requested byte range length {length} exceeds maximum {MAX_DECOMPRESSED_BYTES} bytes"
+        )
     end = offset + length - 1
     req = urllib.request.Request(
         url,
@@ -387,12 +412,17 @@ def _http_range(url: str, offset: int, length: int, timeout: int = 120) -> bytes
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with _RANGE_OPENER.open(req, timeout=timeout) as resp:  # noqa: S310
             if resp.status != 206:
                 raise RuntimeError(
                     f"server must support HTTP Range requests (expected 206, got {resp.status})"
                 )
-            return resp.read()
+            body = resp.read(length + 1)
+            if len(body) > length:
+                raise RuntimeError(
+                    f"server returned more than requested {length} bytes for range {offset}-{end}"
+                )
+            return body
     except urllib.error.HTTPError as exc:
         raise RuntimeError(
             f"HTTP {exc.code} fetching byte range {offset}-{end} from {url}"
@@ -476,6 +506,15 @@ def extract_pmtiles_url(
     else:
         wanted, _ = bbox_tile_ranges(bbox, eff_min_zoom, eff_max_zoom, max_tiles)
 
+    if header.root_dir_length > MAX_DECOMPRESSED_BYTES:
+        raise ValueError(
+            f"PMTiles root directory length {header.root_dir_length} exceeds {MAX_DECOMPRESSED_BYTES}-byte limit"
+        )
+    if header.metadata_length > MAX_DECOMPRESSED_BYTES:
+        raise ValueError(
+            f"PMTiles metadata length {header.metadata_length} exceeds {MAX_DECOMPRESSED_BYTES}-byte limit"
+        )
+
     root_end = header.root_dir_offset + header.root_dir_length
     if root_end <= len(prelude):
         root_raw = prelude[header.root_dir_offset : root_end]
@@ -495,12 +534,20 @@ def extract_pmtiles_url(
                 if e.run_length == 0:
                     if depth >= MAX_LEAF_DEPTH:
                         raise ValueError("PMTiles leaf directory nesting exceeds limit")
+                    if e.length > MAX_DECOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"PMTiles leaf directory length {e.length} exceeds {MAX_DECOMPRESSED_BYTES}-byte limit"
+                        )
                     next_start = entries[idx + 1].tile_id if idx + 1 < len(entries) else (1 << 63)
                     if _ranges_overlap(wanted, e.tile_id, next_start):
                         pending_leaves.append(
                             (header.leaf_dirs_offset + e.offset, e.length, depth + 1)
                         )
                 else:
+                    if e.length > MAX_DECOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"PMTiles tile length {e.length} exceeds {MAX_DECOMPRESSED_BYTES}-byte limit"
+                        )
                     matched.extend(_clip_entry_to_wanted(e, wanted))
 
         _collect_dir(root_entries, 0)

@@ -659,3 +659,39 @@ def test_pmtiles_extract_url_reads_via_byte_ranges_and_handles_leaves(
     )
     assert both.exit_code == 1
     assert any("only one source" in line for line in both.stdout)
+
+    # Supports --bbox_crs=3857 and rejects unsupported CRSs cleanly.
+    res_3857 = geolibre_wasm.run_tool(
+        "pmtiles_extract",
+        args=[
+            "--url=https://example.com/world.pmtiles",
+            "--bbox=1113194,1118889,5565974,6446275",
+            "--bbox_crs=3857",
+            "--min_zoom=0",
+            "--max_zoom=1",
+            "--output=/work/ne_3857.pmtiles",
+        ],
+    )
+    assert res_3857.exit_code == 0, res_3857.stdout
+    out_3857 = _pmtiles.PmtilesHeader.parse(res_3857.files["ne_3857.pmtiles"])
+    assert out_3857.num_addressed_tiles == 2
+
+    bad_crs = geolibre_wasm.run_tool(
+        "pmtiles_extract",
+        args=[
+            "--url=https://example.com/world.pmtiles",
+            "--bbox=0,0,1,1",
+            "--bbox_crs=32617",
+        ],
+    )
+    assert bad_crs.exit_code == 1
+    assert any("unsupported bbox_crs" in line for line in bad_crs.stdout)
+
+
+def test_pmtiles_http_range_enforces_size_limit() -> None:
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        _pmtiles._http_range(
+            "https://example.com/big.pmtiles",
+            0,
+            _pmtiles.MAX_DECOMPRESSED_BYTES + 1,
+        )

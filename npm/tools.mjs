@@ -151,16 +151,23 @@ export function initLibrary(source) {
 }
 
 const DEFAULT_TILE_CONCURRENCY = 6;
+const MAX_TILE_CONCURRENCY = 16;
 
 async function runWithConcurrency(items, limit, worker) {
   if (items.length === 0) return;
-  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const concurrency = Math.max(1, Math.min(limit, MAX_TILE_CONCURRENCY, items.length));
   let next = 0;
+  let failed = false;
   await Promise.all(
     Array.from({ length: concurrency }, async () => {
-      while (next < items.length) {
+      while (!failed && next < items.length) {
         const index = next++;
-        await worker(items[index], index);
+        try {
+          await worker(items[index], index);
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
       }
     }),
   );

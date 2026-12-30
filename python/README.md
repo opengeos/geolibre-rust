@@ -20,9 +20,11 @@ pip install geolibre-wasm
 ```
 
 On first use the runtime (`geolibre-cli.wasm`, ~20 MB) is downloaded from the
-matching GitHub release, verified against the release's `SHA256SUMS.txt`, and
-cached under `~/.cache/geolibre/`. To use a local copy instead, set
-`GEOLIBRE_WASM=/path/to/geolibre-cli.wasm` or pass `wasm_path=` to any call.
+matching GitHub release, checked against the release's `SHA256SUMS.txt` (to
+detect download corruption or truncation; cached runtimes are not re-hashed on
+later runs), and stored under `~/.cache/geolibre/`. To use a local copy
+instead, set `GEOLIBRE_WASM=/path/to/geolibre-cli.wasm` or pass `wasm_path=` to
+any call.
 
 ## Usage
 

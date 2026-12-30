@@ -161,10 +161,10 @@ fn bounds_lonlat(epsg: Option<u16>, proj_string: Option<&str>, b: [f64; 4]) -> V
 fn transform_bbox_between_crs(src: &wbprojection::Crs, dst: &wbprojection::Crs, bbox: &[f64]) -> Result<Vec<f64>, JsValue> {
     let (min_x, min_y, max_x, max_y) = (bbox[0], bbox[1], bbox[2], bbox[3]);
     if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
-        || min_x >= max_x
-        || min_y >= max_y
+        || min_x > max_x
+        || min_y > max_y
     {
-        return Err(JsValue::from_str("bbox must be finite and ordered min < max"));
+        return Err(JsValue::from_str("bbox must be finite and ordered min <= max"));
     }
 
     let mut out_min_x = f64::INFINITY;
@@ -208,10 +208,10 @@ pub fn transform_bbox_epsg(src_epsg: u32, dst_epsg: u32, bbox: Vec<f64>) -> Resu
     }
     let (min_x, min_y, max_x, max_y) = (bbox[0], bbox[1], bbox[2], bbox[3]);
     if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
-        || min_x >= max_x
-        || min_y >= max_y
+        || min_x > max_x
+        || min_y > max_y
     {
-        return Err(JsValue::from_str("bbox must be finite and ordered min < max"));
+        return Err(JsValue::from_str("bbox must be finite and ordered min <= max"));
     }
 
     let src = wbprojection::Crs::from_epsg(src_epsg)

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
+use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
 use parquet::file::metadata::{FileMetaData, KeyValue, RowGroupMetaData};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
@@ -135,11 +135,14 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
 
         for row_res in row_iter {
             let row = row_res.map_err(|e| format!("failed reading parquet row: {e}"))?;
-            if let Some(qbbox) = query_bbox {
-                if let Some(row_bbox) = extract_row_bbox(&row, &bbox_paths) {
-                    if !bboxes_intersect(row_bbox, qbbox) {
-                        continue;
-                    }
+            let row_bbox = if query_bbox.is_some() {
+                extract_row_bbox(&row, &bbox_paths)
+            } else {
+                None
+            };
+            if let (Some(qbbox), Some(rb)) = (query_bbox, row_bbox) {
+                if !bboxes_intersect(rb, qbbox) {
+                    continue;
                 }
             }
 
@@ -171,7 +174,7 @@ fn from_bytes_inner(data: &[u8], query_bbox: Option<[f64; 4]>) -> Result<Layer, 
 
             if let Some(qbbox) = query_bbox {
                 // If the row had no covering bbox column, fall back to geometry bbox.
-                if extract_row_bbox(&row, &bbox_paths).is_none() {
+                if row_bbox.is_none() {
                     if let Some(ref g) = geom {
                         if let Some(gb) = g.bbox() {
                             if !bboxes_intersect([gb.min_x, gb.min_y, gb.max_x, gb.max_y], qbbox) {
@@ -607,6 +610,11 @@ fn format_timestamp_micros(us: i64) -> String {
 fn decimal_to_f64(d: &Decimal) -> f64 {
     let scale = d.scale();
     let bytes = d.data();
+    // Guard against decimals wider than i128 (e.g. Decimal256) so high bytes
+    // are never silently shifted out.
+    if bytes.len() > 16 {
+        return f64::NAN;
+    }
     let mut unscaled: i128 = if bytes.first().is_some_and(|b| b & 0x80 != 0) {
         -1
     } else {
@@ -960,8 +968,6 @@ fn epsg_from_wkt_lenient(wkt: &str) -> Option<u32> {
     last_root_epsg
 }
 
-// Keep `TimeUnit` referenced cleanly if needed in future expansions.
-const _: Option<TimeUnit> = None;
 
 #[cfg(test)]
 mod tests {

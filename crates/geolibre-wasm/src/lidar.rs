@@ -101,6 +101,43 @@ pub fn lidar_info(data: &[u8], format: &str) -> Result<String, JsValue> {
     lidar_info_impl(data, format).map_err(|e| JsValue::from_str(&e))
 }
 
+fn scan_ply_bounds(data: &[u8]) -> Result<(u64, Option<[f64; 6]>), String> {
+    let mut r = PlyReader::new(Cursor::new(data)).map_err(|e| format!("ply: {e}"))?;
+    if let Some(declared) = r.point_count() {
+        if declared > MAX_STREAM_POINTS {
+            return Err(format!(
+                "PLY declares {declared} points, exceeding the {MAX_STREAM_POINTS}-point streaming cap"
+            ));
+        }
+    }
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut count = 0u64;
+    let mut p = PointRecord::default();
+    while r.read_point(&mut p).map_err(|e| format!("ply: {e}"))? {
+        count += 1;
+        if count > MAX_STREAM_POINTS {
+            return Err(format!(
+                "PLY exceeds the {MAX_STREAM_POINTS}-point streaming cap"
+            ));
+        }
+        b[0] = b[0].min(p.x);
+        b[1] = b[1].min(p.y);
+        b[2] = b[2].min(p.z);
+        b[3] = b[3].max(p.x);
+        b[4] = b[4].max(p.y);
+        b[5] = b[5].max(p.z);
+    }
+    let bounds = if count > 0 { Some(b) } else { None };
+    Ok((count, bounds))
+}
+
 fn lidar_info_impl(data: &[u8], format: &str) -> Result<String, String> {
     let fmt = format.to_ascii_lowercase();
     let (points, epsg, pfmt, bounds, copc) = match fmt.as_str() {
@@ -109,39 +146,7 @@ fn lidar_info_impl(data: &[u8], format: &str) -> Result<String, String> {
             (m.points, m.epsg, Some(m.point_format), Some(m.bounds), m.copc)
         }
         "ply" => {
-            let mut r = PlyReader::new(Cursor::new(data)).map_err(|e| format!("ply: {e}"))?;
-            if let Some(declared) = r.point_count() {
-                if declared > MAX_STREAM_POINTS {
-                    return Err(format!(
-                        "PLY declares {declared} points, exceeding the {MAX_STREAM_POINTS}-point streaming cap"
-                    ));
-                }
-            }
-            let mut b = [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ];
-            let mut count = 0u64;
-            let mut p = PointRecord::default();
-            while r.read_point(&mut p).map_err(|e| format!("ply: {e}"))? {
-                count += 1;
-                if count > MAX_STREAM_POINTS {
-                    return Err(format!(
-                        "PLY exceeds the {MAX_STREAM_POINTS}-point streaming cap"
-                    ));
-                }
-                b[0] = b[0].min(p.x);
-                b[1] = b[1].min(p.y);
-                b[2] = b[2].min(p.z);
-                b[3] = b[3].max(p.x);
-                b[4] = b[4].max(p.y);
-                b[5] = b[5].max(p.z);
-            }
-            let bounds = if count > 0 { Some(b) } else { None };
+            let (count, bounds) = scan_ply_bounds(data)?;
             (count, None, None, bounds, false)
         }
         other => {
@@ -427,41 +432,7 @@ impl LidarReader {
                 (Some(m.points), m.epsg, info)
             }
             "ply" => {
-                let mut r =
-                    PlyReader::new(Cursor::new(Arc::clone(&data))).map_err(|e| format!("ply: {e}"))?;
-                let declared = r.point_count();
-                if let Some(n) = declared {
-                    if n > MAX_STREAM_POINTS {
-                        return Err(format!(
-                            "PLY declares {n} points, exceeding the {MAX_STREAM_POINTS}-point streaming cap"
-                        ));
-                    }
-                }
-                let mut b = [
-                    f64::INFINITY,
-                    f64::INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::NEG_INFINITY,
-                ];
-                let mut count = 0u64;
-                let mut p = PointRecord::default();
-                while r.read_point(&mut p).map_err(|e| format!("ply: {e}"))? {
-                    count += 1;
-                    if count > MAX_STREAM_POINTS {
-                        return Err(format!(
-                            "PLY exceeds the {MAX_STREAM_POINTS}-point streaming cap"
-                        ));
-                    }
-                    b[0] = b[0].min(p.x);
-                    b[1] = b[1].min(p.y);
-                    b[2] = b[2].min(p.z);
-                    b[3] = b[3].max(p.x);
-                    b[4] = b[4].max(p.y);
-                    b[5] = b[5].max(p.z);
-                }
-                let bounds = if count > 0 { Some(b) } else { None };
+                let (count, bounds) = scan_ply_bounds(&data)?;
                 let info = format_lidar_info(&fmt, count, None, None, bounds, false);
                 (Some(count), None, info)
             }
@@ -626,7 +597,10 @@ impl LidarReader {
             }
             seen += 1;
             if seen > MAX_STREAM_POINTS {
-                break;
+                return Err(format!(
+                    "{} exceeds the {MAX_STREAM_POINTS}-point streaming cap",
+                    self.format
+                ));
             }
         }
         Ok(out)

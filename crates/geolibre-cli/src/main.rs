@@ -149,7 +149,7 @@ fn run_tool(tool_id: &str, flags: &[String]) -> ExitCode {
     };
     let registry = build_registry();
     infer_args(&mut args, || text_keys(&registry, tool_id));
-    decode_json_args(&mut args, || json_default_keys(&registry, tool_id));
+    decode_json_args(&mut args, || json_keys(&registry, tool_id));
 
     let progress = StdoutProgress;
     let capabilities = AllowAllCapabilities;
@@ -263,7 +263,7 @@ fn infer_value(raw: &str) -> Value {
 /// list or an object, so `--scales=[8,16]` and `--background_clr=[0,0,0,255]`
 /// reach the tool as arrays rather than strings.
 ///
-/// Only parameters whose manifest default is an array or object are decoded.
+/// Decode only the parameters identified by [`json_keys`].
 /// Every other parameter keeps its text, since some tools read JSON as a string
 /// and parse it themselves (`fit_variogram --lags_json`, `inverse_pca
 /// --pca_report`). `json_keys` runs only when some value looks like JSON, so
@@ -271,7 +271,7 @@ fn infer_value(raw: &str) -> Value {
 ///
 /// Args:
 ///     args: Parsed CLI arguments, updated in place.
-///     json_keys: Returns the names of parameters with an array or object default.
+///     json_keys: Returns the names of parameters that accept structured JSON.
 fn decode_json_args(args: &mut ToolArgs, json_keys: impl FnOnce() -> HashSet<String>) {
     let candidates: Vec<(String, Value)> = args
         .iter()
@@ -301,9 +301,9 @@ fn parse_json_text(raw: &str) -> Option<Value> {
     }
 }
 
-/// Names of `tool_id`'s parameters whose manifest default is an array or object.
-fn json_default_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> {
-    registry
+/// Parameters with an array or object default, plus known lists without a default.
+fn json_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> {
+    let mut keys: HashSet<_> = registry
         .manifests()
         .into_iter()
         .find(|m| m.id == tool_id)
@@ -314,7 +314,13 @@ fn json_default_keys(registry: &ToolRegistry, tool_id: &str) -> HashSet<String> 
                 .map(|(k, _)| k)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Whitebox requires an array of paths under either name. The manifest
+    // describes `inputs` as a string and supplies no default for it.
+    if tool_id == "ascii_to_las" {
+        keys.extend(["inputs", "input_ascii_files"].map(str::to_owned));
+    }
+    keys
 }
 
 /// Last words of the names of parameters that take text whatever it looks like.
@@ -503,14 +509,32 @@ mod tests {
     }
 
     #[test]
+    fn ascii_to_las_decodes_its_input_paths_without_a_default() {
+        let registry = build_registry();
+        let paths = r#"["one.txt","two, three.txt"]"#;
+        for key in ["inputs", "input_ascii_files"] {
+            let mut args =
+                parse_args(&[format!("--{key}={paths}"), "--pattern=x,y,z".into()]).unwrap();
+            decode_json_args(&mut args, || json_keys(&registry, "ascii_to_las"));
+            assert_eq!(args[key], serde_json::json!(["one.txt", "two, three.txt"]));
+            assert_eq!(args["pattern"], "x,y,z");
+        }
+
+        // Other tools take text under the same name, even without a default.
+        let mut args = parse_args(&[format!("--inputs={paths}")]).unwrap();
+        decode_json_args(&mut args, || json_keys(&registry, "combine"));
+        assert_eq!(args["inputs"], paths);
+    }
+
+    #[test]
     fn json_default_keys_come_from_the_manifest() {
         let registry = build_registry();
-        let frangi = json_default_keys(&registry, "frangi_filter");
+        let frangi = json_keys(&registry, "frangi_filter");
         assert!(frangi.contains("scales"), "{frangi:?}");
-        let topo = json_default_keys(&registry, "topo_render");
+        let topo = json_keys(&registry, "topo_render");
         assert!(topo.contains("background_clr"), "{topo:?}");
         // String defaults holding JSON text stay text.
-        let variogram = json_default_keys(&registry, "fit_variogram");
+        let variogram = json_keys(&registry, "fit_variogram");
         assert!(!variogram.contains("lags_json"), "{variogram:?}");
     }
 
